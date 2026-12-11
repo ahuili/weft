@@ -1107,6 +1107,17 @@ do {
     check(SnapZones.nextCycle(direction: .left, currentFrame: f40, in: vis, gap: 10) == .leftThird, "再按 ⌃⌥← → 左三分之一")
     let fFull = SnapZones.frame(for: .full, in: vis, gap: 10)
     check(SnapZones.nextCycle(direction: .toggleMaximize, currentFrame: fFull, in: vis, gap: 10) == .focus, "铺满时按 ⌃⌥↩ → 切回居中专注")
+
+    // 9. 按场景自动适配背景氛围（CurtainLook.resolveAuto）+ 单场景专属背景序列化
+    check(CurtainLook.resolveAuto(sceneName: "代码与终端", bundleIDs: ["com.mitchellh.ghostty"], focusedBundleID: nil) == .grid, "代码场景自动适配科技点阵")
+    check(CurtainLook.resolveAuto(sceneName: "回消息· 微信", bundleIDs: ["com.tencent.xinWeChat"], focusedBundleID: nil) == .aura, "聊天场景自动适配氛围光晕")
+    check(CurtainLook.resolveAuto(sceneName: "Chrome · AI相关", bundleIDs: ["com.google.Chrome"], focusedBundleID: nil) == .stage, "浏览器/AI 场景自动适配场景极光")
+    check(CurtainLook.resolveAuto(sceneName: "自定义", bundleIDs: ["com.unknown.app"], focusedBundleID: nil) == .spotlight, "其他场景默认适配聚焦聚光灯")
+    var sc = WorkContext(name: "测试", emoji: "🎬", color: 0, members: [])
+    sc.backdrop = .grid
+    let scData = try! JSONEncoder().encode(sc)
+    let scBack = try! JSONDecoder().decode(WorkContext.self, from: scData)
+    check(scBack.backdrop == .grid, "单场景专属背景风格读写一致")
 }
 
 print("\n离线测试：\(passes) 通过，\(failures) 失败")

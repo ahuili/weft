@@ -73,8 +73,75 @@ public enum Trigger: Codable, Equatable {
 
 public enum ShelfEdge: String, Codable, CaseIterable { case left, right, off }
 
-/// 舞台模式时桌面怎么盖：毛玻璃（干净）/ 透出壁纸（好看）。
-public enum CurtainLook: String, Codable, CaseIterable { case glass, wallpaper }
+/// 舞台模式的背景幕布风格：支持按场景自动适配、氛围光晕、聚焦聚光灯、科技点阵、场景极光、纯净壁纸、毛玻璃。
+public enum CurtainLook: String, Codable, CaseIterable {
+    case auto       // 按当前场景内容自动适配（代码→点阵、聊天→光晕、文档/浏览器→聚光灯或极光）
+    case aura       // 🌈 跟随聚焦窗口的 App 主题色呼吸光晕
+    case spotlight  // 🔦 聚焦聚光灯（周围压暗、当前窗口打光）
+    case grid       // 🧭 科技点阵画布（靠近当前窗口的点阵微光点亮）
+    case stage      // ✨ 场景极光流彩 + 留白场景名与专注时长水印
+    case wallpaper  // 🖼 纯净壁纸
+    case glass      // 🌫 经典毛玻璃
+
+    public var title: String {
+        switch self {
+        case .auto: return "按场景自动适配"
+        case .aura: return "氛围光晕"
+        case .spotlight: return "聚焦聚光灯"
+        case .grid: return "科技点阵"
+        case .stage: return "场景极光"
+        case .wallpaper: return "纯净壁纸"
+        case .glass: return "经典毛玻璃"
+        }
+    }
+
+    public var emoji: String {
+        switch self {
+        case .auto: return "🪄"
+        case .aura: return "🌈"
+        case .spotlight: return "🔦"
+        case .grid: return "🧭"
+        case .stage: return "✨"
+        case .wallpaper: return "🖼"
+        case .glass: return "🌫"
+        }
+    }
+
+    public var note: String {
+        switch self {
+        case .auto: return "代码/终端自动切科技点阵、聊天自动切氛围光晕、浏览器/文档切聚焦聚光灯或极光；也可在工作台给单个场景指定专属风格"
+        case .aura: return "自动提取当前窗口 App 主题色，在当前窗口背后投射随焦点丝滑游动的 GPU 呼吸光晕"
+        case .spotlight: return "周围柔和压暗，只把当前正在打字的窗口精准打亮，多屏与分屏一眼锁定焦点"
+        case .grid: return "深色极简画布 + 细腻点阵微网格，靠近当前窗口四周的点阵按主题色微微发光"
+        case .stage: return "按当前工作区色盘铺开柔和极光流彩，并在留白角落显示场景名与本次专注时长"
+        case .wallpaper: return "透出你的原版壁纸，最清爽克制"
+        case .glass: return "全屏磨砂毛玻璃盖住桌面图标，极致专注"
+        }
+    }
+
+    /// 供「按场景自动适配」根据场景名称/成员 App 智能挑选最搭的实际渲染风格
+    public static func resolveAuto(sceneName: String?, bundleIDs: [String], focusedBundleID: String?) -> CurtainLook {
+        let lowerName = (sceneName ?? "").lowercased()
+        let allBundles = (bundleIDs + [focusedBundleID].compactMap { $0 }).map { $0.lowercased() }
+
+        let codeHints = ["vscode", "code", "ghostty", "iterm", "terminal", "tabby", "xcode", "cursor", "windsurf", "codex", "orca", "dsh", "jetbrains", "warp"]
+        if lowerName.contains("代码") || lowerName.contains("终端") || lowerName.contains("code") || lowerName.contains("dev")
+            || allBundles.contains(where: { b in codeHints.contains { b.contains($0) } }) {
+            return .grid
+        }
+        let chatHints = ["wechat", "wework", "dingtalk", "telegram", "lark", "slack", "teams", "discord", "qq"]
+        if lowerName.contains("消息") || lowerName.contains("聊天") || lowerName.contains("微信") || lowerName.contains("钉钉")
+            || allBundles.contains(where: { b in chatHints.contains { b.contains($0) } }) {
+            return .aura
+        }
+        let browserOrDocHints = ["chrome", "brave", "safari", "arc", "firefox", "macdown", "obsidian", "notion", "yinxiang", "notes", "word", "pages"]
+        if lowerName.contains("ai") || lowerName.contains("调研") || lowerName.contains("文档") || lowerName.contains("工作")
+            || allBundles.contains(where: { b in browserOrDocHints.contains { b.contains($0) } }) {
+            return .stage
+        }
+        return .spotlight
+    }
+}
 
 /// 切换工作区（场景）时如何处理其他后台窗口：
 /// - hybridFocus：置顶排版 + 对所有屏都未使用的非随手 App 调用系统原生隐藏（⌘H）。零角落阴影、零插拔屏错位、零弹窗误藏

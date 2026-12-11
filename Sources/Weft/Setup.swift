@@ -599,28 +599,33 @@ struct StagePane: View {
                 set: { model.settings.autoSnapBack = !$0; model.saveSettings() }))
             Toggle("切工作区时自动打开尚未运行的成员 App", isOn: bind(\.autoLaunchMissing))
             Toggle("开机自动启动（开着舞台关机的，开机后每块屏摆回上次的场景）", isOn: Binding(get: { LoginItem.enabled }, set: { LoginItem.set($0); model.objectWillChange.send() }))
-            HStack {
-                Text("桌面")
-                Picker("", selection: Binding(
-                    get: { model.settings.stageCurtain ? (model.settings.curtainLook == .glass ? 0 : 1) : 2 },
-                    set: { v in
-                        model.settings.stageCurtain = v != 2
-                        if v != 2 { model.settings.curtainLook = v == 0 ? .glass : .wallpaper }
-                        model.saveSettings()
-                    })) {
-                    Text("毛玻璃").tag(0)
-                    Text("透出壁纸").tag(1)
-                    Text("不盖").tag(2)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("背景氛围")
+                    Picker("", selection: Binding(
+                        get: { model.settings.stageCurtain ? model.settings.curtainLook.rawValue : "off" },
+                        set: { v in
+                            if v == "off" {
+                                model.settings.stageCurtain = false
+                            } else if let l = CurtainLook(rawValue: v) {
+                                model.settings.stageCurtain = true
+                                model.settings.curtainLook = l
+                            }
+                            model.saveSettings()
+                        })) {
+                        ForEach(CurtainLook.allCases, id: \.rawValue) { l in
+                            Text("\(l.emoji) \(l.title)").tag(l.rawValue)
+                        }
+                        Divider()
+                        Text("关闭幕布").tag("off")
+                    }
+                    .labelsHidden().frame(width: 240)
                 }
-                .pickerStyle(.segmented).labelsHidden().frame(width: 260)
+                Text(model.settings.stageCurtain
+                     ? (model.settings.curtainLook.note + "（双击空白处可随时临时露桌面点文件）")
+                     : "已关闭背景幕布，桌面保持系统原样。")
+                    .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
-            Text(model.settings.stageCurtain
-                 ? (model.settings.curtainLook == .glass ? "毛玻璃盖住桌面图标和壁纸，最干净。会接住对桌面的点击，防止误点桌面把窗口全推开。"
-                    : SystemWindowSettings.clickWallpaperShowsDesktop
-                    ? "看得到壁纸和桌面图标，但图标点不到：为了防止「点按墙纸显示桌面」把窗口全推开。把 系统设置 › 桌面与程序坞 › 点按墙纸以显示桌面 改成「仅在台前调度中」，图标就能照常点、往桌面拖文件。"
-                    : "看得到壁纸，桌面图标照常能点、能往桌面拖文件。")
-                 : "不盖：桌面原样。注意 macOS 的「点按墙纸显示桌面」可能会把窗口全推开（系统设置 › 桌面与程序坞 里可以改成「仅在台前调度中」）。")
-                .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Toggle("⌃← / ⌃→ 和四指左右滑切换场景（像切系统桌面，带截图卡片）", isOn: bind(\.sceneSwipe))
             Text("舞台模式下 Weft 接管这两个手势；没开舞台时还是系统的切桌面。系统的四指滑会同时轻弹一下，不想看到可以在 系统设置 › 触控板 › 更多手势 里把「在全屏幕应用程序之间轻扫」改成三指或关掉。")
                 .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)

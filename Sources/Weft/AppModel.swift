@@ -111,6 +111,27 @@ final class AppModel: ObservableObject {
     /// 设置变了（快捷键、侧边栏位置），由 AppDelegate 重新绑定
     var onSettingsChanged: () -> Void = {}
     var onStageChanged: (Bool) -> Void = { _ in }
+    /// 焦点、窗口移动或分钟更新时通知 GPU 幕布更新光晕/聚光灯/专注计时
+    var onBackdropUpdate: () -> Void = {}
+    /// 每块屏当前场景开始展示的时间（用于在幕布留白显示「专注 Xm」）
+    var sceneShownSince: [String: Date] = [:]
+
+    func sceneFocusMinutes(on display: String) -> Int {
+        guard let t = sceneShownSince[display] else { return 0 }
+        return max(0, Int(Date().timeIntervalSince(t) / 60))
+    }
+
+    func setBackdropLook(_ look: CurtainLook) {
+        settings.stageCurtain = true
+        settings.curtainLook = look
+        saveSettings()
+        Toast.show("\(look.emoji) 背景氛围：\(look.title)", seconds: 1.5)
+    }
+
+    func setSceneBackdrop(_ id: String, _ look: CurtainLook?) {
+        editScene(id, live: false) { c in c.backdrop = look }
+        onBackdropUpdate()
+    }
 
     private let me = ProcessInfo.processInfo.processIdentifier
     private var trackTimer: Timer?
@@ -190,7 +211,10 @@ final class AppModel: ObservableObject {
             closeWatch = live
         }
         if tick % 20 == 0 && !stageActive { engine.autosaveTick() }
-        if tick % 60 == 0 { habits.persistIfNeeded() }
+        if tick % 60 == 0 {
+            habits.persistIfNeeded()
+            if stageActive { onBackdropUpdate() }
+        }
         if stageActive { comboTick() }
         // 每天让 AI 复盘一次（配了 AI、开着记忆、攒够了数据）
         if tick % 600 == 30 { autoDigest() }
@@ -936,6 +960,7 @@ final class AppModel: ObservableObject {
         guard id != lastStageFocus || stuck else { return }
         if stuck { lastStuckCheck = Date() }
         lastStageFocus = id
+        onBackdropUpdate()
         switch stage.focusChanged(id) {
         case .promoted: stageChanged()
         case .later: lastStageFocus = nil   // Weft 刚摆完窗口，等一下再判断，别把这次切换丢了

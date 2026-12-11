@@ -31,6 +31,8 @@ public struct WorkContext: Codable, Identifiable, Equatable {
     public var autoSolo: Bool?
     /// 这个场景属于哪块屏：laptop / ext1 / ext2…（见 DisplayProfile.role）。nil = 还没归屏（老数据），每块屏都列出来
     public var home: String?
+    /// 可选：为该场景单独指定的背景幕布风格（nil = 跟随全局设置）
+    public var backdrop: CurtainLook?
     /// 收进回收站的时间（只在 ContextDB.trash 里有值）
     public var removedAt: Date?
 

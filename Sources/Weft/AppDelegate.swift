@@ -51,6 +51,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.menu = menu
 
         model.start()
+        curtain.model = model
+        model.onBackdropUpdate = { [weak self] in self?.curtain.refreshReactive(animated: true) }
         model.onSettingsChanged = { [weak self] in
             guard let self else { return }
             self.bindTriggers(); self.shelf.rebuildTriggers()
@@ -68,7 +70,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // 等窗口排好再弹（格子位置要用新的）
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { self.deck.showPicker(display: u, slot: slot) }
         }
-        model.onStageRevision = { [weak self] in self?.deck.refreshPlaceholders() }
+        model.onStageRevision = { [weak self] in
+            self?.deck.refreshPlaceholders()
+            self?.curtain.refreshReactive(animated: true)
+        }
         model.onDropPreview = { [weak self] f, label in
             if let f { self?.deck.showDropPreview(f, label: label) } else { self?.deck.hideDropPreview() }
         }
@@ -761,6 +766,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         subItem("🖥 移到下一块屏（⌃⌥S）", #selector(snapNextDisplay))
         let snapParent = add("📐 随手排版（⌃⌥ 方向键 / 拖到屏幕边）", nil)
         snapParent.submenu = snapSub
+        // 背景氛围子菜单：随时切换风格（含按场景自动适配），即切即看
+        let bgSub = NSMenu()
+        for look in CurtainLook.allCases {
+            let it = NSMenuItem(title: "\(look.emoji) \(look.title)", action: #selector(pickBackdrop(_:)), keyEquivalent: "")
+            it.representedObject = look.rawValue
+            it.target = self
+            it.state = (s.stageCurtain && s.curtainLook == look) ? .on : .off
+            bgSub.addItem(it)
+        }
+        bgSub.addItem(.separator())
+        let offIt = NSMenuItem(title: "关闭背景幕布", action: #selector(disableBackdrop), keyEquivalent: "")
+        offIt.target = self
+        offIt.state = !s.stageCurtain ? .on : .off
+        bgSub.addItem(offIt)
+        let bgLabel = s.stageCurtain ? "\(s.curtainLook.emoji) 背景氛围：\(s.curtainLook.title)" : "🖼 背景氛围：已关闭"
+        let bgParent = add(bgLabel, nil)
+        bgParent.submenu = bgSub
         if model.stageActive {
             _ = add("🪟 弹出被挡住的小窗口（⌃⌥↑）", #selector(rescuePopups))
             _ = add("📌 当前 App 临时浮在上面 / 取消（⌃⌥F）", #selector(toggleTempFloat))
@@ -817,6 +839,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func snapRight() { snap.snapFocused(.right) }
     @objc func snapMax() { snap.snapFocused(.toggleMaximize) }
     @objc func snapNextDisplay() { snap.throwFocusedToNextDisplay() }
+    @objc func pickBackdrop(_ sender: NSMenuItem) {
+        if let raw = sender.representedObject as? String, let look = CurtainLook(rawValue: raw) {
+            model.setBackdropLook(look)
+        }
+    }
+    @objc func disableBackdrop() {
+        model.settings.stageCurtain = false
+        model.saveSettings()
+        Toast.show("已关闭背景幕布", seconds: 1.4)
+    }
     @objc func unfloatTempApp(_ sender: NSMenuItem) { if let b = sender.representedObject as? String { model.toggleTempFloat(bundleID: b) } }
     @objc func clearTempFloats() { model.clearAllTempFloats() }
     @objc func quit() { NSApp.terminate(nil) }

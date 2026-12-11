@@ -398,6 +398,7 @@ extension AppModel {
     func markShowing(_ id: String, on u: String) {
         if let old = showingScene[u], old != id { dropIfBlank(old) }
         for (k, v) in showingScene where v == id && k != u { showingScene[k] = nil }
+        if showingScene[u] != id { sceneShownSince[u] = Date() }
         showingScene[u] = id
         sceneUsedAt[id] = Date()
         // 只记「自己的」场景：借住进来的不算，屏插回来时这块屏要回到它自己的那个

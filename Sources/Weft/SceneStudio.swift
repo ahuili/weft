@@ -353,6 +353,15 @@ struct StudioView: View {
                             .controlSize(.small).help("换比例")
                     }
                     Spacer()
+                    Picker("背景", selection: Binding(
+                        get: { c.backdrop?.rawValue ?? "global" },
+                        set: { v in model.setSceneBackdrop(c.id, v == "global" ? nil : CurtainLook(rawValue: v)) })) {
+                        Text("跟随全局").tag("global")
+                        Divider()
+                        ForEach(CurtainLook.allCases.filter { $0 != .auto }, id: \.rawValue) { l in
+                            Text("\(l.emoji) \(l.title)").tag(l.rawValue)
+                        }
+                    }.frame(width: 165).controlSize(.small).help("为这个场景指定专属背景氛围（切到它时自动生效）")
                     if model.profile.displays.count > 1 || c.home.map({ model.profile.display(forRole: $0) == nil }) == true {
                         let roles = Set(model.profile.roleMap.keys).union([c.home].compactMap { $0 }).sorted { DisplayProfile.roleOrder($0) < DisplayProfile.roleOrder($1) }
                         Picker("属于", selection: Binding(get: { c.home ?? "" }, set: { r in

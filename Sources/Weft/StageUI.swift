@@ -2,16 +2,18 @@ import AppKit
 import SwiftUI
 import WeftCore
 
-/// 舞台模式的「幕布」：一层毛玻璃盖住桌面图标和壁纸，只在所有普通窗口下面。
-/// 它会吃掉点击，避免点到桌面触发「点按墙纸显示桌面」把窗口全部推开。
+/// 舞台模式的「幕布」：纯原生 CoreAnimation GPU 视图，贴在所有普通窗口下面。
+/// 支持跟随当前聚焦窗口的氛围光晕、聚焦聚光灯、科技点阵、场景极光、纯净壁纸、经典毛玻璃，以及「按场景自动适配」。
+/// 双击空白处可临时露出桌面点文件，切到别的 App 自动盖回。
 @MainActor
 final class Curtain {
-    private var panels: [NSPanel] = []
+    private var entries: [String: (panel: NSPanel, view: BackdropNSView, screen: NSScreen)] = [:]
     var hint = ""
-    var look: CurtainLook = .glass
+    var look: CurtainLook = .auto
     private var shownLook: CurtainLook?
+    weak var model: AppModel?
 
-    var isShown: Bool { !panels.isEmpty }
+    var isShown: Bool { !entries.isEmpty }
     /// 双击幕布临时露出的桌面：切到别的 App（打开了桌面上的文件、点了别的窗口）就盖回去
     private(set) var peeking = false
     private var peekObserver: NSObjectProtocol?
@@ -41,10 +43,16 @@ final class Curtain {
         if reshow { show() }
     }
 
-    /// 设置里换了样子：开着的话原地换
+    /// 设置里换了样子：开着的话原地 GPU 平滑过渡
     func restyle(_ l: CurtainLook) {
         look = l
-        if isShown && shownLook != l { show() }
+        shownLook = l
+        if isShown {
+            for entry in entries.values {
+                entry.panel.ignoresMouseEvents = l == .wallpaper && !SystemWindowSettings.clickWallpaperShowsDesktop
+            }
+            refreshReactive(animated: true)
+        }
     }
 
     func show() {
@@ -53,54 +61,92 @@ final class Curtain {
         shownLook = look
         let level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) + 1)
         for s in NSScreen.screens {
+            guard let uuid = screenUUID(s) else { continue }
             let p = NSPanel(contentRect: s.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
             p.level = level
             p.isOpaque = false
             p.backgroundColor = .clear
             p.hasShadow = false
             p.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenNone]
-            // 透出壁纸、而且系统没开「点按墙纸显示桌面」：不用接住点击，桌面图标照常能点、能往桌面拖文件
             p.ignoresMouseEvents = look == .wallpaper && !SystemWindowSettings.clickWallpaperShowsDesktop
-            p.contentView = NSHostingView(rootView: CurtainView(hint: hint, look: look, peek: { [weak self] in self?.peekDesktop() }))
+            let view = BackdropNSView(frame: NSRect(origin: .zero, size: s.frame.size))
+            view.onDoubleClick = { [weak self] in self?.peekDesktop() }
+            p.contentView = view
             p.setFrame(s.frame, display: true)
             p.alphaValue = 0
             p.orderFrontRegardless()
-            NSAnimationContext.runAnimationGroup { $0.duration = 0.35; p.animator().alphaValue = 1 }
-            panels.append(p)
+            entries[uuid] = (p, view, s)
+            NSAnimationContext.runAnimationGroup { $0.duration = 0.3; p.animator().alphaValue = 1 }
+        }
+        refreshReactive(animated: false)
+    }
+
+    /// 根据各块屏当前的场景、聚焦窗口位置与 App 主题色，平滑更新 GPU 背景（静止时 0% CPU）
+    func refreshReactive(animated: Bool = true) {
+        guard isShown, let model else { return }
+        let primaryH = NSScreen.screens.first?.frame.height ?? 0
+        let focusedWin = model.system.focusedWindow()
+        let focusedID = focusedWin?.id
+        for (u, entry) in entries {
+            let scene = model.showingScene[u].flatMap { id in model.contexts.first { $0.id == id } }
+            let st = model.stage.stage(for: u)
+            // 这块屏的活跃窗口：优先系统当前聚焦的窗口（只要在这块屏上），否则取舞台当前格子的窗口
+            let activeWin: WindowInfo?
+            if let fw = focusedWin, model.profile.display(containing: fw.frame.center)?.uuid == u {
+                activeWin = fw
+            } else if let st, let id = st.slots[st.active] ?? st.windows.first {
+                activeWin = model.window(id) ?? model.system.lastKnown(id)
+            } else {
+                activeWin = nil
+            }
+            // 读取最新窗口坐标（CG 全局坐标 → 屏幕内左下原点局部坐标）
+            var localRect: CGRect?
+            if let w = activeWin {
+                let cgFrame = (w.id == focusedID ? w.frame : (model.system.frames(of: [w.id])[w.id] ?? w.frame))
+                if cgFrame.width >= 100 && cgFrame.height >= 80 {
+                    let nsGlobal = CGRect(x: cgFrame.minX, y: primaryH - cgFrame.maxY, width: cgFrame.width, height: cgFrame.height)
+                    let local = CGRect(x: nsGlobal.minX - entry.screen.frame.minX,
+                                       y: nsGlobal.minY - entry.screen.frame.minY,
+                                       width: nsGlobal.width, height: nsGlobal.height)
+                    if local.intersects(entry.view.bounds) { localRect = local }
+                }
+            }
+            // 解析实际风格：单场景专属 > 按场景自动适配 > 全局设置
+            let chosen = scene?.backdrop ?? look
+            let effective: CurtainLook
+            if chosen == .auto {
+                let bundles = (scene?.members.map(\.bundleID) ?? []) + (st?.windows.compactMap { model.window($0)?.bundleID } ?? [])
+                effective = CurtainLook.resolveAuto(sceneName: scene?.name, bundleIDs: bundles, focusedBundleID: activeWin?.bundleID)
+            } else {
+                effective = chosen
+            }
+            let colors = AppColorExtractor.colors(for: activeWin?.bundleID ?? scene?.members.first?.bundleID, pid: activeWin?.pid)
+            var badge = ""
+            if let scene {
+                let mins = model.sceneFocusMinutes(on: u)
+                badge = "\(scene.emoji) \(scene.name)" + (mins >= 1 ? " · 专注 \(mins)m" : "")
+            } else if let w = activeWin {
+                badge = "🪟 \(w.appName)"
+            }
+            let stObj = BackdropState(look: effective, primaryColor: colors.primary, secondaryColor: colors.secondary,
+                                      activeWindowRect: localRect, sceneBadge: badge, hint: hint)
+            entry.view.apply(stObj, animated: animated)
         }
     }
 
     func hide(animated: Bool = true) {
-        let old = panels
-        panels.removeAll()
+        let old = Array(entries.values.map(\.panel))
+        entries.removeAll()
         guard animated else { old.forEach { $0.orderOut(nil) }; return }
-        NSAnimationContext.runAnimationGroup({ $0.duration = 0.3; old.forEach { $0.animator().alphaValue = 0 } }) {
+        NSAnimationContext.runAnimationGroup({ $0.duration = 0.26; old.forEach { $0.animator().alphaValue = 0 } }) {
             old.forEach { $0.orderOut(nil) }
         }
     }
-}
 
-struct CurtainView: View {
-    let hint: String
-    var look: CurtainLook = .glass
-    var peek: () -> Void = {}
-    var body: some View {
-        ZStack(alignment: .bottom) {
-            switch look {
-            case .glass:
-                Glass(material: .underWindowBackground)
-                LinearGradient(colors: [.black.opacity(0.25), .purple.opacity(0.10), .black.opacity(0.35)], startPoint: .top, endPoint: .bottom)
-            case .wallpaper:
-                // 透出壁纸：几乎透明（要能接住点击），只在底部压一点暗让提示看得清；桌面图标也看得见，但点不到
-                Color.white.opacity(0.001)
-                LinearGradient(colors: [.clear, .clear, .black.opacity(0.18)], startPoint: .top, endPoint: .bottom)
-            }
-            Text(hint).font(.system(size: 12, weight: .medium)).foregroundStyle(.white.opacity(look == .glass ? 0.35 : 0.55))
-                .shadow(color: .black.opacity(look == .glass ? 0 : 0.5), radius: 3).padding(.bottom, 26)
-        }
-        .ignoresSafeArea()
-        .contentShape(Rectangle())
-        .onTapGesture(count: 2) { peek() }
+    private func screenUUID(_ s: NSScreen) -> String? {
+        guard let n = s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+              let u = CGDisplayCreateUUIDFromDisplayID(n.uint32Value)?.takeRetainedValue() else { return nil }
+        return CFUUIDCreateString(nil, u) as String
     }
 }
 

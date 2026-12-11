@@ -101,6 +101,13 @@ final class HubState: ObservableObject {
                                keywords: "popup dialog covered tanchuang xiaochuang 弹窗 小窗 挡住 弹出") { post("WeftRescuePopups") })
             a.append(BarAction(id: "temp-float", title: "当前 App 临时浮在上面 / 取消", detail: "动态开关：这会儿切场景不藏它，不需要时再按 ⌃⌥F 取消（不写死）", symbol: "pin", key: "⌃⌥F",
                                keywords: "float pin top linshi xuanfu 临时 悬浮 浮在上面 置顶") { m.toggleTempFloatFocused() })
+            a.append(BarAction(id: "bg-cycle", title: "切换背景氛围（当前：\(m.settings.stageCurtain ? m.settings.curtainLook.title : "已关闭")）",
+                               detail: "循环切换：自动适配 → 氛围光晕 → 聚光灯 → 科技点阵 → 场景极光 → 纯净壁纸 → 毛玻璃", symbol: "sparkles.rectangle.stack",
+                               keywords: "bg backdrop curtain look beijing guangyun dianzhen 背景 幕布 光晕 点阵 聚光灯 极光") {
+                let all = CurtainLook.allCases
+                let cur = all.firstIndex(of: m.settings.curtainLook) ?? -1
+                m.setBackdropLook(all[(cur + 1) % all.count])
+            })
             a.append(BarAction(id: "add-current", title: "把当前窗口加入工作区", detail: "把眼前这个窗口放进当前屏幕的工作区（空格直接填，满格自动扩一格）", symbol: "plus.rectangle.on.rectangle",
                                keywords: "add join current workspace jiaru 加入 当前 窗口 工作区 场景") { m.addWindowToCurrentWorkspace() })
             a.append(BarAction(id: "heal", title: "工作区归位", detail: "把当前工作区的窗口摆回各自格子并置顶，收起后台 App", symbol: "arrow.triangle.2.circlepath",
