@@ -2,6 +2,13 @@ import AppKit
 import SwiftUI
 import WeftCore
 
+/// 禁用 AppKit 自动屏幕边界裁切，防止多屏上下拼接时系统把副屏幕布/灯效面板推回主屏 (0,0)
+private final class FreePanel: NSPanel {
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
+}
+
 /// 舞台模式的「幕布 + 前景穿透灯效」：纯原生 CoreAnimation GPU 双层视图。
 /// - 底层 `BackdropNSView` 贴在所有窗口下面：负责深空星海、赛博点阵扫光、极光流彩、大光晕与场景水印；双击空白处可临时露桌面
 /// - 前景 `AmbientOverlayNSView` 100% 鼠标穿透：负责聚焦窗口霓虹外框、屏幕四边流光、敲字电火花与轻盈流星雨（解决满屏平铺时看不到背后特效的问题）
@@ -12,7 +19,7 @@ final class Curtain {
         let view: BackdropNSView
         let overlayPanel: NSPanel
         let overlayView: AmbientOverlayNSView
-        let screen: NSScreen
+        var screen: NSScreen
     }
 
     private var entries: [String: DisplayEntry] = [:]
@@ -149,7 +156,7 @@ final class Curtain {
         let fxLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.floatingWindow)) - 1)
         for s in NSScreen.screens {
             guard let uuid = screenUUID(s) else { continue }
-            let p = NSPanel(contentRect: s.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            let p = FreePanel(contentRect: s.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
             p.level = bgLevel
             p.isOpaque = false
             p.backgroundColor = .clear
@@ -163,7 +170,7 @@ final class Curtain {
             p.alphaValue = 0
             p.orderFrontRegardless()
 
-            let op = NSPanel(contentRect: s.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            let op = FreePanel(contentRect: s.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
             op.level = fxLevel
             op.isOpaque = false
             op.backgroundColor = .clear
@@ -186,9 +193,58 @@ final class Curtain {
         refreshReactive(animated: false)
     }
 
+    /// 息屏/唤醒或外接屏瞬断重连后，macOS 会把副屏上的无边框面板推回主屏 (0,0) 导致灯效错位、边缘光带切过屏幕中间。
+    /// 这里比对每块屏的最新坐标，只要偏移超过 1px 立刻对齐归位；屏幕增减时重建。
+    @discardableResult
+    func realignIfDrifted() -> Bool {
+        guard isShown else { return false }
+        var liveByUUID: [String: NSScreen] = [:]
+        for s in NSScreen.screens {
+            if let u = screenUUID(s) { liveByUUID[u] = s }
+        }
+        if Set(liveByUUID.keys) != Set(entries.keys) {
+            show()
+            return true
+        }
+        var moved = false
+        for (u, s) in liveByUUID {
+            guard var entry = entries[u] else { continue }
+            let f = s.frame
+            let pDrifted = !entry.panel.frame.equalTo(f)
+            let oDrifted = !entry.overlayPanel.frame.equalTo(f)
+            if pDrifted || oDrifted || !entry.screen.frame.equalTo(f) {
+                entry.screen = s
+                entries[u] = entry
+                if pDrifted { entry.panel.setFrame(f, display: true) }
+                if oDrifted { entry.overlayPanel.setFrame(f, display: true) }
+                moved = true
+            }
+        }
+        if moved { refreshReactive(animated: false) }
+        return moved
+    }
+
     /// 根据各块屏当前的场景、聚焦窗口位置与 App 主题色，平滑更新底层幕布与前景穿透灯效
     func refreshReactive(animated: Bool = true) {
         guard isShown, let model else { return }
+        // 自愈：若系统悄悄挪动过任一幕布/灯效面板，立刻归位再渲染
+        var liveByUUID: [String: NSScreen] = [:]
+        for s in NSScreen.screens {
+            if let u = screenUUID(s) { liveByUUID[u] = s }
+        }
+        if Set(liveByUUID.keys) != Set(entries.keys) {
+            show()
+            return
+        }
+        for (u, s) in liveByUUID {
+            guard var entry = entries[u] else { continue }
+            if !entry.panel.frame.equalTo(s.frame) || !entry.overlayPanel.frame.equalTo(s.frame) {
+                entry.screen = s
+                entries[u] = entry
+                entry.panel.setFrame(s.frame, display: true)
+                entry.overlayPanel.setFrame(s.frame, display: true)
+            }
+        }
         let primaryH = NSScreen.screens.first?.frame.height ?? 0
         let focusedWin = model.system.focusedWindow()
         let focusedID = focusedWin?.id

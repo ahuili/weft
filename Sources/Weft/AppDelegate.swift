@@ -683,8 +683,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     // 屏幕没真的变（还是那几块、位置尺寸一样）就只在舞台里原地重排，不退出舞台
                     let key = Self.screenKey()
                     if self.model.stageActive {
-                        // 息屏/唤醒时扩展屏会短暂消失又回来：系统把它上面的小窗口（边缘感应条）推到主屏左下角，回来后屏幕「没变」，以前就不重建感应条 → 扩展屏的条叠在笔记本左边缘上抢鼠标
-                        if key == self.lastScreenKey { self.model.stage.relayout(); self.model.stageChanged(); self.shelf.rebuildTriggers(); self.deck.refreshPlaceholders(); return }
+                        // 息屏/唤醒时扩展屏会短暂消失又回来：系统把它上面的无边框窗口（边缘感应条、幕布与灯效层）推到主屏 (0,0)，回来后屏幕「没变」也必须立刻对齐归位
+                        if key == self.lastScreenKey {
+                            self.model.stage.relayout()
+                            self.model.stageChanged()
+                            self.shelf.rebuildTriggers()
+                            self.curtain.realignIfDrifted()
+                            self.deck.refreshPlaceholders()
+                            return
+                        }
                         // 真的插拔了屏：舞台不退出。拔掉的屏上的场景先记着（它的窗口被系统挪过来、退到后台，场景随时能在笔记本上摆），
                         // 插回来时那块屏原来的场景自动摆回去
                         self.lastScreenKey = key
@@ -738,10 +745,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // 解锁：锁着的时候没处理的插拔，现在补上
         DistributedNotificationCenter.default().addObserver(forName: Notification.Name("com.apple.screenIsUnlocked"),
                                                             object: nil, queue: .main, using: trigger)
-        // 兜底（挂到统一 2s 心跳，不再单独建定时器）：屏幕组合变了且漏了通知时自动补上
+        // 兜底（挂到统一 2s 心跳，不再单独建定时器）：屏幕组合变了且漏了通知时自动补上；顺便巡检幕布/灯效层是否被系统推歪
         TickCoordinator.shared.register("screenWatchdog") { [weak self] in
-            guard let self, self.screenDebounce == nil, self.model.system.canObserve,
-                  Self.screenKey() != self.lastScreenKey else { return }
+            guard let self, self.screenDebounce == nil, self.model.system.canObserve else { return }
+            if self.curtain.isShown { self.curtain.realignIfDrifted() }
+            guard Self.screenKey() != self.lastScreenKey else { return }
             self.model.stageLog.append(AppModel.clock.string(from: Date()) + " 屏幕组合变了但没处理过（当时锁屏？），现在补上")
             trigger(Notification(name: NSApplication.didChangeScreenParametersNotification))
         }
