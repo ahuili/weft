@@ -15,8 +15,11 @@ final class FakeWindows: WindowActions {
     var wins: [WindowInfo]
     var prof: DisplayProfile
     var log: [String] = []
-    /// 模拟 App 的最小宽度
+    /// 模拟 App 的最小宽度 / 最小高度
     var minWidth: [UInt32: CGFloat] = [:]
+    var minHeight: [UInt32: CGFloat] = [:]
+    /// 模拟系统原生隐藏的 App（⌘H）
+    var hiddenBundles = Set<String>()
     init(_ w: [WindowInfo], _ p: DisplayProfile) { wins = w; prof = p }
     /// 模拟锁屏：AX 看不到任何窗口，但窗口都还在
     var locked = false
@@ -29,6 +32,7 @@ final class FakeWindows: WindowActions {
         guard let i = wins.firstIndex(where: { $0.id == id }) else { return false }
         var f = f
         if let m = minWidth[id], f.width < m { f.size.width = m }
+        if let mh = minHeight[id], f.height < mh { f.size.height = mh }
         wins[i].frame = f
         wins[i].displayUUID = prof.display(containing: f.center)?.uuid
         log.append("frame \(id) \(f)")
@@ -43,6 +47,28 @@ final class FakeWindows: WindowActions {
         wins[i].isMinimized = m
         return true
     }
+    func hideApp(bundleID: String) -> Bool {
+        guard !bundleID.isEmpty, !hiddenBundles.contains(bundleID) else { return false }
+        hiddenBundles.insert(bundleID)
+        log.append("hideApp \(bundleID)")
+        return true
+    }
+    func unhideApp(bundleID: String) -> Bool {
+        guard hiddenBundles.remove(bundleID) != nil else { return false }
+        log.append("unhideApp \(bundleID)")
+        return true
+    }
+    func isAppHidden(bundleID: String) -> Bool { hiddenBundles.contains(bundleID) }
+}
+
+/// 构造旧版角落停靠 + 强接管配置的 StageManager，用于回归测试旧模式兼容性
+func legacyStage(actions: WindowActions, stash: StashManager) -> StageManager {
+    let s = StageManager(actions: actions, stash: stash)
+    s.hideStrategy = .offscreenPark
+    s.freeFloatUnassigned = false
+    s.autoPromote = true
+    s.autoSnapBack = true
+    return s
 }
 
 let laptop = DisplayInfo(id: 1, uuid: "LAPTOP", name: "内建显示器",
@@ -238,7 +264,7 @@ check(gQuad.count == 4 && gQuad[0].minX == gQuad[2].minX && gQuad[0].minY == gQu
 
 let fake4 = FakeWindows(sampleWindows(both), both)
 let stash4 = StashManager(actions: fake4, store: Store(dir: tmp.appendingPathComponent("stage")))
-let stage = StageManager(actions: fake4, stash: stash4); stage.verifyDelay = 0
+let stage = legacyStage(actions: fake4, stash: stash4); stage.verifyDelay = 0
 stage.promoteDelay = 0
 let preStage = Dictionary(fake4.wins.map { ($0.id, $0.frame) }, uniquingKeysWith: { a, _ in a })
 func fr(_ id: UInt32) -> CGRect { fake4.wins.first { $0.id == id }!.frame }
@@ -287,7 +313,7 @@ check(fr(13) == preStage[13] && fr(11) == preStage[11], "后台窗口回到进�
 
 // AI 场景
 let fake5 = FakeWindows(sampleWindows(both), both)
-let stage5 = StageManager(actions: fake5, stash: StashManager(actions: fake5, store: Store(dir: tmp.appendingPathComponent("stage5")))); stage5.verifyDelay = 0
+let stage5 = legacyStage(actions: fake5, stash: StashManager(actions: fake5, store: Store(dir: tmp.appendingPathComponent("stage5")))); stage5.verifyDelay = 0
 stage5.apply(scene: [("DELL", StageSpec(.split, ratio: 0.6), [11, 31]), ("LAPTOP", StageSpec(.focus), [21])])
 check(stage5.isActive && stage5.stages["DELL"]?.slots == [11, 31] && stage5.stages["LAPTOP"]?.slots == [21], "应用 AI 场景 \(stage5.stages)")
 check(external.visible.contains(fake5.wins.first { $0.id == 31 }!.frame), "iTerm 被搬到外接屏")
@@ -320,7 +346,7 @@ check(fake5.wins[w41].frame == stage5.slotFrames("DELL")[dellAfter.slots.firstIn
 do {
     let f7 = FakeWindows(sampleWindows(solo), solo)
     let sm7 = StashManager(actions: f7, store: Store(dir: tmp.appendingPathComponent("stage7insert")))
-    let st7 = StageManager(actions: f7, stash: sm7); st7.verifyDelay = 0; st7.promoteDelay = 0
+    let st7 = legacyStage(actions: f7, stash: sm7); st7.verifyDelay = 0; st7.promoteDelay = 0
     st7.enter(focused: 11)
     let u = st7.stages.keys.first!
     st7.setSpec(StageSpec(.split), display: u, fill: f7.wins.filter { $0.id == 12 })
@@ -355,7 +381,7 @@ do {
 do {
     let f6 = FakeWindows(sampleWindows(solo), solo)
     let sm6 = StashManager(actions: f6, store: Store(dir: tmp.appendingPathComponent("stage6")))
-    let st6 = StageManager(actions: f6, stash: sm6); st6.verifyDelay = 0; st6.promoteDelay = 0
+    let st6 = legacyStage(actions: f6, stash: sm6); st6.verifyDelay = 0; st6.promoteDelay = 0
     st6.enter(focused: 13)
     let hidden = sm6.entries.first!.windowID
     func pullBack() { let i = f6.wins.firstIndex { $0.id == hidden }!; f6.wins[i].frame = CGRect(x: 200, y: 100, width: 900, height: 700); f6.wins[i].zIndex = 50 }
@@ -385,7 +411,7 @@ do {
 do {
     let f7 = FakeWindows(sampleWindows(solo), solo)
     f7.minWidth[21] = 1000   // 微信假装最小 1000 宽
-    let st7 = StageManager(actions: f7, stash: StashManager(actions: f7, store: Store(dir: tmp.appendingPathComponent("stage7"))))
+    let st7 = legacyStage(actions: f7, stash: StashManager(actions: f7, store: Store(dir: tmp.appendingPathComponent("stage7"))))
     st7.verifyDelay = 0
     st7.enter(focused: 13)
     var relaid = false
@@ -402,7 +428,7 @@ do {
 // App 先接受窄尺寸、过一会儿自己弹回更宽（企业微信）：对账时补学最小宽度
 do {
     let f9 = FakeWindows(sampleWindows(solo), solo)
-    let st9 = StageManager(actions: f9, stash: StashManager(actions: f9, store: Store(dir: tmp.appendingPathComponent("stage9"))))
+    let st9 = legacyStage(actions: f9, stash: StashManager(actions: f9, store: Store(dir: tmp.appendingPathComponent("stage9"))))
     st9.verifyDelay = 0; st9.promoteDelay = 0
     st9.enter(focused: 13)
     st9.setSpec(StageSpec(.split), fill: [21].compactMap { id in f9.wins.first { $0.id == id } })
@@ -418,7 +444,7 @@ do {
 do {
     let f = FakeWindows(sampleWindows(solo), solo)
     let sm = StashManager(actions: f, store: Store(dir: tmp.appendingPathComponent("stage10")))
-    let st = StageManager(actions: f, stash: sm); st.verifyDelay = 0; st.promoteDelay = 0; st.settleDelay = 0
+    let st = legacyStage(actions: f, stash: sm); st.verifyDelay = 0; st.promoteDelay = 0; st.settleDelay = 0
     func w(_ id: UInt32) -> WindowInfo { f.wins.first { $0.id == id }! }
     func idx(_ id: UInt32) -> Int { f.wins.firstIndex { $0.id == id }! }
     st.enter(focused: 13)
@@ -491,7 +517,7 @@ check(StageManager.ratio(afterResizing: 1, of: StageSpec(.split), from: CGRect(x
 // 按格子摆：空着的格子保持位置，别的窗口不往前挤
 do {
     let f = FakeWindows(sampleWindows(solo), solo)
-    let st = StageManager(actions: f, stash: StashManager(actions: f, store: Store(dir: tmp.appendingPathComponent("stage12")))); st.verifyDelay = 0
+    let st = legacyStage(actions: f, stash: StashManager(actions: f, store: Store(dir: tmp.appendingPathComponent("stage12")))); st.verifyDelay = 0
     st.applySlots([("LAPTOP", StageSpec(.split), [nil, 21])])
     check(st.stages["LAPTOP"]?.slots == [nil, 21] && f.wins.first { $0.id == 21 }!.frame == st.slotFrames("LAPTOP")[1], "场景里第一格的窗口关了：第二格的窗口还在右边，不挪到左边")
     st.exit()
@@ -520,7 +546,7 @@ do {
 do {
     let f = FakeWindows(sampleWindows(both), both)
     let sm = StashManager(actions: f, store: Store(dir: tmp.appendingPathComponent("stage11")))
-    let st = StageManager(actions: f, stash: sm); st.verifyDelay = 0; st.promoteDelay = 0; st.settleDelay = 0
+    let st = legacyStage(actions: f, stash: sm); st.verifyDelay = 0; st.promoteDelay = 0; st.settleDelay = 0
     f.spaces = ["LAPTOP": 1, "DELL": 7]
     func w(_ id: UInt32) -> WindowInfo { f.wins.first { $0.id == id }! }
     st.enter(focused: 31)
@@ -603,7 +629,7 @@ do {
 do {
     let f8 = FakeWindows(sampleWindows(solo), solo)
     let sm8 = StashManager(actions: f8, store: Store(dir: tmp.appendingPathComponent("stage8")))
-    let st8 = StageManager(actions: f8, stash: sm8); st8.verifyDelay = 0; st8.promoteDelay = 0
+    let st8 = legacyStage(actions: f8, stash: sm8); st8.verifyDelay = 0; st8.promoteDelay = 0
     st8.enter(focused: 13)
     let hiddenCount = sm8.entries.count
     f8.locked = true
@@ -801,7 +827,7 @@ do {
     let lc = SceneCombo(name: "a+b", emoji: "🔗", parts: [], linked: true)
     check((try? JSONDecoder().decode(SceneCombo.self, from: JSONEncoder().encode(lc)))?.isLinked == true, "绑定能存能读")
     let f5 = FakeWindows(sampleWindows(both), both)
-    let sm = StageManager(actions: f5, stash: StashManager(actions: f5, store: Store(dir: tmp.appendingPathComponent("float"))))
+    let sm = legacyStage(actions: f5, stash: StashManager(actions: f5, store: Store(dir: tmp.appendingPathComponent("float"))))
     let w0 = f5.wins.first { $0.frame.width >= 400 && $0.frame.height >= 300 }!
     check(sm.stageable(w0), "普通窗口能上台")
     sm.floatingApps = [w0.bundleID]
@@ -812,7 +838,7 @@ do {
 do {
     let f = FakeWindows(sampleWindows(solo), solo)
     let sm = StashManager(actions: f, store: Store(dir: tmp.appendingPathComponent("companion")))
-    let st = StageManager(actions: f, stash: sm); st.verifyDelay = 0; st.promoteDelay = 0; st.settleDelay = 0
+    let st = legacyStage(actions: f, stash: sm); st.verifyDelay = 0; st.promoteDelay = 0; st.settleDelay = 0
     st.enter(focused: 13)
     st.reconcile()
     check(!st.companions.contains(21), "原来就开着的窗口不算附属窗口")
@@ -847,7 +873,7 @@ do {
 do {
     let f9 = FakeWindows(sampleWindows(both), both)
     let sm9 = StashManager(actions: f9, store: Store(dir: tmp.appendingPathComponent("stage9move")))
-    let st9 = StageManager(actions: f9, stash: sm9); st9.verifyDelay = 0; st9.promoteDelay = 0; st9.settleDelay = 0
+    let st9 = legacyStage(actions: f9, stash: sm9); st9.verifyDelay = 0; st9.promoteDelay = 0; st9.settleDelay = 0
     let w = { (id: UInt32) in f9.wins.first { $0.id == id }! }
     st9.applySlots([("LAPTOP", StageSpec(.split), [41, 21]), ("DELL", StageSpec(.focus), [11])])
     var moved: [(UInt32, String)] = []
@@ -912,7 +938,7 @@ do {
 do {
     let f8 = FakeWindows(sampleWindows(solo), solo)
     let sm8 = StashManager(actions: f8, store: Store(dir: tmp.appendingPathComponent("stage8stack")))
-    let st8 = StageManager(actions: f8, stash: sm8); st8.verifyDelay = 0; st8.promoteDelay = 0; st8.settleDelay = 0
+    let st8 = legacyStage(actions: f8, stash: sm8); st8.verifyDelay = 0; st8.promoteDelay = 0; st8.settleDelay = 0
     st8.enter(focused: 13)
     let u = "LAPTOP"
     st8.setSpec(StageSpec(.focus), display: u)
@@ -959,6 +985,92 @@ do {
     st8.setSpec(StageSpec(.quad), display: u, fill: [w(31), w(41)])
     check(!st8.canStack(display: u, slot: 0) || st8.slotFrames(u)[0].width >= 640, "格子太小不让叠")
     st8.exit()
+}
+
+// MARK: - v1 新架构：原生隐藏 + 显式工作区（Opt-in）+ 声明式规则 + 关键 Bug 回归
+
+do {
+    // 1. HybridFocus 默认行为：零角落藏窗、多屏安全原生隐藏、随手 App 不隐藏、退出时全恢复
+    let f = FakeWindows(sampleWindows(both), both)
+    let sm = StashManager(actions: f, store: Store(dir: tmp.appendingPathComponent("v1-hybrid")))
+    let st = StageManager(actions: f, stash: sm)
+    st.verifyDelay = 0; st.promoteDelay = 0; st.settleDelay = 0
+    st.floatingApps = ["com.electron.lark"]
+    check(st.hideStrategy == .hybridFocus && st.freeFloatUnassigned && !st.autoSnapBack, "v1 默认策略：hybridFocus + freeFloat + 不强制吸回")
+    // DELL 放 Chrome(11)，LAPTOP 放 iTerm(31)
+    st.applySlots([(display: "DELL", spec: StageSpec(.full), slots: [11], stacks: [:]),
+                   (display: "LAPTOP", spec: StageSpec(.focus), slots: [31], stacks: [:])])
+    check(sm.entries.isEmpty, "hybridFocus 下绝不把窗口塞进屏幕角落 stash \(sm.entries)")
+    check(f.hiddenBundles.contains("com.tencent.xinWeChat"), "未上台的微信被原生隐藏")
+    check(!f.hiddenBundles.contains("com.google.Chrome"), "Chrome 在外接屏上使用中，多屏安全：绝不隐藏 Chrome")
+    check(!f.hiddenBundles.contains("com.electron.lark"), "随手 App（飞书）不被隐藏")
+    // 切回微信工作区：自动取消原生隐藏，并把不再上台的 iTerm 原生隐藏
+    st.applySlots([(display: "LAPTOP", spec: StageSpec(.focus), slots: [21], stacks: [:])])
+    check(!f.hiddenBundles.contains("com.tencent.xinWeChat"), "切回微信时自动 unhide")
+    check(f.hiddenBundles.contains("com.googlecode.iterm2"), "换下的 iTerm 被原生隐藏")
+    check(sm.entries.isEmpty, "切换工作区全程零角落藏窗")
+    // 2. Opt-in 自由浮动：用户点 Dock / ⌘Tab 打开飞书或未归类窗口，不抢工作区、reconcile 也不把它扫走
+    check(st.focusChanged(41) == .ignored && st.stages["LAPTOP"]?.slots == [21], "v1 自由浮动：切到未归类窗口不抢当前工作区")
+    f.hiddenBundles.remove("com.googlecode.iterm2")
+    st.reconcile()
+    check(!f.hiddenBundles.contains("com.googlecode.iterm2"), "reconcile 不会把用户临时打开的 App 重新扫走")
+    // 3. 尊重手拖（autoSnapBack = false）：轻轻挪偏不自动弹回；点归位才对齐
+    let origTarget = st.slotFrames("LAPTOP")[0]
+    let wi = f.wins.firstIndex { $0.id == 21 }!
+    f.wins[wi].frame = origTarget.offsetBy(dx: 50, dy: 20)
+    check(!st.settle(released: true) && f.wins[wi].frame != origTarget, "autoSnapBack=false 时挪歪不强制吸回")
+    st.heal()
+    check(f.wins[wi].frame == origTarget, "点击「归位」后窗口重新贴合格子")
+    // 退出时恢复所有隐藏 App
+    st.exit()
+    check(f.hiddenBundles.isEmpty && st.hiddenApps.isEmpty, "退出工作区模式时恢复所有原生隐藏的 App")
+}
+
+do {
+    // 4. RaiseOnly 策略：完全不隐藏任何 App，也不藏角落
+    let f = FakeWindows(sampleWindows(both), both)
+    let sm = StashManager(actions: f, store: Store(dir: tmp.appendingPathComponent("v1-raise")))
+    let st = StageManager(actions: f, stash: sm)
+    st.hideStrategy = .raiseOnly; st.verifyDelay = 0
+    st.applySlots([(display: "LAPTOP", spec: StageSpec(.focus), slots: [31], stacks: [:])])
+    check(f.hiddenBundles.isEmpty && sm.entries.isEmpty, "raiseOnly 不隐藏 App 也不挪角落")
+}
+
+do {
+    // 5. 声明式匹配规则（titleKeyword & matchAppOnly）：重启后窗口 ID 全变，依然强匹配
+    let live = sampleWindows(both)
+    let m1 = WorkContext.Member(bundleID: "com.google.Chrome", title: "旧标题", lastWindowID: 99999, titleKeyword: "财报")
+    let m2 = WorkContext.Member(bundleID: "com.tencent.xinWeChat", title: "旧微信名", lastWindowID: 88888, matchAppOnly: true)
+    let res = ContextResolver.resolveAll([[m1, m2]], in: live)
+    check(res.windows[0] == [12, 21] && res.strong[0] == [true, true], "声明式规则跨重启稳定强匹配 \(res)")
+}
+
+do {
+    // 6. 最小高度学习（企业微信等场景）：即使开启 autoSnapBack 也不无限吸回
+    let f = FakeWindows(sampleWindows(solo), solo)
+    let wi = f.wins.firstIndex { $0.id == 21 }!
+    f.minHeight[21] = 1000
+    let sm = StashManager(actions: f, store: Store(dir: tmp.appendingPathComponent("v1-minh")))
+    let st = legacyStage(actions: f, stash: sm)
+    st.verifyDelay = 0; st.promoteDelay = 0; st.settleDelay = 0
+    st.applySlots([(display: "LAPTOP", spec: StageSpec(.focus), slots: [21], stacks: [:])])
+    let target = st.slotFrames("LAPTOP")[0]
+    f.wins[wi].frame = CGRect(x: target.minX, y: target.minY, width: target.width, height: 1000)
+    let t0 = Date().addingTimeInterval(5)
+    _ = st.settle(released: false, now: t0)
+    check(!st.settle(released: false, now: t0.addingTimeInterval(2)), "发现最小高度约束后不再强行吸回")
+    check(st.learnedMinHeight[21] == 1000, "记住窗口最小高度")
+}
+
+do {
+    // 7. 旧版 settings.json 自动迁移到 v1 默认，已迁移用户的自定义选择不被覆盖
+    let oldJSON = #"{"setupDone":true,"stageCurtain":true,"stageAutoPromote":true}"#.data(using: .utf8)!
+    let migrated = try! JSONDecoder().decode(WeftSettings.self, from: oldJSON)
+    check(migrated.v1Migrated == true && migrated.hideStrategy == .hybridFocus && migrated.freeFloatUnassigned && !migrated.stageCurtain && !migrated.autoSnapBack,
+          "旧版 settings.json 自动迁移至 v1 默认")
+    let customJSON = #"{"setupDone":true,"v1Migrated":true,"hideStrategy":"raiseOnly","stageCurtain":true,"freeFloatUnassigned":false}"#.data(using: .utf8)!
+    let custom = try! JSONDecoder().decode(WeftSettings.self, from: customJSON)
+    check(custom.hideStrategy == .raiseOnly && custom.stageCurtain && !custom.freeFloatUnassigned, "已迁移用户的自定义配置保持不变")
 }
 
 print("\n离线测试：\(passes) 通过，\(failures) 失败")

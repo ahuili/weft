@@ -73,8 +73,34 @@ public enum Trigger: Codable, Equatable {
 
 public enum ShelfEdge: String, Codable, CaseIterable { case left, right, off }
 
-/// 舞台模式时桌面怎么盖：毛玻璃（干净）/ 透出壁纸（好看）。两种都会挡住对桌面的点击，防止「点按墙纸显示桌面」把窗口推开
+/// 舞台模式时桌面怎么盖：毛玻璃（干净）/ 透出壁纸（好看）。
 public enum CurtainLook: String, Codable, CaseIterable { case glass, wallpaper }
+
+/// 切换工作区（场景）时如何处理其他后台窗口：
+/// - hybridFocus：置顶排版 + 对所有屏都未使用的非随手 App 调用系统原生隐藏（⌘H）。零角落阴影、零插拔屏错位、零弹窗误藏
+/// - raiseOnly：只把目标工作区窗口排版并置顶，不隐藏任何其他窗口（最轻、零副作用）
+/// - offscreenPark：旧版角落 1px 停靠（保留兼容）
+public enum HideStrategy: String, Codable, CaseIterable {
+    case hybridFocus
+    case raiseOnly
+    case offscreenPark
+
+    public var title: String {
+        switch self {
+        case .hybridFocus: return "原生隐藏（推荐）"
+        case .raiseOnly: return "仅置顶覆盖"
+        case .offscreenPark: return "旧版角落停靠"
+        }
+    }
+
+    public var note: String {
+        switch self {
+        case .hybridFocus: return "切工作区时排版置顶，并原生隐藏未使用的 App（等同 ⌘H），告别角落阴影和拔屏乱飞"
+        case .raiseOnly: return "只把工作区窗口摆好并置顶，完全不隐藏任何 App，最轻无打扰"
+        case .offscreenPark: return "把其他窗口挪到屏幕角落 1px 处（旧方案，容易与系统/调度中心冲突）"
+        }
+    }
+}
 
 /// 用户偏好。存 settings.json；新增字段都有默认值，旧文件可直接读。
 /// 数字槽位用哪个修饰键：修饰键+数字 = 跳到那个窗口，修饰键+⇧+数字 = 把当前窗口钉到那里
@@ -131,12 +157,22 @@ public struct WeftSettings: Codable, Equatable {
     public var shelfHandleY: Double = 0.5
     /// 舞台窗口之间的间隙
     public var stageGap: Double = 10
-    /// 舞台模式时用毛玻璃盖住桌面图标
-    public var stageCurtain = true
+    /// 舞台模式时用毛玻璃盖住桌面图标（v1 默认关闭，桌面文件随时可点）
+    public var stageCurtain = false
     /// 幕布的样子
     public var curtainLook: CurtainLook = .glass
-    /// 舞台模式下，你用 ⌘Tab / 点 Dock 切到的窗口自动上台
-    public var stageAutoPromote = true
+    /// 舞台模式下，你用 ⌘Tab / 点 Dock 切到的窗口自动上台（仅在 freeFloatUnassigned == false 时生效）
+    public var stageAutoPromote = false
+    /// 后台窗口隔离策略（v1 默认原生隐藏 + 置顶覆盖）
+    public var hideStrategy: HideStrategy = .hybridFocus
+    /// 显式工作区模式（Opt-in）：未归类/临时点开的窗口默认自由浮动，不抢场景、不建临时场景、不弹倒计时卡片
+    public var freeFloatUnassigned = true
+    /// 手动挪动窗口后是否强制吸回格子（false = 尊重手拖，按需用「归位」或拖入预览）
+    public var autoSnapBack = false
+    /// 切到工作区时自动打开尚未运行的成员 App
+    public var autoLaunchMissing = false
+    /// 是否已完成 v1 默认策略迁移（新创建的设置默认已是 v1；旧版 JSON 缺少该字段时触发一次迁移）
+    public var v1Migrated: Bool? = true
     /// 数字槽位的修饰键
     /// 默认关：⌥+数字会占掉 ¡™£¢∞ 这些符号，而且又是 18 个要记的键。想用的人在设置里打开
     public var slotModifier: SlotModifier = .off
@@ -148,7 +184,7 @@ public struct WeftSettings: Codable, Equatable {
     public init() {}
 
     enum CodingKeys: String, CodingKey {
-        case setupDone, hubTrigger, quickSwitch, stageTrigger, shelfEdge, shelfTrigger, sceneTrigger, shelfDelay, shelfHandle, shelfHandleY, stageGap, stageCurtain, curtainLook, stageAutoPromote, slotModifier, sceneSwipe, floatingApps
+        case setupDone, hubTrigger, quickSwitch, stageTrigger, shelfEdge, shelfTrigger, sceneTrigger, shelfDelay, shelfHandle, shelfHandleY, stageGap, stageCurtain, curtainLook, stageAutoPromote, hideStrategy, freeFloatUnassigned, autoSnapBack, autoLaunchMissing, v1Migrated, slotModifier, sceneSwipe, floatingApps
     }
 
     public init(from decoder: Decoder) throws {
@@ -168,9 +204,23 @@ public struct WeftSettings: Codable, Equatable {
         stageCurtain = (try? c.decode(Bool.self, forKey: .stageCurtain)) ?? d.stageCurtain
         curtainLook = (try? c.decode(CurtainLook.self, forKey: .curtainLook)) ?? d.curtainLook
         stageAutoPromote = (try? c.decode(Bool.self, forKey: .stageAutoPromote)) ?? d.stageAutoPromote
+        hideStrategy = (try? c.decode(HideStrategy.self, forKey: .hideStrategy)) ?? d.hideStrategy
+        freeFloatUnassigned = (try? c.decode(Bool.self, forKey: .freeFloatUnassigned)) ?? d.freeFloatUnassigned
+        autoSnapBack = (try? c.decode(Bool.self, forKey: .autoSnapBack)) ?? d.autoSnapBack
+        autoLaunchMissing = (try? c.decode(Bool.self, forKey: .autoLaunchMissing)) ?? d.autoLaunchMissing
+        v1Migrated = try? c.decode(Bool.self, forKey: .v1Migrated)
         slotModifier = (try? c.decode(SlotModifier.self, forKey: .slotModifier)) ?? d.slotModifier
         sceneSwipe = (try? c.decode(Bool.self, forKey: .sceneSwipe)) ?? d.sceneSwipe
         floatingApps = (try? c.decode([String].self, forKey: .floatingApps)) ?? d.floatingApps
+        // 从 v0.7 升级到 v1：一次性切到新默认（关掉挡桌面的幕布、启用原生隐藏 + 自由浮动 + 按需归位）
+        if v1Migrated != true {
+            v1Migrated = true
+            stageCurtain = false
+            hideStrategy = .hybridFocus
+            freeFloatUnassigned = true
+            autoSnapBack = false
+            stageAutoPromote = false
+        }
     }
 
     public static func load(_ store: Store = .shared) -> WeftSettings { store.load(WeftSettings.self, "settings.json") ?? WeftSettings() }

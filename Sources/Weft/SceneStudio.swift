@@ -291,6 +291,16 @@ struct StudioView: View {
             VStack(spacing: 6) {
                 Button { state.selected = model.createScene(on: state.previewDisplay) } label: { Label("新场景", systemImage: "plus").frame(maxWidth: .infinity) }
                     .controlSize(.large)
+                let autoCount = model.contexts.filter { $0.autoSolo == true }.count
+                if autoCount > 0 {
+                    Button {
+                        let n = model.clearAllAutoSolos()
+                        Toast.show("🧹 已将 \(n) 个旧版自动临时场景收入回收站", seconds: 2)
+                    } label: {
+                        Label("清理 \(autoCount) 个自动临时场景", systemImage: "sparkles.rectangle.stack").font(.system(size: 11)).frame(maxWidth: .infinity)
+                    }
+                    .controlSize(.small)
+                }
                 VStack(alignment: .leading, spacing: 5) {
                     Text(model.organizing ? "AI 正在看你的窗口…" : "AI 帮我建一批").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
                         .padding(.leading, 2).padding(.top, 4)
@@ -524,6 +534,9 @@ struct SlotCell: View {
     @State private var targeted = false
     @State private var hover = false
     @State private var stackTargeted = false
+    @State private var editingRule = false
+    @State private var ruleKeyword = ""
+    @State private var ruleAppOnly = false
 
     /// 格子底下的一条：压在下面的窗口（点一下拿掉），和「叠一个」。把窗口拖到这一条上 = 叠上去；拖到格子别处 = 换掉
     var stackStrip: some View {
@@ -574,12 +587,23 @@ struct SlotCell: View {
                     if slot?.elsewhere == true {
                         Text("在别的系统桌面上").font(.system(size: 9, weight: .bold)).foregroundStyle(.orange)
                     }
+                    if let m = slot?.member, let ruleText = ruleBadge(m) {
+                        Text(ruleText).font(.system(size: 9, weight: .semibold)).foregroundStyle(.white.opacity(0.95))
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(Capsule().fill(Color.purple.opacity(0.75)))
+                    }
                 } else if let m = slot?.member, !m.bundleID.isEmpty {
                     if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: m.bundleID) {
                         Image(nsImage: NSWorkspace.shared.icon(forFile: url.path)).resizable().frame(width: 34, height: 34).opacity(0.7)
                     }
                     Text("\(model.appName(bundleID: m.bundleID)) · 现在没开").font(.system(size: 11, weight: .semibold))
-                    Text("摆这个场景时自动打开").font(.system(size: 10)).foregroundStyle(.secondary)
+                    if let ruleText = ruleBadge(m) {
+                        Text(ruleText).font(.system(size: 9, weight: .semibold)).foregroundStyle(.white.opacity(0.9))
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(Capsule().fill(Color.purple.opacity(0.6)))
+                    } else {
+                        Text("摆这个场景时自动打开").font(.system(size: 10)).foregroundStyle(.secondary)
+                    }
                 } else {
                     Image(systemName: "plus.rectangle.on.rectangle").font(.system(size: 22, weight: .light))
                     Text("拖一个窗口进来，或点这里挑").font(.system(size: 11))
@@ -604,11 +628,53 @@ struct SlotCell: View {
         .contentShape(Rectangle())
         .onHover { hover = $0 }
         .onTapGesture { onPick() }
+        .contextMenu {
+            if let m = slot?.member, !m.bundleID.isEmpty {
+                Button(m.matchAppOnly == true ? "取消「仅按 App 匹配」" : "📌 仅按 App 匹配（单窗软件最稳）") {
+                    model.setSceneSlotRule(sceneID, index, keyword: m.titleKeyword, appOnly: m.matchAppOnly != true)
+                }
+                Button("🏷 设置标题关键词匹配规则…") {
+                    ruleKeyword = m.titleKeyword ?? ""
+                    ruleAppOnly = m.matchAppOnly == true
+                    editingRule = true
+                }
+                if m.titleKeyword != nil || m.matchAppOnly == true {
+                    Button("清除匹配规则") {
+                        model.setSceneSlotRule(sceneID, index, keyword: nil, appOnly: false)
+                    }
+                }
+                Divider()
+                Button("移除这一格") { model.setSceneSlot(sceneID, index, nil) }
+            }
+        }
+        .popover(isPresented: $editingRule) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("声明式匹配规则").font(.system(size: 13, weight: .bold))
+                Text("重启或切换标签页后，按规则稳定认回该窗口，不再错配。").font(.system(size: 11)).foregroundStyle(.secondary)
+                TextField("标题包含关键词（如：AI、工作、weft）", text: $ruleKeyword).textFieldStyle(.roundedBorder)
+                Toggle("不看标题，仅按 App 匹配（适合单窗口 App）", isOn: $ruleAppOnly).font(.system(size: 12))
+                HStack {
+                    Spacer()
+                    Button("取消") { editingRule = false }
+                    Button("保存") {
+                        model.setSceneSlotRule(sceneID, index, keyword: ruleKeyword, appOnly: ruleAppOnly)
+                        editingRule = false
+                    }.buttonStyle(.borderedProminent).tint(.purple)
+                }
+            }
+            .padding(14).frame(width: 280)
+        }
         .dropDestination(for: String.self) { items, _ in
             guard let s = items.first, let id = UInt32(s), let w = model.window(id) else { return false }
             withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { model.setSceneSlot(sceneID, index, w) }
             return true
         } isTargeted: { targeted = $0 }
+    }
+
+    private func ruleBadge(_ m: WorkContext.Member) -> String? {
+        if let kw = m.titleKeyword, !kw.isEmpty { return "规则：含「\(kw)」" }
+        if m.matchAppOnly == true { return "规则：按 App" }
+        return nil
     }
 }
 

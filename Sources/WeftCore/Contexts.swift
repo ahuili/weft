@@ -8,8 +8,13 @@ public struct WorkContext: Codable, Identifiable, Equatable {
         public var bundleID: String
         public var title: String
         public var lastWindowID: UInt32?
-        public init(bundleID: String, title: String, lastWindowID: UInt32? = nil) {
+        /// 声明式匹配规则：窗口标题包含此关键词（不区分大小写）即稳定命中，重启/切标签后也不失效
+        public var titleKeyword: String?
+        /// 声明式匹配规则：仅按 App 匹配（不挑具体标题，适合单窗 App 如微信/终端/Codex）
+        public var matchAppOnly: Bool?
+        public init(bundleID: String, title: String, lastWindowID: UInt32? = nil, titleKeyword: String? = nil, matchAppOnly: Bool? = nil) {
             self.bundleID = bundleID; self.title = title; self.lastWindowID = lastWindowID
+            self.titleKeyword = titleKeyword; self.matchAppOnly = matchAppOnly
         }
     }
 
@@ -163,6 +168,13 @@ public enum ContextResolver {
                 used.insert(id); out.append(w); continue
             }
             let cands = live.filter { $0.bundleID == m.bundleID && !used.contains($0.id) }
+            if let kw = m.titleKeyword?.trimmingCharacters(in: .whitespaces), !kw.isEmpty,
+               let hit = cands.first(where: { $0.title.localizedCaseInsensitiveContains(kw) }) {
+                used.insert(hit.id); out.append(hit); continue
+            }
+            if m.matchAppOnly == true, let hit = cands.first {
+                used.insert(hit.id); out.append(hit); continue
+            }
             if let best = cands.max(by: { WindowMatcher.similarity($0.title, m.title) < WindowMatcher.similarity($1.title, m.title) }),
                WindowMatcher.similarity(best.title, m.title) > 0.6 || cands.count == 1 && m.title.isEmpty {
                 used.insert(best.id); out.append(best)
@@ -186,11 +198,29 @@ public enum ContextResolver {
         var claimed = Set<UInt32>()
         var usedIn = groups.map { _ in Set<UInt32>() }
         for (g, ms) in groups.enumerated() {
+            // 1a. 声明式关键词规则优先（稳定跨重启 / 跨标签页）
             for (k, m) in ms.enumerated() where !m.bundleID.isEmpty {
+                if let kw = m.titleKeyword?.trimmingCharacters(in: .whitespaces), !kw.isEmpty {
+                    let cands = live.filter { $0.bundleID == m.bundleID && !usedIn[g].contains($0.id) && $0.title.localizedCaseInsensitiveContains(kw) }
+                    if let hit = cands.first(where: { !claimed.contains($0.id) }) ?? cands.first {
+                        out[g][k] = hit.id; strong[g][k] = true; usedIn[g].insert(hit.id); claimed.insert(hit.id)
+                    }
+                }
+            }
+            // 1b. 上一次的窗口编号
+            for (k, m) in ms.enumerated() where !m.bundleID.isEmpty && out[g][k] == nil {
                 if let id = m.lastWindowID, live.contains(where: { $0.id == id && $0.bundleID == m.bundleID }), !usedIn[g].contains(id) {
                     out[g][k] = id; strong[g][k] = true; usedIn[g].insert(id); claimed.insert(id)
                 }
             }
+            // 1c. 声明式仅按 App 匹配
+            for (k, m) in ms.enumerated() where !m.bundleID.isEmpty && out[g][k] == nil && m.matchAppOnly == true {
+                let cands = live.filter { $0.bundleID == m.bundleID && !usedIn[g].contains($0.id) }
+                if let hit = cands.first(where: { !claimed.contains($0.id) }) ?? cands.first {
+                    out[g][k] = hit.id; strong[g][k] = true; usedIn[g].insert(hit.id); claimed.insert(hit.id)
+                }
+            }
+            // 1d. 标题相似度 > 0.6
             for (k, m) in ms.enumerated() where !m.bundleID.isEmpty && out[g][k] == nil && !m.title.isEmpty {
                 let cands = live.filter { $0.bundleID == m.bundleID && !usedIn[g].contains($0.id) }
                 if let best = cands.max(by: { WindowMatcher.similarity($0.title, m.title) < WindowMatcher.similarity($1.title, m.title) }),
@@ -282,10 +312,18 @@ public final class StashManager {
 
     private var reparkTries: [UInt32: Int] = [:]
 
-    /// 重新藏好；连续藏不住（App 不让窗口离开屏幕）就最小化
+    /// 重新藏好；连续藏不住（App 不让窗口离开屏幕）就最小化；已经最小化失败则停止无限重试
     @discardableResult
     public func repark(_ w: WindowInfo) -> Bool {
         guard let i = entries.firstIndex(where: { $0.windowID == w.id }) else { return false }
+        if entries[i].viaMinimize == true {
+            // 已经尝试过最小化但窗口仍报未最小化（App 拒绝最小化或缓存未更新）：最多补试 1 次后放弃，避免每 2 秒无限刷屏
+            let n = reparkTries[w.id, default: 0] + 1
+            reparkTries[w.id] = n
+            guard n <= 4 else { return false }
+            actions.setMinimized(w.id, true)
+            return true
+        }
         let n = reparkTries[w.id, default: 0] + 1
         reparkTries[w.id] = n
         if n >= 3 {
@@ -305,7 +343,7 @@ public final class StashManager {
     public func enforce(live: [WindowInfo], except: Set<UInt32> = []) -> Int {
         var n = 0
         for w in live where isStashed(w.id) && !except.contains(w.id) && !isParked(w) {
-            repark(w); n += 1
+            if repark(w) { n += 1 }
         }
         for id in reparkTries.keys where !isStashed(id) { reparkTries[id] = nil }
         return n

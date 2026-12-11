@@ -98,9 +98,10 @@ final class SceneKeys {
             return true
         }
         guard code == 123 || code == 124 else { return false }
-        log("⌃方向键 code=\(code) flags=\(flags.rawValue) holding=\(holding)")
-        // 只认「只按了 ⌃」：⌃⌥← 这类留给别的 App
+        // 只认「只按了 ⌃」：普通方向键和 ⌃⌥← 等直接放行，绝不在 HID 回调里打日志写盘
         guard flags.contains(.maskControl), flags.intersection([.maskCommand, .maskAlternate, .maskShift]).isEmpty else { return false }
+        let isHolding = holding
+        DispatchQueue.main.async { [weak self] in self?.log("⌃方向键 code=\(code) flags=\(flags.rawValue) holding=\(isHolding)") }
         if holding {
             let step = code == 124 ? 1 : -1
             MainActor.assumeIsolated { onStep(step) }
@@ -142,9 +143,11 @@ final class SceneSwipe {
 
     private(set) var running = false
     private var devices: [UnsafeMutableRawPointer] = []
+    /// 复用单个 framework 句柄，避免每次 restart() 泄露 dlopen 引用计数
+    private static let mtFramework: UnsafeMutableRawPointer? = dlopen("/System/Library/PrivateFrameworks/MultitouchSupport.framework/MultitouchSupport", RTLD_NOW)
 
     func start() {
-        guard !running, let fw = dlopen("/System/Library/PrivateFrameworks/MultitouchSupport.framework/MultitouchSupport", RTLD_NOW),
+        guard !running, let fw = Self.mtFramework,
               let pList = dlsym(fw, "MTDeviceCreateList"), let pReg = dlsym(fw, "MTRegisterContactFrameCallback"),
               let pStart = dlsym(fw, "MTDeviceStart") else { return }
         typealias CreateList = @convention(c) () -> Unmanaged<CFArray>?
@@ -167,7 +170,7 @@ final class SceneSwipe {
     /// 睡眠唤醒、插拔外接触控板以后，系统会重建触控板设备，之前登记的回调就收不到触点了（四指滑突然没反应）。
     /// 这时整个拆掉重新登记一遍
     func restart() {
-        if running, let fw = dlopen("/System/Library/PrivateFrameworks/MultitouchSupport.framework/MultitouchSupport", RTLD_NOW) {
+        if running, let fw = Self.mtFramework {
             typealias Unregister = @convention(c) (UnsafeMutableRawPointer, MTCallback) -> Void
             typealias Stop = @convention(c) (UnsafeMutableRawPointer) -> Void
             let unreg = dlsym(fw, "MTUnregisterContactFrameCallback").map { unsafeBitCast($0, to: Unregister.self) }
@@ -189,7 +192,7 @@ final class SceneSwipe {
         DispatchQueue.main.async { [weak self] in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                if first && !self.enabled() { SwipeState.shared.reset(); return }
+                guard self.enabled() else { SwipeState.shared.reset(); return }
                 self.onStep(n)
             }
         }
@@ -200,7 +203,12 @@ final class SceneSwipe {
     }
 
     fileprivate func commit() {
-        DispatchQueue.main.async { [weak self] in MainActor.assumeIsolated { self?.onCommit() } }
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.enabled() else { return }
+                self.onCommit()
+            }
+        }
     }
 }
 

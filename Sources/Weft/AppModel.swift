@@ -157,9 +157,9 @@ final class AppModel: ObservableObject {
         }
         stage.log = { [weak self] msg in
             NSLog("[Weft] %@", msg)
-            // 最近 300 条舞台事件，`Weft ctl dump` 里能看到，排查「怎么又乱了」用
+            // 最近 300 条舞台事件，`Weft ctl dump` 里能看到，排查问题用
             let t = Self.clock.string(from: Date())
-            DispatchQueue.main.async { self?.stageLog.append("\(t) \(msg)"); if (self?.stageLog.count ?? 0) > 300 { self?.stageLog.removeFirst(50) } }
+            DispatchQueue.main.async { self?.stageLog.append("\(t) \(msg)") }
         }
         applyStageSettings()
         // 上次异常退出时还停靠在屏幕外的窗口，先放回来
@@ -179,8 +179,8 @@ final class AppModel: ObservableObject {
         habits.observe(focused: system.focusedWindow(), away: idle)
         tick += 1
         if tick % 10 == 5 { freshenThumbs() }
-        // 每 2 秒看一眼有没有窗口被关掉（场景跟着去掉，见 noteClosedWindows）
-        if tick % 2 == 0 && system.canObserve {
+        // 每 4 秒看一眼有没有窗口被关掉（非舞台模式才额外枚举；舞台模式由 stageTimer 顺带对账，避免多定时器重复全量扫窗口）
+        if tick % 4 == 0 && !stageActive && system.canObserve {
             let live = system.windows().filter { $0.pid != me }
             if !closeWatch.isEmpty { noteClosedWindows(before: closeWatch, live: live) }
             closeWatch = live
@@ -235,6 +235,9 @@ final class AppModel: ObservableObject {
     private func applyStageSettings() {
         stage.gap = CGFloat(settings.stageGap)
         stage.autoPromote = settings.stageAutoPromote
+        stage.hideStrategy = settings.hideStrategy
+        stage.freeFloatUnassigned = settings.freeFloatUnassigned
+        stage.autoSnapBack = settings.autoSnapBack
         stage.floatingApps = Set(settings.floatingApps)
     }
 
@@ -313,11 +316,20 @@ final class AppModel: ObservableObject {
 
     // MARK: 动作
 
-    /// 去某个窗口。舞台模式下 = 请它上台。
+    /// 去某个窗口。v1 自由浮动模式下直接唤醒并聚焦（不抢走当前工作区）；旧版强接管模式下请它上台。
     func focus(_ w: WindowInfo) {
+        if system.isAppHidden(bundleID: w.bundleID) { system.unhideApp(bundleID: w.bundleID) }
         if stageActive {
             // 附属窗口（台上 App 弹出来的看图 / 预览）：就是浮着的，点它 = 切过去
             if stage.companions.contains(w.id) { system.focus(w.id); return }
+            if settings.freeFloatUnassigned {
+                // 如果它已经在台上（含叠放里），切到它；否则直接浮上来聚焦，不破坏当前工作区
+                if stage.stackLocate(w.id) != nil { stage.raiseInStack(w.id); stageChanged(); return }
+                if stage.isOnStage(w.id) { system.focus(w.id); return }
+                if stash.isStashed(w.id) { stash.unstash(w.id); stashed = stash.entries; return }
+                system.focus(w.id)
+                return
+            }
             if !stage.isOnStage(w.id), handleActivation(w) { return }
             stage.present(w)
             stageChanged()
@@ -325,6 +337,36 @@ final class AppModel: ObservableObject {
         }
         if stash.isStashed(w.id) { stash.unstash(w.id); stashed = stash.entries; return }
         system.focus(w.id)
+    }
+
+    /// 显式把当前（或指定）窗口加入当前屏幕的工作区：有空格放空格，满格则自动扩展一格（专注→左右→一主两辅→四宫格）
+    @discardableResult
+    func addWindowToCurrentWorkspace(_ targetWindow: WindowInfo? = nil) -> Bool {
+        guard Permissions.accessibility else { Toast.show("需要先授予辅助功能权限"); return false }
+        refresh(captureThumbs: false)
+        guard let w = targetWindow ?? system.focusedWindow() ?? currentWindow else { Toast.show("没有可加入的窗口"); return false }
+        if !stageActive { enterStage() }
+        guard stageActive else { return false }
+        let u = w.displayUUID ?? stage.currentDisplay() ?? profile.main?.uuid ?? ""
+        guard let d = profile.display(uuid: u) else { return false }
+        if stage.isOnStage(w.id) {
+            Toast.show("「\(short(w))」已经在当前工作区里了", seconds: 1.4)
+            return true
+        }
+        if let plan = stage.planInsert(w.id, display: u, at: d.visible.center), stage.insert(w, plan: plan) {
+            stageChanged()
+            syncScenes()
+            Toast.show("➕ 「\(short(w))」已加入当前工作区", seconds: 1.6)
+            return true
+        }
+        if stage.present(w, on: u) {
+            stageChanged()
+            syncScenes()
+            Toast.show("➕ 「\(short(w))」已放入当前工作区", seconds: 1.6)
+            return true
+        }
+        Toast.show("当前工作区格子已满或已锁定", seconds: 1.6)
+        return false
     }
 
     // MARK: 数字槽位
@@ -507,9 +549,12 @@ final class AppModel: ObservableObject {
 
     func toggleStage() { stageActive ? exitStage() : enterStage() }
 
-    /// 舞台日志：内存里留最近的，同时写进 ~/Library/Logs/Weft/stage.log（重启 Weft 也不丢，插拔屏这类问题事后能查）
+    /// 舞台日志：内存里留最近 300 条，同时写进 ~/Library/Logs/Weft/stage.log（重启 Weft 也不丢）
     var stageLog: [String] = [] {
-        didSet { if stageLog.count > oldValue.count, let l = stageLog.last { StageLogFile.append(l) } }
+        didSet {
+            if stageLog.count > oldValue.count, let l = stageLog.last { StageLogFile.append(l) }
+            if stageLog.count > 300 { stageLog.removeFirst(stageLog.count - 250) }
+        }
     }
     static let clock: DateFormatter = { let f = DateFormatter(); f.dateFormat = "HH:mm:ss"; return f }()
 
@@ -589,8 +634,12 @@ final class AppModel: ObservableObject {
                     // 对账：真有窗口进出格子 / 藏起放回才通知界面（以前每 2 秒无条件刷新一遍，开着工作台时空闲也占 20% CPU）
                     let before = (self.stage.stages, self.stash.entries)
                     self.stage.reconcile(mru: self.habits.mru)
+                    // 顺手检查窗口关闭（复用本轮缓存，不再在 trackTick 里额外扫一遍全量窗口）
+                    let live = self.system.cachedWindows().filter { $0.pid != self.me }
+                    if !self.closeWatch.isEmpty && !live.isEmpty { self.noteClosedWindows(before: self.closeWatch, live: live) }
+                    if !live.isEmpty { self.closeWatch = live }
                     if self.stage.stages != before.0 || self.stash.entries != before.1 { self.stageChanged() }
-                    self.reapAutoSolos()
+                    if !self.settings.freeFloatUnassigned || self.contexts.contains(where: { $0.autoSolo == true }) { self.reapAutoSolos() }
                     self.fillPending()
                 }
             }
@@ -607,8 +656,8 @@ final class AppModel: ObservableObject {
                 let p = NSEvent.mouseLocation
                 MainActor.assumeIsolated {
                     self?.lastClick = (p, Date())
-                    // 点的是 Dock：App 起来、焦点稳定以后看看要不要给一排「也在」
-                    if self?.clickedDock() == true {
+                    // 仅在旧版强接管模式下点 Dock 才弹「也在这些场景里」；v1 显式工作区模式零弹窗打扰
+                    if self?.settings.freeFloatUnassigned == false, self?.clickedDock() == true {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { MainActor.assumeIsolated { self?.offerAltsAfterDock() } }
                     }
                 }

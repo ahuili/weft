@@ -94,9 +94,11 @@ extension AppModel {
     /// 场景所属的屏现在没接（拔掉了）：这时它可以临时摆到别的屏上
     func homeAway(_ c: WorkContext) -> Bool { c.home != nil && homeDisplay(c) == nil }
 
-    /// 某块屏的场景切换器里列哪些：自己的场景，再加上「所属的屏没接」的场景（临时借住）
+    /// 某块屏的场景切换器里列哪些：自己的场景，再加上「所属的屏没接」的场景（临时借住）。
+    /// v1 显式工作区模式下过滤掉旧版自动创建的 autoSolo 临时场景，只展示有意识建好的工作区
     func switcherScenes(for u: String) -> [WorkContext] {
-        scenes.filter { belongs($0, to: u) } + scenes.filter { homeAway($0) }
+        let base = settings.freeFloatUnassigned ? scenes.filter { $0.autoSolo != true } : scenes
+        return base.filter { belongs($0, to: u) } + base.filter { homeAway($0) }
             .sorted { DisplayProfile.roleOrder($0.home ?? "") < DisplayProfile.roleOrder($1.home ?? "") }
     }
 
@@ -176,14 +178,24 @@ extension AppModel {
         let slots = sceneSlots(c)
         let away = slots.filter(\.elsewhere).count
         guard let p = placement(c, on: u, used: &used) else {
-            if quiet { return false }
             let blank = c.plan?.first?.members.allSatisfy(\.bundleID.isEmpty) ?? true
+            // 如果场景里的 App 都没打开，且没有在别的桌面上：自动拉起缺失的 App（类似 Tangrid launch action），窗口出来后自动补进格子
+            if !blank && away == 0 {
+                launchMissing(c.id)
+                if pendingFill[c.id] != nil {
+                    markShowing(c.id, on: u)
+                    if !quiet { Toast.show("🚀 正在打开「\(c.name)」的 App，窗口出现后自动排好…", seconds: 2.2) }
+                    return true
+                }
+            }
+            if quiet { return false }
             Toast.show(blank ? "「\(c.name)」还没放窗口 · 在场景工作台里拖几个窗口进去" : away > 0 ? "「\(c.name)」的窗口都在别的系统桌面上 · 合并桌面后才能摆出来" : "「\(c.name)」的窗口都已经关了", seconds: 2.5)
             return false
         }
         stage.applySlots([p])
         if !stageActive { beginStage() } else { stageChanged() }
         markShowing(c.id, on: u)
+        if settings.autoLaunchMissing { launchMissing(c.id) }
         refocusStage()
         let name = profile.displays.count > 1 ? (profile.display(uuid: u).map { $0.isBuiltin ? " → 笔记本" : " → \($0.name.prefix(10))" } ?? "") : ""
         if quiet { return true }
@@ -367,6 +379,7 @@ extension AppModel {
     /// 你在某块屏上调整了窗口（换窗口、换版式、拉比例、拖动换位）：自动存进这块屏正摆着的场景，不用另外「保存」
     func syncScenes() {
         var changed = false
+        let liveNow = system.cachedWindows()
         // 拖走的窗口又回到原来那块屏了：不算拖走
         for (id, u) in handMoved where stage.locate(id)?.display == u || stage.stackLocate(id)?.display == u { handMoved[id] = nil }
         for (u, id) in showingScene {
@@ -387,15 +400,18 @@ extension AppModel {
                 }
                 let here = Set(st.allWindows)
                 let flat = old.members + (old.stacks ?? []).flatMap { $0 }
-                // 台上这个窗口只是 Weft「猜」的（同一个 App 里没人认领的那个，标题对不上）：场景里还记原来那条，
-                // 不拿猜的窗口覆盖。以前 Chrome 一重启，标题还没加载出来时三个窗口随便分，摆出来一同步，
-                // 「AI相关」场景里就记成了「工作」那个窗口，之后一直错下去
+                // 保留用户给成员设置的声明式规则（titleKeyword / matchAppOnly），且不拿「猜」的窗口覆盖旧成员
                 for (j, pile) in piles.enumerated() {
                     for (p, m) in pile.enumerated() {
                         guard let id = m.lastWindowID,
-                              let k = a.ids.indices.first(where: { a.ids[$0] == id && !a.sure[$0] && $0 < flat.count }),
-                              flat[k].bundleID == m.bundleID, !flat[k].title.isEmpty else { continue }
-                        piles[j][p] = flat[k]
+                              let k = a.ids.indices.first(where: { a.ids[$0] == id && $0 < flat.count }),
+                              flat[k].bundleID == m.bundleID else { continue }
+                        if !a.sure[k], !flat[k].title.isEmpty {
+                            piles[j][p] = flat[k]
+                        } else {
+                            piles[j][p].titleKeyword = flat[k].titleKeyword
+                            piles[j][p].matchAppOnly = flat[k].matchAppOnly
+                        }
                     }
                 }
                 for j in old.members.indices where !old.members[j].bundleID.isEmpty && j < pl.layout.slots {
@@ -403,7 +419,7 @@ extension AppModel {
                     for (p, k) in ks.enumerated() where k < flat.count && !flat[k].bundleID.isEmpty {
                         let w = k < a.ids.count ? a.ids[k].flatMap { window($0) } : nil
                         if let w, here.contains(w.id) { continue }   // 还在台上
-                        guard keepInScene(w, member: flat[k], display: u) else { continue }
+                        guard keepInScene(w, member: flat[k], display: u, live: liveNow) else { continue }
                         while piles.count <= j { piles.append([]) }
                         piles[j].insert(flat[k], at: min(p, piles[j].count))
                     }
@@ -532,14 +548,15 @@ extension AppModel {
     }
 
     /// 场景这一格原来的窗口现在不在台上：是你请走的（还开着、没最小化、也没上别的屏），还是只是暂时不在
-    private func keepInScene(_ w: WindowInfo?, member m: WorkContext.Member, display u: String) -> Bool {
+    private func keepInScene(_ w: WindowInfo?, member m: WorkContext.Member, display u: String, live: [WindowInfo]) -> Bool {
+        // 有声明式规则（关键词 / 只按 App 匹配）的成员始终保留在工作区里，绝不因为关窗被偷偷删掉
+        if m.matchAppOnly == true || !(m.titleKeyword ?? "").isEmpty { return true }
         // 没找到窗口：整个 App 退出了（重启电脑、退一下微信）→ 场景继续记着，下次开了还认得；
         // App 还开着、只是这个窗口关了 → 你不要它了，场景里也去掉（不然切场景的卡片里老挂着它）
-        // （App 的窗口一个都不剩也算：正在退出的那一瞬间进程还在；微信这种关窗 = 收起来的也一样）
         guard let w else {
             // 这次运行里根本没见过它原来那个窗口（电脑刚重启、App 刚重开、窗口还没认出来）：留着，不能当成你关掉了
             guard let id = m.lastWindowID, seenWindows.contains(id) else { return true }
-            return NSRunningApplication.runningApplications(withBundleIdentifier: m.bundleID).isEmpty || !system.windows().contains { $0.bundleID == m.bundleID }
+            return NSRunningApplication.runningApplications(withBundleIdentifier: m.bundleID).isEmpty || !live.contains { $0.bundleID == m.bundleID }
         }
         if !w.axAvailable || w.isMinimized { return true }     // 在别的系统桌面 / 最小化了
         if w.pid > 0, NSRunningApplication(processIdentifier: w.pid)?.isHidden == true { return true }
@@ -568,6 +585,8 @@ extension AppModel {
     /// 不再悄悄换掉你右边的窗口
     @discardableResult
     func handleActivation(_ w: WindowInfo) -> Bool {
+        // v1 Opt-in 显式工作区：不拦截 Dock / ⌘Tab 切换，不自动建 autoSolo，不弹 PlacementChooser 卡片
+        if settings.freeFloatUnassigned { return false }
         guard stageActive, stage.stageable(w) else { return false }
         // 刚开的 App 冒出来的新窗口：窗口列表还是上一次刷新的，里面没有它，认不出它属于哪个场景，
         // 就会给它另开一个单独场景（App 退了再开，有时回得去、有时多出一个场景，就是这个时间差）
@@ -814,6 +833,7 @@ extension AppModel {
     @discardableResult
     func pruneClosedFromScenes(ids: Set<UInt32>, includeShowing: Bool = false) -> Int {
         guard !ids.isEmpty else { return 0 }
+        let liveNow = system.cachedWindows()
         let showing = includeShowing ? [] : Set(showingScene.values)
         var trash: [String] = []
         var changed = false
@@ -827,9 +847,11 @@ extension AppModel {
             var hit: [String] = []
             for j in piles.indices {
                 let keep = piles[j].filter { m in
+                    // 带声明式规则的成员永不因单次关窗被误删
+                    if m.matchAppOnly == true || !(m.titleKeyword ?? "").isEmpty { return true }
                     guard !m.bundleID.isEmpty, let id = m.lastWindowID, ids.contains(id) else { return true }
                     // 同一个 App 还有一个标题对得上的窗口（关了又开了一个一样的）：留着
-                    if system.windows().contains(where: { $0.bundleID == m.bundleID && WindowMatcher.similarity($0.title, m.title) > 0.6 }) { return true }
+                    if liveNow.contains(where: { $0.bundleID == m.bundleID && WindowMatcher.similarity($0.title, m.title) > 0.6 }) { return true }
                     hit.append(m.title.isEmpty ? m.bundleID : m.title)
                     return false
                 }
@@ -894,6 +916,33 @@ extension AppModel {
         }
         saveContexts()
         stageChanged()
+    }
+
+    /// 一键清理所有旧版遗留的 autoSolo 自动临时场景（收进回收站，7 天内可找回）
+    @discardableResult
+    func clearAllAutoSolos() -> Int {
+        let ids = contexts.filter { $0.autoSolo == true }.map(\.id)
+        guard !ids.isEmpty else { return 0 }
+        trashScenes(ids)
+        for id in ids {
+            sceneUsedAt[id] = nil
+            for (u, s) in showingScene where s == id { showingScene[u] = nil }
+        }
+        saveContexts()
+        stageChanged()
+        return ids.count
+    }
+
+    /// 设置某场景第 slot 格的声明式匹配规则（标题关键词 / 只按 App 匹配）
+    func setSceneSlotRule(_ id: String, _ slot: Int, keyword: String?, appOnly: Bool) {
+        editScene(id, live: false) { c in
+            guard var pl = c.plan?.first, pl.members.indices.contains(slot), !pl.members[slot].bundleID.isEmpty else { return }
+            let kw = keyword?.trimmingCharacters(in: .whitespaces)
+            pl.members[slot].titleKeyword = (kw?.isEmpty == false) ? kw : nil
+            pl.members[slot].matchAppOnly = appOnly ? true : nil
+            c.plan = [pl]
+            c.members = pl.members.filter { !$0.bundleID.isEmpty }
+        }
     }
 
     /// 选了「保持单独」：什么都不用做（新场景已经在了）
@@ -1266,12 +1315,30 @@ extension AppModel {
                 if stage.isOnStage(w.id) { stage.letGo(w.id) }
                 if stash.isStashed(w.id) { _ = stash.unstash(w.id, focus: false) }
             }
-            // 场景里去掉它；只剩它的场景删掉
+            // 场景里去掉它（同时清理叠放并保持槽位下标对齐，避免错位）；只剩它的场景删掉
             var removed = 0
+            let emptyMember = WorkContext.Member(bundleID: "", title: "")
             for i in contexts.indices where contexts[i].plan?.count == 1 {
-                guard contexts[i].plan![0].members.contains(where: { $0.bundleID == bundleID }) else { continue }
-                contexts[i].plan![0].members.removeAll { $0.bundleID == bundleID }
-                contexts[i].members.removeAll { $0.bundleID == bundleID }
+                var pl = contexts[i].plan![0]
+                let hasInMembers = pl.members.contains { $0.bundleID == bundleID }
+                let hasInStacks = (pl.stacks ?? []).contains { $0.contains { $0.bundleID == bundleID } }
+                guard hasInMembers || hasInStacks else { continue }
+                var st = pl.stacks ?? []
+                while st.count < pl.members.count { st.append([]) }
+                for j in pl.members.indices {
+                    st[j].removeAll { $0.bundleID == bundleID }
+                    if pl.members[j].bundleID == bundleID {
+                        // 原格子放的是该 App：如果下面压着其他窗口就顶上来，否则该格留空（不前移下标，保护后续格子的叠放映射）
+                        pl.members[j] = st[j].popLast() ?? emptyMember
+                    }
+                }
+                while pl.members.last?.bundleID.isEmpty == true, st.count < pl.members.count || st[pl.members.count - 1].isEmpty {
+                    pl.members.removeLast()
+                    if st.count > pl.members.count { st.removeLast() }
+                }
+                pl.stacks = st.contains { !$0.isEmpty } ? Array(st.prefix(pl.members.count)) : nil
+                contexts[i].plan = [pl]
+                contexts[i].members = pl.members.filter { !$0.bundleID.isEmpty }
                 removed += 1
             }
             let empty = contexts.filter { $0.plan?.count == 1 && $0.plan![0].members.allSatisfy(\.bundleID.isEmpty) }.map(\.id)

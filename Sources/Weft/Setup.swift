@@ -580,9 +580,27 @@ struct StagePane: View {
                     }
                 }
             }
-            Text("开启后每块屏幕只留 1~3 个窗口。用 ⌥Tab、侧栏、⌘Tab 或点 Dock 切到别的窗口，它就替换当前位置；◧ ◨ 可以直接放主位 / 副位。退出时后台窗口全部回到原位。")
+            Text("工作区模式：切到某个场景时只排好该场景的 1~4 个窗口。未归类或点 Dock 临时打开的软件默认自由浮动，不打断你、不自动建临时场景。")
                 .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            Toggle("切到的窗口自动上台（⌘Tab、点 Dock、点通知也算）", isOn: bind(\.stageAutoPromote))
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("后台隔离")
+                    Picker("", selection: bind(\.hideStrategy)) {
+                        ForEach(HideStrategy.allCases, id: \.self) { s in Text(s.title).tag(s) }
+                    }
+                    .pickerStyle(.segmented).labelsHidden().frame(width: 340)
+                }
+                Text(model.settings.hideStrategy.note)
+                    .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            Toggle("显式工作区（推荐）：点 Dock / ⌘Tab 打开未归类窗口时自由浮动，不抢场景、不弹卡片", isOn: bind(\.freeFloatUnassigned))
+            if !model.settings.freeFloatUnassigned {
+                Toggle("切到的窗口自动上台（旧版强接管：⌘Tab、点 Dock、点通知自动建临时场景）", isOn: bind(\.stageAutoPromote))
+            }
+            Toggle("尊重手动拖窗（挪开窗口后不自动弹回，需要对齐时点「归位」）", isOn: Binding(
+                get: { !model.settings.autoSnapBack },
+                set: { model.settings.autoSnapBack = !$0; model.saveSettings() }))
+            Toggle("切工作区时自动打开尚未运行的成员 App", isOn: bind(\.autoLaunchMissing))
             Toggle("开机自动启动（开着舞台关机的，开机后每块屏摆回上次的场景）", isOn: Binding(get: { LoginItem.enabled }, set: { LoginItem.set($0); model.objectWillChange.send() }))
             HStack {
                 Text("桌面")

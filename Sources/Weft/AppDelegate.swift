@@ -27,6 +27,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// 上一次的屏幕组合（哪几块屏、各自的位置和尺寸）
     var lastScreenKey = AppDelegate.screenKey()
     var swipeScreenKey = AppDelegate.screenKey()
+    var swipeRearmWork: DispatchWorkItem?
     static func screenKey() -> String {
         NSScreen.screens.map { s in
             let n = (s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.intValue ?? 0
@@ -618,6 +619,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case "prune-scenes":
             let n = model.pruneStaleScenes()
             model.stageLog.append(AppModel.clock.string(from: Date()) + " 清理过期窗口：动了 \(n) 个场景")
+        case "clear-autosolos":
+            let n = model.clearAllAutoSolos()
+            model.stageLog.append(AppModel.clock.string(from: Date()) + " 清理临时自动场景：收掉 \(n) 个")
+        case "add-to-workspace":
+            model.addWindowToCurrentWorkspace()
         default: break
         }
     }
@@ -665,21 +671,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                                object: nil, queue: .main, using: trigger)
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification,
                                                           object: nil, queue: .main, using: trigger)
-        // 唤醒 / 解锁 / 插拔屏（外接触控板常跟着扩展坞一起插拔）后，触控板设备会被系统重建：四指滑重新登记
+        // 唤醒 / 解锁 / 插拔屏（外接触控板常跟着扩展坞一起插拔）后，触控板设备会被系统重建：防抖后统一重登一次
         let rearm: (Notification) -> Void = { [weak self] _ in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+            MainActor.assumeIsolated {
                 guard let self else { return }
-                self.sceneSwipe.restart()
-                self.model.stageLog.append(AppModel.clock.string(from: Date()) + " 四指滑重新接上：\(self.sceneSwipe.running ? "好了" : "没找到触控板")")
+                self.swipeRearmWork?.cancel()
+                let item = DispatchWorkItem { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        self.swipeRearmWork = nil
+                        self.sceneSwipe.restart()
+                        self.model.stageLog.append(AppModel.clock.string(from: Date()) + " 四指滑重新接上：\(self.sceneSwipe.running ? "好了" : "没找到触控板")")
+                    }
+                }
+                self.swipeRearmWork = item
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: item)
             }
         }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main, using: rearm)
         DistributedNotificationCenter.default().addObserver(forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main, using: rearm)
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
-            // 这个通知很吵（Dock 变化也发）：只在屏幕组合真的变了时重登
-            guard let self, Self.screenKey() != self.swipeScreenKey else { return }
-            self.swipeScreenKey = Self.screenKey()
-            rearm(Notification(name: NSApplication.didChangeScreenParametersNotification))
+            MainActor.assumeIsolated {
+                // 这个通知很吵（Dock 变化也发）：只在屏幕组合真的变了时重登
+                guard let self, Self.screenKey() != self.swipeScreenKey else { return }
+                self.swipeScreenKey = Self.screenKey()
+                rearm(Notification(name: NSApplication.didChangeScreenParametersNotification))
+            }
         }
         // 解锁：锁着的时候没处理的插拔，现在补上
         DistributedNotificationCenter.default().addObserver(forName: Notification.Name("com.apple.screenIsUnlocked"),

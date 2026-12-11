@@ -32,7 +32,8 @@ final class ParkVeil {
     private func hideAll() { for p in panels.values where p.isVisible { p.orderOut(nil) } }
 
     func update() {
-        guard !model.stash.entries.isEmpty, Permissions.screenCapture,
+        // v1 原生隐藏/置顶覆盖模式不再把窗口藏到屏幕角落，无需截壁纸遮阴影
+        guard model.settings.hideStrategy == .offscreenPark, !model.stash.entries.isEmpty, Permissions.screenCapture,
               !CGEventSource.buttonState(.combinedSessionState, button: .left) else { hideAll(); return }
         let parked = Set(model.stash.entries.filter { $0.viaMinimize != true }.map(\.windowID))
         let me = ProcessInfo.processInfo.processIdentifier

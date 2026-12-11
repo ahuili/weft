@@ -218,8 +218,16 @@ public final class StageManager {
     public private(set) var isActive = false
     public private(set) var stages: [String: DisplayStage] = [:]
     public var gap: CGFloat = 10
-    public var autoPromote = true
+    public var autoPromote = false
     public var defaultSpec = StageSpec(.focus)
+    /// v1 后台隔离策略：默认原生隐藏（⌘H）+ 置顶覆盖，告别屏幕角落 1px 停靠
+    public var hideStrategy: HideStrategy = .hybridFocus
+    /// v1 显式工作区模式（Opt-in）：未归类/临时点开的窗口自由浮动，不强行上台、不建临时场景
+    public var freeFloatUnassigned = true
+    /// 手动挪动窗口后是否强行吸回格子（false = 尊重用户手拖，按需用归位/拖入预览）
+    public var autoSnapBack = false
+    /// 由 hybridFocus 原生隐藏的 App（退出舞台时一并恢复）
+    public private(set) var hiddenApps = Set<String>()
     /// 小于这个尺寸的窗口（小浮窗、设置面板）不参与舞台，原样悬浮。
     /// 上过台的窗口不受限制：三栏的侧栏可能只有 400 宽，不能因为被 Weft 摆窄了就变成「小浮窗」
     public var minSize = CGSize(width: 360, height: 260)
@@ -265,6 +273,8 @@ public final class StageManager {
     public private(set) var fixed = Set<UInt32>()
     /// 实测的最小宽度（App Store 1000、微信 ~700…）：候选里标出「放不下」
     public private(set) var learnedMin: [UInt32: CGFloat] = [:]
+    /// 实测的最小高度（企业微信等窗口高度缩不下去时记住，避免反复吸回）
+    public private(set) var learnedMinHeight: [UInt32: CGFloat] = [:]
 
     public init(actions: WindowActions, stash: StashManager) {
         self.actions = actions
@@ -474,10 +484,10 @@ public final class StageManager {
         isActive = true
         touch()
         markSpaces()
-        sweep(live)
+        hideBackground(live)
         layoutAll()
         if let f = focused, isOnStage(f) { actions.focus(f) }
-        log("进入舞台模式：\(stages.count) 块屏幕")
+        log("进入工作区模式（\(hideStrategy.title)）：\(stages.count) 块屏幕")
     }
 
     private func remember(_ live: [WindowInfo], _ prof: DisplayProfile) {
@@ -494,6 +504,8 @@ public final class StageManager {
         guard isActive else { return true }
         guard actions.canObserve else { log("锁屏中，等解锁后再退出舞台"); return false }
         let live = Set(actions.windows().map(\.id))
+        for b in hiddenApps { actions.unhideApp(bundleID: b) }
+        hiddenApps.removeAll()
         for e in stash.entries where e.byStage == true {
             if live.contains(e.windowID) { stash.unstash(e.windowID, focus: false) }
             else if !actions.exists(e.windowID) { stash.release(e.windowID) }
@@ -837,8 +849,10 @@ public final class StageManager {
         stages[u] = st
         layout(u)
         for id in overflow { hide(id) }
-        // 换版式就是「我要干净」：顺手把跳回屏幕上的后台窗口再藏一次
-        stash.enforce(live: actions.windows(), except: onStage)
+        // 旧版角落停靠模式才需要定期检查后台窗口是否逃逸
+        if hideStrategy == .offscreenPark {
+            stash.enforce(live: actions.windows(), except: onStage)
+        }
     }
 
     /// 两个格子互换（同一块屏）
@@ -913,9 +927,14 @@ public final class StageManager {
         }
         markSpaces()
         let after = actions.windows()
-        sweep(after)
-        wakeCompanions(after)
+        hideBackground(after)
+        if hideStrategy == .offscreenPark { wakeCompanions(after) }
         layoutAll()
+        // 把各块屏台上窗口按顺序置前（让 Z-order 干净覆盖未隐藏的底层窗口）
+        for s in scene {
+            guard let st = stages[s.display] else { continue }
+            for id in st.windows.reversed() { actions.focus(id) }
+        }
         orderStacks()
         if let first = scene.first, let id = stages[first.display]?.windows.first {
             focusedDisplay = first.display
@@ -982,6 +1001,8 @@ public final class StageManager {
         }
         // 切到了一个跟着 App 收起来的附属窗口（设置、对话框）：它回到原来的位置浮着，不用去找
         if sleeping[id] != nil, stash.isStashed(id) { wake(id, keep: true); return .promoted }
+        // v1 Opt-in 显式工作区：未归类/临时点开的窗口自由浮动，不自动上台、不抢走当前工作区
+        if freeFloatUnassigned { return .ignored }
         guard autoPromote else { return .ignored }
         guard Date().timeIntervalSince(lastOwnAction) >= promoteDelay else { return .later }
         let w = actions.windows().first(where: { $0.id == id })
@@ -1016,7 +1037,7 @@ public final class StageManager {
                 if byID[id] == nil, !actions.exists(id) { why = "关掉了" }
                 // 你把它最小化 / ⌘H 隐藏了 = 不想看它：请下台（刚 Weft 自己操作完的那一下不算，状态还没刷新）
                 else if settled, let w = byID[id], w.isMinimized { why = "最小化了" }
-                else if settled, let w = byID[id], w.pid > 0, NSRunningApplication(processIdentifier: w.pid)?.isHidden == true { why = "隐藏了" }
+                else if settled, let w = byID[id], actions.isAppHidden(bundleID: w.bundleID) { why = "隐藏了" }
                 guard let why else { continue }
                 stages[u]!.slots[i] = nil
                 changed = true
@@ -1034,13 +1055,13 @@ public final class StageManager {
             for (top, m) in stages[u]!.stacks {
                 let keep = m.filter { id in
                     guard let w = byID[id] else { return actions.exists(id) }
-                    return !(settled && (w.isMinimized || (w.pid > 0 && NSRunningApplication(processIdentifier: w.pid)?.isHidden == true)))
+                    return !(settled && (w.isMinimized || actions.isAppHidden(bundleID: w.bundleID)))
                 }
                 if keep != m { stages[u]!.stacks[top] = keep.isEmpty ? nil : keep; changed = true; log("一摞里少了 \(m.count - keep.count) 个") }
             }
             if changed { layout(u); onRelayout(u) }
         }
-        guard settled else { return }
+        guard settled, hideStrategy == .offscreenPark else { return }
         let hidden = sweep(live)
         wakeCompanions(live)
         // 后台记录说藏着、其实又回到屏幕上的（App Store 这类会自己把窗口拉回来）：再藏一次
@@ -1140,6 +1161,7 @@ public final class StageManager {
                 }
                 let first = driftSince[id] ?? now
                 driftSince[id] = first
+                guard autoSnapBack else { continue }
                 if !byUser && now.timeIntervalSince(first) < 1.0 { continue }
                 let n = snapTries[id, default: 0]
                 guard byUser || n < 2 else { continue }
@@ -1275,7 +1297,14 @@ public final class StageManager {
             layout(u); onRelayout(u)
             return true
         }
-        // 4. 吸回格子（App 不肯就算了，最多试两次）
+        // 3b. 宽度对得上、只是更高：App 有最小高度约束（如企业微信），记住它，不再反复拉扯
+        if f.height > t.height + 4, abs(f.minX - t.minX) <= 4, abs(f.minY - t.minY) <= 4, abs(f.width - t.width) <= 4 {
+            learnedMinHeight[id] = max(learnedMinHeight[id] ?? 0, f.height)
+            snapTries[id] = 2
+            return false
+        }
+        // 4. 吸回格子：仅在开启 autoSnapBack 时执行；默认尊重用户手拖，按需用「归位」对齐
+        guard autoSnapBack else { return false }
         let n = snapTries[id, default: 0]
         guard n < 2 else { return false }
         snapTries[id] = n + 1
@@ -1363,13 +1392,19 @@ public final class StageManager {
         for u in Array(stages.keys) {
             for (i, id) in stages[u]!.slots.enumerated() {
                 guard let id else { continue }
-                if let w = byID[id] { if w.isMinimized { actions.setMinimized(id, false) } }
+                if let w = byID[id] {
+                    if hiddenApps.remove(w.bundleID) != nil || actions.isAppHidden(bundleID: w.bundleID) { actions.unhideApp(bundleID: w.bundleID) }
+                    if w.isMinimized { actions.setMinimized(id, false) }
+                }
                 else if !actions.exists(id) { stages[u]!.slots[i] = nil }
             }
         }
-        sweep(live)
-        stash.enforce(live: actions.windows(), except: onStage)
+        hideBackground(live)
+        if hideStrategy == .offscreenPark { stash.enforce(live: actions.windows(), except: onStage) }
         layoutAll()
+        for u in stages.keys {
+            for id in (stages[u]?.windows ?? []).reversed() { actions.focus(id) }
+        }
         if let u = currentDisplay(), let st = stages[u], let id = st.slots[st.active] ?? st.windows.first { actions.focus(id) }
         log("一键归位")
     }
@@ -1389,18 +1424,60 @@ public final class StageManager {
         return currentDisplay()
     }
 
-    /// 从后台 / 最小化里拿回来
+    /// 从后台 / 原生隐藏 / 最小化里拿回来
     private func bringBack(_ w: WindowInfo) {
+        if hiddenApps.remove(w.bundleID) != nil || actions.isAppHidden(bundleID: w.bundleID) {
+            actions.unhideApp(bundleID: w.bundleID)
+        }
         if let e = stash.release(w.id) { originals[w.id] = originals[w.id] ?? e.originalFrame }
         else { originals[w.id] = originals[w.id] ?? w.frame }
         if w.isMinimized { actions.setMinimized(w.id, false) }
     }
 
     private func hide(_ id: UInt32) {
-        guard let w = actions.windows().first(where: { $0.id == id }) else { return }
+        guard hideStrategy != .raiseOnly else { return }
+        let live = actions.windows()
+        guard let w = live.first(where: { $0.id == id }) else { return }
+        if hideStrategy == .hybridFocus {
+            // 多屏安全：只有当该 App 在所有屏幕的当前工作区里都不需要、且不是随手 App 时，才原生隐藏它
+            let on = onStage
+            let usedBundles = Set(live.filter { on.contains($0.id) }.map(\.bundleID)).union(floatingApps)
+            if !usedBundles.contains(w.bundleID) {
+                if actions.hideApp(bundleID: w.bundleID) { hiddenApps.insert(w.bundleID) }
+            }
+            return
+        }
         let o = originals[w.id] ?? stash.entry(w.id)?.originalFrame ?? w.frame
         originals[w.id] = o
         stash.stash(w, original: o, byStage: true, near: home[w.id])
+    }
+
+    /// 按当前隔离策略收起后台窗口：
+    /// - raiseOnly：不隐藏任何窗口（靠置顶覆盖）
+    /// - hybridFocus：对所有屏都未使用的非随手 App 调用系统原生 hide()（零角落阴影、附属弹窗自动随行）
+    /// - offscreenPark：旧版角落 1px 停靠
+    @discardableResult
+    private func hideBackground(_ live: [WindowInfo]) -> Set<UInt32> {
+        switch hideStrategy {
+        case .raiseOnly:
+            return []
+        case .hybridFocus:
+            let stagedDisplays = Set(stages.keys).subtracting(awayDisplays())
+            let on = onStage
+            let keepBundles = Set(live.filter { on.contains($0.id) }.map(\.bundleID)).union(floatingApps)
+            var hidden = Set<UInt32>()
+            var hidBundles = Set<String>()
+            for w in live where stageable(w) && !w.isMinimized && !on.contains(w.id) && !keepBundles.contains(w.bundleID) {
+                guard let u = w.displayUUID, stagedDisplays.contains(u) else { continue }
+                if hidBundles.insert(w.bundleID).inserted {
+                    if actions.hideApp(bundleID: w.bundleID) { hiddenApps.insert(w.bundleID) }
+                }
+                hidden.insert(w.id)
+            }
+            return hidden
+        case .offscreenPark:
+            return sweep(live)
+        }
     }
 
     /// 已上台屏幕上的其他普通窗口退到后台
@@ -1428,12 +1505,15 @@ public final class StageManager {
 
     private func layoutAll() { for u in stages.keys { layout(u) } }
 
-    /// 插拔屏：拔掉的屏上的舞台先记着（它的窗口被系统挪到剩下的屏上，会退到后台，场景随时能在剩下的屏上摆出来）；
-    /// 插回来时，那块屏上原来的舞台自动恢复
+    private var displayChangeToken = 0
+
+    /// 插拔屏：拔掉的屏上的舞台先记着（它的窗口不会被藏到角落，插回来时那块屏原来的舞台自动恢复）
     public func displaysChanged() {
         guard isActive else { return }
         guard actions.canObserve else { log("锁屏中插拔了屏：等解锁后再处理"); return }
         touch()
+        displayChangeToken += 1
+        let token = displayChangeToken
         let prof = actions.profile()
         for u in Array(stages.keys) where prof.display(uuid: u) == nil {
             parked[u] = stages.removeValue(forKey: u)
@@ -1458,19 +1538,17 @@ public final class StageManager {
             log("屏幕插回来了：恢复它的舞台")
         }
         markSpaces()
-        sweep(actions.windows())
+        if hideStrategy == .offscreenPark { sweep(actions.windows()) }
         layoutAll()
-        // 插拔后系统会重建各块屏的桌面（Space），编号可能过几秒才换。刚才记下的还是旧编号的话，
-        // 这块屏会一直被当成「你切到别的系统桌面去了」：不藏、不排、不对账，窗口落在角落里，要点一下才回去。
-        // 过几秒再认一次：那时还显示「不在舞台桌面」的，就当是编号换了
+        // 插拔后系统会重建各块屏的桌面（Space），编号可能过几秒才换。用 token 防止连续拔插串台
         for delay in [3.0, 8.0] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                guard let self, self.isActive, self.actions.canObserve else { return }
+                guard let self, self.isActive, self.actions.canObserve, token == self.displayChangeToken else { return }
                 let away = self.awayDisplays()
                 guard !away.isEmpty else { return }
                 self.log("插拔后桌面编号变了（\(away.count) 块屏），重新认一下")
                 self.markSpaces()
-                self.sweep(self.actions.windows())
+                if self.hideStrategy == .offscreenPark { self.sweep(self.actions.windows()) }
                 self.layoutAll()
             }
         }

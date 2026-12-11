@@ -17,6 +17,8 @@ final class ThumbnailService {
             .sorted { (shotAt[$0] ?? .distantPast) < (shotAt[$1] ?? .distantPast) }.prefix(limit))
     }
     private var inflight = false
+    /// 后台刷新正在进行时若用户打开切换器发来新请求，合并不丢弃，当前批次结束后立刻补跑
+    private var pending: (ids: Set<UInt32>, maxWidth: CGFloat, callbacks: [([UInt32: NSImage]) -> Void])?
 
     var available: Bool { Permissions.screenCapture }
 
@@ -27,11 +29,31 @@ final class ThumbnailService {
 
     /// 刷新指定窗口的缩略图，完成后回调（主线程）
     func refresh(_ ids: [UInt32], maxWidth: CGFloat = 520, done: @escaping ([UInt32: NSImage]) -> Void) {
-        guard available, !ids.isEmpty, !inflight else { return }
+        guard available, !ids.isEmpty else { return }
+        if inflight {
+            if var p = pending {
+                p.ids.formUnion(ids)
+                p.maxWidth = max(p.maxWidth, maxWidth)
+                p.callbacks.append(done)
+                pending = p
+            } else {
+                pending = (Set(ids), maxWidth, [done])
+            }
+            return
+        }
+        runBatch(want: Set(ids), maxWidth: maxWidth, callbacks: [done])
+    }
+
+    private func runBatch(want: Set<UInt32>, maxWidth: CGFloat, callbacks: [([UInt32: NSImage]) -> Void]) {
         inflight = true
-        let want = Set(ids)
         Task { @MainActor in
-            defer { self.inflight = false }
+            defer {
+                self.inflight = false
+                if let next = self.pending {
+                    self.pending = nil
+                    self.runBatch(want: next.ids, maxWidth: next.maxWidth, callbacks: next.callbacks)
+                }
+            }
             guard let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false) else { return }
             let targets = content.windows.filter { want.contains($0.windowID) && $0.frame.width > 60 }
             var results: [UInt32: NSImage] = [:]
@@ -56,7 +78,7 @@ final class ThumbnailService {
             // 截不到的（最小化、在别的系统桌面）也记一下时间：不然它永远排最旧，别的窗口轮不到
             for k in want { self.shotAt[k] = Date() }
             for (k, v) in results { self.cache[k] = v }
-            done(results)
+            for cb in callbacks { cb(results) }
         }
     }
 }

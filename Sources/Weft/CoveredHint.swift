@@ -11,6 +11,7 @@ import WeftCore
 final class CoveredHint {
     private let model: AppModel
     private var panels: [String: NSPanel] = [:]
+    private var shownIDs: [String: [UInt32]] = [:]
     private var timer: Timer?
     /// 你点了 × 的
     private var ignored = Set<UInt32>()
@@ -27,8 +28,9 @@ final class CoveredHint {
     }
 
     private func check() {
-        guard model.stageActive, model.system.canObserve else { return show([:]) }
-        let live = model.system.windows().filter { $0.pid != ProcessInfo.processInfo.processIdentifier }
+        // 仅在旧版角落停靠模式（offscreenPark）下才需要抢救被压住的小弹窗；v1 原生隐藏/自由浮动模式下零开销退出
+        guard model.stageActive, model.settings.hideStrategy == .offscreenPark, model.system.canObserve else { return show([:]) }
+        let live = model.system.cachedWindows().filter { $0.pid != ProcessInfo.processInfo.processIdentifier }
         let prof = model.profile
         let onStage = model.stage.onStage
         // 真的画在屏幕上、而且不透明的窗口。Electron 这类 App 常开着完全透明的窗口（Tuo 就有一个和主窗口一样大的），
@@ -43,9 +45,11 @@ final class CoveredHint {
             let vis = d.frame.intersection(w.frame)
             guard !vis.isNull, vis.width > 60, vis.height > 40 else { continue }   // 藏在屏幕外的不算
             if w.pid > 0, NSRunningApplication(processIdentifier: w.pid)?.isHidden == true { continue }
-            // 挡在它前面的台上窗口一共盖住了它多少（按格子不重叠，直接加起来够用）
-            let covered = live.filter { $0.zIndex < w.zIndex && onStage.contains($0.id) }
-                .map { $0.frame.intersection(vis) }.filter { !$0.isNull }.reduce(CGFloat(0)) { $0 + $1.width * $1.height }
+            // 取单窗最大遮挡或非重叠累加的保守估算，避免多窗重叠时双计导致误报
+            let blockers = live.filter { $0.zIndex < w.zIndex && onStage.contains($0.id) }
+            let areas = blockers.map { $0.frame.intersection(vis) }.filter { !$0.isNull }
+            let maxSingle = areas.map { $0.width * $0.height }.max() ?? 0
+            let covered = maxSingle
             guard covered >= vis.width * vis.height * Self.coveredRatio else { continue }
             stillCovered.insert(w.id)
             if ignored.contains(w.id) { continue }
@@ -57,11 +61,14 @@ final class CoveredHint {
     }
 
     private func show(_ found: [String: [WindowInfo]]) {
-        for (u, p) in panels where found[u] == nil { p.orderOut(nil); panels[u] = nil }
+        for (u, p) in panels where found[u] == nil { p.orderOut(nil); panels[u] = nil; shownIDs[u] = nil }
         for (u, ws) in found {
+            let ids = ws.map(\.id)
+            if shownIDs[u] == ids, panels[u]?.isVisible == true { continue }
+            shownIDs[u] = ids
             guard let screen = NSScreen.screens.first(where: { screenUUID($0) == u }) else { continue }
             let view = CoveredHintView(windows: ws, bring: { [weak self] in self?.bring(ws) }, dismiss: { [weak self] in
-                self?.ignored.formUnion(ws.map(\.id)); self?.panels[u]?.orderOut(nil); self?.panels[u] = nil
+                self?.ignored.formUnion(ws.map(\.id)); self?.panels[u]?.orderOut(nil); self?.panels[u] = nil; self?.shownIDs[u] = nil
             })
             let host = NSHostingView(rootView: view)
             let size = host.fittingSize

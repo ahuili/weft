@@ -338,7 +338,8 @@ final class StageDeck {
         fanMode = false
         if model.stage.stage(for: u)?.locked.contains(j) == true { Toast.show("🔒 这个格子锁住了", seconds: 0.9); return false }
         closePicker()
-        model.refresh(captureThumbs: false)
+        // 不在 CGEventTap 回调里同步枚举全部窗口（会阻塞事件流并导致 tap 超时禁用）；若列表为空才异步补刷
+        if model.windows.isEmpty { DispatchQueue.main.async { [weak self] in self?.model.refresh(captureThumbs: false) } }
         let cur = model.stage.stage(for: u)?.slots[j].flatMap { id in model.window(id) }
         // 已知放不下的宽窗口不进转轮（免得把旁边的窗口挤扁）
         let width = model.stage.slotFrames(u).dropFirst(j).first?.width ?? .greatestFiniteMagnitude

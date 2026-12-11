@@ -92,6 +92,10 @@ final class HubState: ObservableObject {
         a.append(BarAction(id: "blank", title: "空桌面", detail: "这块屏清空（现在的场景原样留着），马上挑一个窗口放进来", symbol: "macwindow.badge.plus", key: "⌘N",
                            keywords: "new desk blank empty kong xinjian 新建 新场景 空 桌面") { m.newDesk(on: u.isEmpty ? nil : u) })
         if m.stageActive {
+            a.append(BarAction(id: "add-current", title: "把当前窗口加入工作区", detail: "把眼前这个自由浮动的窗口放进当前屏幕的工作区（空格直接填，满格自动扩一格）", symbol: "plus.rectangle.on.rectangle",
+                               keywords: "add join current workspace jiaru 加入 当前 窗口 工作区 场景") { m.addWindowToCurrentWorkspace() })
+            a.append(BarAction(id: "heal", title: "工作区归位", detail: "把当前工作区的窗口摆回各自格子并置顶，收起后台 App", symbol: "sparkles",
+                               keywords: "heal reset align guiwei 归位 对齐 重排") { m.healStage() })
             a.append(BarAction(id: "layout", title: "换版式…", detail: "这块屏分成 1~4 格，空格子里直接挑窗口", symbol: "rectangle.split.2x1", keywords: "layout banshi 版式 分屏 格子") { post("WeftOpenLayoutPicker") })
             a.append(BarAction(id: "save", title: "把这块屏存成场景", detail: "现在的窗口和版式记下来，以后一键摆回来", symbol: "square.and.arrow.down", keywords: "save scene baocun 保存 场景") {
                 if let c = m.saveScene(from: u) { Toast.show("🎬 已存成场景「\(c.name)」· 场景工作台里可以改名", seconds: 2.2) }

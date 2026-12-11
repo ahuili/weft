@@ -17,6 +17,12 @@ public protocol WindowActions: AnyObject {
     @discardableResult func focus(_ id: UInt32) -> Bool
     @discardableResult func setFrame(_ id: UInt32, _ frame: CGRect) -> Bool
     @discardableResult func setMinimized(_ id: UInt32, _ minimized: Bool) -> Bool
+    /// 原生隐藏整个 App（等同 ⌘H）：零角落阴影、附属窗口随主窗一起隐/回
+    @discardableResult func hideApp(bundleID: String) -> Bool
+    /// 取消原生隐藏
+    @discardableResult func unhideApp(bundleID: String) -> Bool
+    /// App 当前是否处于原生隐藏状态
+    func isAppHidden(bundleID: String) -> Bool
     /// 窗口是否还存在（关掉才算不存在；锁屏、切桌面时看不到不算）
     func exists(_ id: UInt32) -> Bool
     /// 现在能不能可靠地看到窗口（锁屏、登录窗口在前面时不能）
@@ -31,6 +37,9 @@ public extension WindowActions {
     func displaySpaces() -> [String: Int] { [:] }
     func exists(_ id: UInt32) -> Bool { windows().contains { $0.id == id } }
     var canObserve: Bool { true }
+    @discardableResult func hideApp(bundleID: String) -> Bool { false }
+    @discardableResult func unhideApp(bundleID: String) -> Bool { false }
+    func isAppHidden(bundleID: String) -> Bool { false }
     func frames(of ids: [UInt32]) -> [UInt32: CGRect] {
         let set = Set(ids)
         return Dictionary(windows().filter { set.contains($0.id) }.map { ($0.id, $0.frame) }, uniquingKeysWith: { a, _ in a })
@@ -59,7 +68,20 @@ public final class SystemWindows: WindowActions {
     private let ignoredBundles: Set<String> = [
         "com.apple.dock", "com.apple.WindowManager", "com.apple.controlcenter",
         "com.apple.notificationcenterui", "com.apple.Spotlight",
+        "com.apple.UserNotificationCenter", "com.apple.CoreServicesUIAgent",
+        "com.apple.universalcontrol", "com.apple.TextInputMenuAgent",
+        "com.apple.TextInputSwitcher", "com.apple.Siri",
+        "com.apple.ScreenContinuityShell",
     ]
+
+    /// 排除输入法与系统内置悬浮辅助进程（避免微信输入法等被误抓进工作区）
+    private func isIgnoredApp(_ app: NSRunningApplication) -> Bool {
+        let bid = app.bundleIdentifier ?? ""
+        if ignoredBundles.contains(bid) { return true }
+        if bid.localizedCaseInsensitiveContains("inputmethod") { return true }
+        if let path = app.bundleURL?.path, path.contains("/Input Methods/") { return true }
+        return false
+    }
 
     // MARK: - 显示器
 
@@ -192,9 +214,9 @@ public final class SystemWindows: WindowActions {
         if now0.timeIntervalSince(policyAt) > 10 { policyCache.removeAll(); policyAt = now0 }
         let apps = NSWorkspace.shared.runningApplications.filter { a in
             let pid = a.processIdentifier
-            guard pid != me else { return false }
+            guard pid != me, !isIgnoredApp(a) else { return false }
             let pol = policyCache[pid] ?? { let p = a.activationPolicy; policyCache[pid] = p; return p }()
-            return (pol == .regular || (pol == .accessory && cgPIDs.contains(pid))) && !ignoredBundles.contains(a.bundleIdentifier ?? "")
+            return pol == .regular || (pol == .accessory && cgPIDs.contains(pid))
         }
         let appByPID = Dictionary(apps.map { ($0.processIdentifier, $0) }, uniquingKeysWith: { a, _ in a })
         // 退出了的 App：丢掉缓存
@@ -351,6 +373,12 @@ public final class SystemWindows: WindowActions {
     /// 上一次枚举的结果（不重新枚举）
     public func lastKnown(_ id: UInt32) -> WindowInfo? { lock.lock(); defer { lock.unlock() }; return last[id] }
 
+    /// 上一次枚举的全部窗口快照（不阻塞 AX IPC，供热路径/手势回调使用）
+    public func cachedWindows() -> [WindowInfo] {
+        lock.lock(); defer { lock.unlock() }
+        return last.values.sorted { $0.zIndex < $1.zIndex }
+    }
+
     static func spaces(of id: UInt32) -> Set<Int> {
         Set((CGSCopySpacesForWindows(CGSMainConnectionID(), 7, [id] as CFArray)?.takeRetainedValue() as? [NSNumber] ?? []).map(\.intValue))
     }
@@ -403,7 +431,7 @@ public final class SystemWindows: WindowActions {
               let w: AXUIElement = app.attr(kAXFocusedWindowAttribute) else { return nil }
         var wid: CGWindowID = 0
         guard _AXUIElementGetWindow(w, &wid) == .success, wid != 0 else { return nil }
-        axCache[wid] = w
+        lock.lock(); axCache[wid] = w; lock.unlock()
         return wid
     }
 
@@ -417,7 +445,7 @@ public final class SystemWindows: WindowActions {
         guard let w: AXUIElement = axApp.attr(kAXFocusedWindowAttribute) else { return nil }
         var wid: CGWindowID = 0
         guard _AXUIElementGetWindow(w, &wid) == .success, wid != 0 else { return nil }
-        axCache[wid] = w
+        lock.lock(); axCache[wid] = w; lock.unlock()
         return WindowInfo(id: wid, pid: app.processIdentifier, bundleID: app.bundleIdentifier ?? "",
                           appName: app.localizedName ?? "", title: w.attr(kAXTitleAttribute) ?? "",
                           frame: w.frame ?? .zero)
@@ -426,8 +454,12 @@ public final class SystemWindows: WindowActions {
     // MARK: - 操作
 
     private func element(_ id: UInt32) -> AXUIElement? {
-        if let e = axCache[id] { return e }
+        lock.lock()
+        let cached = axCache[id]
+        lock.unlock()
+        if let cached { return cached }
         _ = windows()
+        lock.lock(); defer { lock.unlock() }
         return axCache[id]
     }
 
@@ -455,14 +487,20 @@ public final class SystemWindows: WindowActions {
         return true
     }
 
-    public func isCached(_ id: UInt32) -> Bool { axCache[id] != nil }
+    public func isCached(_ id: UInt32) -> Bool { lock.lock(); defer { lock.unlock() }; return axCache[id] != nil }
 
     /// 快速聚焦：只用缓存里的 AX 句柄，不枚举全部窗口（数字槽位要「按下即到」）。句柄失效返回 false
     @discardableResult
     public func quickFocus(_ id: UInt32) -> Bool {
-        guard let e = axCache[id] else { return false }
+        lock.lock()
+        let e = axCache[id]
+        lock.unlock()
+        guard let e else { return false }
         var role: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(e, kAXRoleAttribute as CFString, &role) == .success else { axCache[id] = nil; return false }
+        guard AXUIElementCopyAttributeValue(e, kAXRoleAttribute as CFString, &role) == .success else {
+            lock.lock(); axCache[id] = nil; lock.unlock()
+            return false
+        }
         var pid: pid_t = 0
         AXUIElementGetPid(e, &pid)
         guard let app = NSRunningApplication(processIdentifier: pid) else { return false }
@@ -511,6 +549,32 @@ public final class SystemWindows: WindowActions {
         guard let e = element(id) else { return false }
         return AXUIElementSetAttributeValue(e, kAXMinimizedAttribute as CFString,
                                             minimized ? kCFBooleanTrue : kCFBooleanFalse) == .success
+    }
+
+    @discardableResult
+    public func hideApp(bundleID: String) -> Bool {
+        guard !bundleID.isEmpty, bundleID != Bundle.main.bundleIdentifier else { return false }
+        let apps = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).filter { !$0.isTerminated && !$0.isHidden }
+        guard !apps.isEmpty else { return false }
+        var ok = false
+        for a in apps { if a.hide() { ok = true } }
+        return ok
+    }
+
+    @discardableResult
+    public func unhideApp(bundleID: String) -> Bool {
+        guard !bundleID.isEmpty else { return false }
+        let apps = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).filter { !$0.isTerminated && $0.isHidden }
+        guard !apps.isEmpty else { return false }
+        var ok = false
+        for a in apps { if a.unhide() { ok = true } }
+        return ok
+    }
+
+    public func isAppHidden(bundleID: String) -> Bool {
+        guard !bundleID.isEmpty else { return false }
+        let apps = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).filter { !$0.isTerminated }
+        return !apps.isEmpty && apps.allSatisfy(\.isHidden)
     }
 }
 
