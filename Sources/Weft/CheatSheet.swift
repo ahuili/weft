@@ -52,22 +52,28 @@ struct CheatSheetView: View {
     struct Row: Identifiable { let id = UUID(); let key: String; let what: String }
 
     var core: [Row] {
-        var r = [Row(key: settings.stageTrigger.display, what: settings.hubTrigger == .off ? "进舞台；舞台开着时 = 总控（搜索、换版式、整理、退出舞台）" : "舞台模式：选版式、挑窗口；再按一次退出")]
-        if settings.quickSwitch != .off { r.append(Row(key: settings.quickSwitch.display, what: "按住连按：先翻这一格里叠着的，再是这块屏别的场景（最近用的在前）；松开就过去")) }
+        var r: [Row] = []
+        r.append(Row(key: settings.hubTrigger == .off ? settings.stageTrigger.display : settings.hubTrigger.display,
+                     what: "统一命令栏：拼音搜窗口、固定场景（未开也能一键拉起）、归位、整理"))
         if settings.sceneSwipe { r.append(Row(key: "⌃ ←  /  ⌃ →", what: "立即切到左/右相邻场景（按住 ⌃ 连按连续挑，四指左右滑也行）")) }
+        r.append(Row(key: "⌃⌥ ←  /  →  /  ↩", what: "随手分屏：左/右半屏（连按循环 50%→60%→40%→33%→67%）、铺满/专注切换"))
+        r.append(Row(key: "⌃⌥ S", what: "把当前窗口直接移到下一块屏幕"))
         r.append(Row(key: "⌃⌥ ↑", what: "一键弹出被工作区挡住的小窗口 / 弹窗"))
         r.append(Row(key: "⌃⌥ F", what: "当前 App 临时浮在上面 / 取消悬浮（随用随开，不写死）"))
         return r
     }
 
     var mouse: [Row] {
-        var r: [Row] = []
+        var r: [Row] = [
+            Row(key: "拖窗口到左 / 右 / 顶边或四角", what: "Tangrid 式毛玻璃落点预览，松手自动贴合（双窗自动并排成左右两栏）"),
+            Row(key: "拖窗口时按住 ⌃", what: "全屏自由网格落点预览（左/中/右/四角/全屏，不用贴边也能吸附）"),
+            Row(key: "拖窗口到另一块屏", what: "插进那块屏的工作区；原来那块屏自动收紧"),
+            Row(key: "拖窗口时按住 ⇧", what: "叠到落点那一格上（一格最多 5 个）"),
+            Row(key: "双击空白幕布", what: "临时露出桌面点文件，切到别的 App 自动盖回"),
+        ]
         if settings.shelfEdge != .off {
-            r.append(Row(key: settings.shelfHandle ? "屏幕边的小把手" : "鼠标碰\(settings.shelfEdge == .left ? "左" : "右")边缘", what: "打开侧栏：所有窗口，点一下就上台"))
+            r.append(Row(key: settings.shelfHandle ? "屏幕边的小把手" : "鼠标碰\(settings.shelfEdge == .left ? "左" : "右")边缘", what: "打开后台侧栏"))
         }
-        r.append(Row(key: "拖窗口到另一块屏", what: "插进那块屏的场景；原来那块屏自动收紧 / 摆回上一个场景"))
-        r.append(Row(key: "拖窗口时按住 ⇧", what: "叠到落点那一格上（一格最多 5 个）"))
-        r.append(Row(key: "⌥ + 滚轮（标题栏上）", what: "这一格原地换窗口；叠着的一摞会展开来选"))
         return r
     }
 

@@ -77,11 +77,25 @@ final class TriggerCenter {
     private var onPin: ((Int) -> Void)?
     private var onRescuePopups: (() -> Void)?
     private var onToggleTempFloat: (() -> Void)?
+    private var onSnap: ((SnapDirection) -> Void)?
+    private var onThrowDisplay: (() -> Void)?
 
-    /// 实用全局快捷动作：⌃⌥↑ 弹出被挡住的小窗口，⌃⌥F 当前 App 临时浮在上面
-    func applyUtilities(rescuePopups: @escaping () -> Void, toggleTempFloat: @escaping () -> Void) {
+    /// 实用全局快捷动作（统一 ⌃⌥ 家族）：
+    /// - ⌃⌥← / ⌃⌥→：左 / 右随手分屏（连按切比例）
+    /// - ⌃⌥↩ / ⌃⌥↓：铺满 / 居中专注
+    /// - ⌃⌥S：扔到下一块屏
+    /// - ⌃⌥↑：一键弹出被挡住的小窗口
+    /// - ⌃⌥F：当前 App 临时浮在上面 / 取消
+    func applyUtilities(
+        rescuePopups: @escaping () -> Void,
+        toggleTempFloat: @escaping () -> Void,
+        snap: @escaping (SnapDirection) -> Void,
+        throwDisplay: @escaping () -> Void
+    ) {
         onRescuePopups = rescuePopups
         onToggleTempFloat = toggleTempFloat
+        onSnap = snap
+        onThrowDisplay = throwDisplay
     }
 
     /// 数字槽位：修饰键+1~9 跳转，修饰键+⇧+1~9 钉住
@@ -144,14 +158,34 @@ final class TriggerCenter {
             }
             if slotFail { fail.append("\(slotMod.symbol)数字（部分）") }
         }
+        let ctrlOpt = KeyCombo.control | KeyCombo.option
         if let rescue = onRescuePopups {
-            _ = HotKeys.shared.register(keyCode: kVK_UpArrow, modifiers: KeyCombo.control | KeyCombo.option) { [weak self] in
+            _ = HotKeys.shared.register(keyCode: kVK_UpArrow, modifiers: ctrlOpt) { [weak self] in
                 self?.taps.reset(); rescue()
             }
         }
         if let toggleFloat = onToggleTempFloat {
-            _ = HotKeys.shared.register(keyCode: kVK_ANSI_F, modifiers: KeyCombo.control | KeyCombo.option) { [weak self] in
+            _ = HotKeys.shared.register(keyCode: kVK_ANSI_F, modifiers: ctrlOpt) { [weak self] in
                 self?.taps.reset(); toggleFloat()
+            }
+        }
+        if let snap = onSnap {
+            _ = HotKeys.shared.register(keyCode: kVK_LeftArrow, modifiers: ctrlOpt) { [weak self] in
+                self?.taps.reset(); snap(.left)
+            }
+            _ = HotKeys.shared.register(keyCode: kVK_RightArrow, modifiers: ctrlOpt) { [weak self] in
+                self?.taps.reset(); snap(.right)
+            }
+            _ = HotKeys.shared.register(keyCode: kVK_Return, modifiers: ctrlOpt) { [weak self] in
+                self?.taps.reset(); snap(.toggleMaximize)
+            }
+            _ = HotKeys.shared.register(keyCode: kVK_DownArrow, modifiers: ctrlOpt) { [weak self] in
+                self?.taps.reset(); snap(.center)
+            }
+        }
+        if let throwDisp = onThrowDisplay {
+            _ = HotKeys.shared.register(keyCode: kVK_ANSI_S, modifiers: ctrlOpt) { [weak self] in
+                self?.taps.reset(); throwDisp()
             }
         }
         failures = fail

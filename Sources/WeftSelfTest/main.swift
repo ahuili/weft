@@ -734,7 +734,7 @@ do {
     check(WeftSettings().slotModifier == .off && WeftSettings().sceneTrigger == .off && SlotModifier.controlOption.carbon == (KeyCombo.control | KeyCombo.option), "精简键位：数字槽位、场景切换器默认不占键")
     var lean = WeftSettings(); lean.slotModifier = .option; lean.sceneTrigger = .doubleTap(.leftControl); lean.shelfTrigger = .doubleTap(.leftOption)
     lean.simplifyKeys()
-    check(lean.slotModifier == .off && lean.sceneTrigger == .off && lean.hubTrigger == .off && lean.shelfTrigger == .doubleTap(.leftOption) && lean.shelfHandle, "换成精简键位：侧栏的键留着")
+    check(lean.slotModifier == .off && lean.sceneTrigger == .off && lean.hubTrigger == .off && lean.shelfTrigger == .doubleTap(.leftOption) && !lean.shelfHandle, "换成精简键位：侧栏的键留着，边缘小把手默认关闭")
     let old = try! JSONDecoder().decode(WeftSettings.self, from: Data(#"{"slotModifier":"option","sceneTrigger":{"doubleTap":{"_0":"rightOption"}}}"#.utf8))
     check(old.slotModifier == .option && old.sceneTrigger == .doubleTap(.rightOption), "老设置里的键位原样保留")
 }
@@ -1077,6 +1077,36 @@ do {
     let customJSON = #"{"setupDone":true,"v1Migrated":true,"hideStrategy":"raiseOnly","stageCurtain":false,"freeFloatUnassigned":true}"#.data(using: .utf8)!
     let custom = try! JSONDecoder().decode(WeftSettings.self, from: customJSON)
     check(custom.hideStrategy == .raiseOnly && !custom.stageCurtain && custom.freeFloatUnassigned, "已迁移用户的自定义配置保持不变")
+}
+
+do {
+    // 8. Tangrid / Loop 风格随手排版（SnapZones）：边缘吸附、四角、按住 ⌃ 自由网格、快捷键比例循环
+    let vis = laptop.visible   // (0, 33, 1512, 949)
+    check(SnapZones.detectEdgeZone(point: CGPoint(x: 8, y: 450), in: vis) == .leftHalf, "贴左边缘 → 左半屏")
+    check(SnapZones.detectEdgeZone(point: CGPoint(x: 1505, y: 450), in: vis) == .rightHalf, "贴右边缘 → 右半屏")
+    check(SnapZones.detectEdgeZone(point: CGPoint(x: 750, y: 40), in: vis) == .full, "贴顶边缘 → 铺满")
+    check(SnapZones.detectEdgeZone(point: CGPoint(x: 20, y: 50), in: vis) == .topLeft, "左上角 → 左上四分之一")
+    check(SnapZones.detectEdgeZone(point: CGPoint(x: 1490, y: 960), in: vis) == .bottomRight, "右下角 → 右下四分之一")
+    check(SnapZones.detectEdgeZone(point: CGPoint(x: 750, y: 450), in: vis) == nil, "屏幕正中不误触发边缘吸附")
+
+    // 按住 ⌃ 自由网格：笔记本屏中部三区 + 宽屏三栏
+    check(SnapZones.detectGridZone(point: CGPoint(x: 200, y: 500), in: vis) == .leftHalf, "⌃网格：笔记本左中 → 左半屏")
+    check(SnapZones.detectGridZone(point: CGPoint(x: 756, y: 500), in: vis) == .focus, "⌃网格：笔记本正中 → 居中专注")
+    check(SnapZones.detectGridZone(point: CGPoint(x: 756, y: 80), in: vis) == .full, "⌃网格：顶部条带 → 铺满")
+    let wide = external.visible  // width 2560
+    check(SnapZones.detectGridZone(point: CGPoint(x: wide.minX + 200, y: wide.midY), in: wide) == .leftThird, "⌃网格：宽屏最左 → 左三分之一")
+    check(SnapZones.detectGridZone(point: CGPoint(x: wide.midX, y: wide.midY), in: wide) == .centerThird, "⌃网格：宽屏正中 → 中三分之一")
+
+    // Loop 风格连按 ⌃⌥← 循环比例：50% → 60% → 40% → 33% → 67% → 50%
+    let f50 = SnapZones.frame(for: .leftHalf, in: vis, gap: 10)
+    let f60 = SnapZones.frame(for: .leftSixty, in: vis, gap: 10)
+    let f40 = SnapZones.frame(for: .leftForty, in: vis, gap: 10)
+    check(SnapZones.nextCycle(direction: .left, currentFrame: .zero, in: vis, gap: 10) == .leftHalf, "首次 ⌃⌥← → 左半屏 50%")
+    check(SnapZones.nextCycle(direction: .left, currentFrame: f50, in: vis, gap: 10) == .leftSixty, "再按 ⌃⌥← → 左 60%")
+    check(SnapZones.nextCycle(direction: .left, currentFrame: f60, in: vis, gap: 10) == .leftForty, "再按 ⌃⌥← → 左 40%")
+    check(SnapZones.nextCycle(direction: .left, currentFrame: f40, in: vis, gap: 10) == .leftThird, "再按 ⌃⌥← → 左三分之一")
+    let fFull = SnapZones.frame(for: .full, in: vis, gap: 10)
+    check(SnapZones.nextCycle(direction: .toggleMaximize, currentFrame: fFull, in: vis, gap: 10) == .focus, "铺满时按 ⌃⌥↩ → 切回居中专注")
 }
 
 print("\n离线测试：\(passes) 通过，\(failures) 失败")

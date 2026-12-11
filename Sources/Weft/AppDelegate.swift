@@ -20,6 +20,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     lazy var studio = SceneStudio(model: model)
     lazy var demo = DemoVeil()
     lazy var covered = CoveredHint(model: model)
+    lazy var snap = SnapController(model: model)
     let sceneKeys = SceneKeys()
     let sceneSwipe = SceneSwipe()
     var statusItem: NSStatusItem!
@@ -71,6 +72,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         model.onDropPreview = { [weak self] f, label in
             if let f { self?.deck.showDropPreview(f, label: label) } else { self?.deck.hideDropPreview() }
         }
+        model.onDragSnapUpdate = { [weak self] w, p, mods in self?.snap.updateDrag(window: w, cursor: p, modifiers: mods) ?? false }
+        model.onDragSnapFinish = { [weak self] w in self?.snap.finishDrag(window: w) ?? false }
+        model.onDragSnapCancel = { [weak self] in self?.snap.hidePreview() }
         model.onOfferPlacement = { [weak self] o in self?.altCard.hide(); self?.chooser.show(o) }
         model.onOfferScenes = { [weak self] w, alts, u in self?.chooser.hide(keep: false); self?.altCard.show(w, alts, on: u) }
         model.onHideHub = { [weak self] in self?.hub.hide(); self?.shelf.hide() }
@@ -190,7 +194,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard let self else { return }
                 _ = self.covered.bringAllCovered(preferDisplay: self.scenes.mouseDisplay())
             },
-            toggleTempFloat: { [weak self] in self?.model.toggleTempFloatFocused() })
+            toggleTempFloat: { [weak self] in self?.model.toggleTempFloatFocused() },
+            snap: { [weak self] dir in self?.snap.snapFocused(dir) },
+            throwDisplay: { [weak self] in self?.snap.throwFocusedToNextDisplay() })
         TriggerCenter.shared.applySlots(s.slotModifier,
             jump: { [weak self] n in self?.model.jumpSlot(n) },
             pin: { [weak self] n in
@@ -714,14 +720,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // 解锁：锁着的时候没处理的插拔，现在补上
         DistributedNotificationCenter.default().addObserver(forName: Notification.Name("com.apple.screenIsUnlocked"),
                                                             object: nil, queue: .main, using: trigger)
-        // 兜底：屏幕组合跟上次处理的不一样（通知漏了 / 当时锁着），又能操作窗口了，就补一次
-        Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self, self.screenDebounce == nil, self.model.system.canObserve,
-                      Self.screenKey() != self.lastScreenKey else { return }
-                self.model.stageLog.append(AppModel.clock.string(from: Date()) + " 屏幕组合变了但没处理过（当时锁屏？），现在补上")
-                trigger(Notification(name: NSApplication.didChangeScreenParametersNotification))
-            }
+        // 兜底（挂到统一 2s 心跳，不再单独建定时器）：屏幕组合变了且漏了通知时自动补上
+        TickCoordinator.shared.register("screenWatchdog") { [weak self] in
+            guard let self, self.screenDebounce == nil, self.model.system.canObserve,
+                  Self.screenKey() != self.lastScreenKey else { return }
+            self.model.stageLog.append(AppModel.clock.string(from: Date()) + " 屏幕组合变了但没处理过（当时锁屏？），现在补上")
+            trigger(Notification(name: NSApplication.didChangeScreenParametersNotification))
         }
     }
 
@@ -740,11 +744,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             _ = add("⚠️ 权限未完成，点这里设置…", #selector(openPermissions))
             menu.addItem(.separator())
         }
-        _ = add("打开总控（\(s.hubTrigger == .off ? "舞台里按 " + s.stageTrigger.display : s.hubTrigger.display)）", #selector(openHub))
-        let st = add(model.stageActive ? "退出舞台模式（\(s.stageTrigger.display)）" : "舞台模式（\(s.stageTrigger.display)）", #selector(toggleStage))
-        st.state = model.stageActive ? .on : .off
-        _ = add(s.sceneTrigger == .off ? "场景切换…" : "场景切换…（\(s.sceneTrigger.display)）", #selector(openScenes))
-        _ = add("场景工作台（建 / 改场景）…", #selector(openStudio))
+        _ = add("🔎 命令栏（\(s.hubTrigger == .off ? s.stageTrigger.display : s.hubTrigger.display)）", #selector(openHub))
+        _ = add("🎬 场景切换（⌃← / ⌃→）…", #selector(openScenes))
+        _ = add("🧩 场景工作台（管理固定场景）…", #selector(openStudio))
+        menu.addItem(.separator())
+        // 随手排版子菜单（⌃⌥ 家族）
+        let snapSub = NSMenu()
+        func subItem(_ title: String, _ sel: Selector) {
+            let it = NSMenuItem(title: title, action: sel, keyEquivalent: "")
+            it.target = self
+            snapSub.addItem(it)
+        }
+        subItem("◧ 左半屏（连按切比例 · ⌃⌥←）", #selector(snapLeft))
+        subItem("◨ 右半屏（连按切比例 · ⌃⌥→）", #selector(snapRight))
+        subItem("⬜ 铺满 / 居中专注（⌃⌥↩）", #selector(snapMax))
+        subItem("🖥 移到下一块屏（⌃⌥S）", #selector(snapNextDisplay))
+        let snapParent = add("📐 随手排版（⌃⌥ 方向键 / 拖到屏幕边）", nil)
+        snapParent.submenu = snapSub
         if model.stageActive {
             _ = add("🪟 弹出被挡住的小窗口（⌃⌥↑）", #selector(rescuePopups))
             _ = add("📌 当前 App 临时浮在上面 / 取消（⌃⌥F）", #selector(toggleTempFloat))
@@ -764,9 +780,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 parent.submenu = sub
             }
         }
-        _ = add("打开后台侧栏", #selector(openShelf))
-        _ = add("排布建议…", #selector(openArrange))
-        _ = add("整理窗口…", #selector(openTidy))
+        menu.addItem(.separator())
+        let st = add(model.stageActive ? "退出工作区模式（\(s.stageTrigger.display)）" : "进入工作区模式（\(s.stageTrigger.display)）", #selector(toggleStage))
+        st.state = model.stageActive ? .on : .off
+        _ = add("整理窗口 / AI 归类…", #selector(openTidy))
+        if s.shelfEdge != .off || s.shelfHandle { _ = add("打开后台侧栏", #selector(openShelf)) }
         menu.addItem(.separator())
         let a = add("插拔屏时自动恢复布局", #selector(toggleAutoRestore))
         a.state = model.engine.autoRestore ? .on : .off
@@ -795,6 +813,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func openDataDir() { NSWorkspace.shared.open(Store.shared.dir) }
     @objc func rescuePopups() { _ = covered.bringAllCovered(preferDisplay: scenes.mouseDisplay()) }
     @objc func toggleTempFloat() { model.toggleTempFloatFocused() }
+    @objc func snapLeft() { snap.snapFocused(.left) }
+    @objc func snapRight() { snap.snapFocused(.right) }
+    @objc func snapMax() { snap.snapFocused(.toggleMaximize) }
+    @objc func snapNextDisplay() { snap.throwFocusedToNextDisplay() }
     @objc func unfloatTempApp(_ sender: NSMenuItem) { if let b = sender.representedObject as? String { model.toggleTempFloat(bundleID: b) } }
     @objc func clearTempFloats() { model.clearAllTempFloats() }
     @objc func quit() { NSApp.terminate(nil) }

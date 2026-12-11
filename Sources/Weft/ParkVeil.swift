@@ -16,7 +16,6 @@ final class ParkVeil {
     private var panels: [UInt32: NSPanel] = [:]
     /// 每块屏上次盖的范围和那块桌面图（范围没变就不重截）
     private var shots: [UInt32: (rect: CGRect, image: CGImage, at: Date)] = [:]
-    private var timer: Timer?
     private var capturing = Set<UInt32>()
     /// 阴影往外扩多少
     static let margin: CGFloat = 34
@@ -24,9 +23,7 @@ final class ParkVeil {
     init(model: AppModel) { self.model = model }
 
     func start() {
-        timer = Timer.scheduledTimer(withTimeInterval: 1.2, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.update() }
-        }
+        TickCoordinator.shared.register("parkVeil") { [weak self] in self?.update() }
     }
 
     private func hideAll() { for p in panels.values where p.isVisible { p.orderOut(nil) } }

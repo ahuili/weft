@@ -143,16 +143,16 @@ public struct WeftSettings: Codable, Equatable {
     public var quickSwitch: Trigger = .combo(.optionTab)
     /// 舞台模式开关
     public var stageTrigger: Trigger = .doubleTap(.rightCommand)
-    public var shelfEdge: ShelfEdge = .left
-    /// 用快捷键打开侧栏（打开后按数字直达）
-    public var shelfTrigger: Trigger = .doubleTap(.leftOption)
+    public var shelfEdge: ShelfEdge = .off
+    /// 用快捷键打开侧栏（v1 默认关闭，收口到 3 个核心入口；需要时可在设置里重新开启）
+    public var shelfTrigger: Trigger = .off
     /// 场景切换器（截图卡片左右滑）
     /// 默认不占键：⌃← / ⌃→ 第一下浮出来的就是同一排卡片。想要单独的键可以在设置里给它一个
     public var sceneTrigger: Trigger = .off
     /// 鼠标停在边缘多久才弹出
     public var shelfDelay: Double = 0.2
-    /// 屏幕边上露一个小把手：鼠标滑上去 / 点一下打开侧栏（旁边紧挨着另一块屏、边缘碰不到时靠它）
-    public var shelfHandle = true
+    /// 屏幕边上露一个小把手（v1 默认关闭，消除屏幕边缘悬浮条与漂移干扰）
+    public var shelfHandle = false
     /// 把手在屏幕边上的高度（0 = 最上，1 = 最下），可以上下拖
     public var shelfHandleY: Double = 0.5
     /// 舞台窗口之间的间隙

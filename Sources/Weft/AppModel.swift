@@ -742,6 +742,10 @@ final class AppModel: ObservableObject {
     // 同一块屏里拖还是换位，随手 App 不管。
 
     var onDropPreview: (CGRect?, String) -> Void = { _, _ in }
+    /// Tangrid / Loop 风格同屏边缘吸附 & 按住 ⌃ 网格落点预览回调（由 SnapController 接管）
+    var onDragSnapUpdate: ((WindowInfo, CGPoint, NSEvent.ModifierFlags) -> Bool)?
+    var onDragSnapFinish: ((WindowInfo) -> Bool)?
+    var onDragSnapCancel: (() -> Void)?
     private var dragWin: WindowInfo?
     private var dragFrom: (frame: CGRect, display: String?)?
     private var dragPlan: StageManager.InsertPlan?
@@ -847,7 +851,7 @@ final class AppModel: ObservableObject {
 
     private func dragBegan() {
         dragPlan = nil
-        guard let w = system.focusedWindow(), !settings.floatingApps.contains(w.bundleID) else { dragWin = nil; return }
+        guard let w = system.focusedWindow() else { dragWin = nil; return }
         dragWin = w
         dragFrom = (w.frame, profile.display(containing: w.frame.center)?.uuid)
         // 拖动期间预览要跟手：单独开一个快的计时器，松手就停（平时不花这份 CPU）
@@ -867,10 +871,11 @@ final class AppModel: ObservableObject {
         guard let w = dragWin, let from = dragFrom, let f = system.frames(of: [w.id])[w.id] else { return }
         let moved = abs(f.minX - from.frame.minX) + abs(f.minY - from.frame.minY) > 30 && abs(f.width - from.frame.width) < 4
         let p = CGEvent(source: nil)?.location ?? f.center
-        // 按住 ⇧：叠到落点那一格上（同一块屏也行）。不用 ⌥：macOS 15 起按住 ⌥ 拖窗口是系统的「平铺」，两个预览会打架
-        if moved, NSEvent.modifierFlags.contains(.shift), let (u, i) = stage.slotHit(p), let top = stage.stage(for: u)?.slots[i], top != w.id,
+        let mods = NSEvent.modifierFlags
+        // 1. 按住 ⇧：叠到落点那一格上（同一块屏也行）
+        if moved, mods.contains(.shift), let (u, i) = stage.slotHit(p), let top = stage.stage(for: u)?.slots[i], top != w.id,
            stage.canStack(display: u, slot: i), let base = stage.baseSlotFrames(u).dropFirst(i).first {
-            // 叠上去以后它在最上面那层的位置
+            onDragSnapCancel?()
             let k = min((stage.stage(for: u)?.depth(i) ?? 0) + 1, DisplayStage.maxStack - 1)
             if dragStack?.display != u || dragStack?.slot != i || dragPlan != nil {
                 dragStack = (u, i)
@@ -882,8 +887,14 @@ final class AppModel: ObservableObject {
         let hadStack = dragStack != nil
         dragStack = nil
         if hadStack { onDropPreview(nil, "") }
+        // 2. Tangrid / Loop 风格：同屏/跨屏拖到左/右/顶边或四角，或按住 ⌃ 在屏幕任意位置拖动 → 平滑毛玻璃落点预览
+        if moved, onDragSnapUpdate?(w, p, mods) == true {
+            if dragPlan != nil { dragPlan = nil; onDropPreview(nil, "") }
+            return
+        }
+        // 3. 拖到另一块屏的非边缘区域：按跨屏插入规划（版式自动长一格）
         let u = profile.display(containing: p)?.uuid
-        guard moved, let u, u != from.display, let plan = stage.planInsert(w.id, display: u, at: p) else {
+        guard moved, !settings.floatingApps.contains(w.bundleID), let u, u != from.display, let plan = stage.planInsert(w.id, display: u, at: p) else {
             if dragPlan != nil { dragPlan = nil; onDropPreview(nil, "") }
             return
         }
@@ -899,9 +910,15 @@ final class AppModel: ObservableObject {
         defer { dragWin = nil; dragFrom = nil; dragPlan = nil; dragStack = nil; dragTimer?.invalidate(); dragTimer = nil }
         if let w = dragWin, let (u, i) = dragStack {
             onDropPreview(nil, "")
+            onDragSnapCancel?()
             if stage.stackOnto(w, display: u, slot: i) { stageChanged(); syncScenes() }
             return
         }
+        if let w = dragWin, onDragSnapFinish?(w) == true {
+            onDropPreview(nil, "")
+            return
+        }
+        onDragSnapCancel?()
         guard let w = dragWin, dragPlan != nil else { return }
         onDropPreview(nil, "")
         // 按松手那一刻的位置重新算一次

@@ -12,7 +12,6 @@ final class CoveredHint {
     private let model: AppModel
     private var panels: [String: NSPanel] = [:]
     private var shownIDs: [String: [UInt32]] = [:]
-    private var timer: Timer?
     /// 你点了 × 的
     private var ignored = Set<UInt32>()
     /// 挡住多少算「挡住了」（35% 即提示，小弹窗露一角也常点不到）
@@ -21,10 +20,7 @@ final class CoveredHint {
     init(model: AppModel) { self.model = model }
 
     func start() {
-        timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.check() }
-        }
+        TickCoordinator.shared.register("coveredHint") { [weak self] in self?.check() }
     }
 
     /// 扫描各块屏上被台上窗口挡住的小窗口 / 弹窗（所有舞台模式均生效，包含原生隐藏模式）

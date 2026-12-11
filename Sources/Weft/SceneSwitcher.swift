@@ -40,6 +40,9 @@ final class SceneSwitcherState: ObservableObject {
     @Published var confirmDelete = false
     /// 像切系统桌面那样（⌃← → / 四指滑）调出来的：不抢键盘，松开 ⌃ / 抬手就摆
     @Published var hud = false
+    /// 非 HUD 切换器里是否顺便展示已休眠（未开窗）的固定场景（默认关，保持清爽）
+    @Published var showDormant = false
+    @Published var dormantCount = 0
     var selected: SceneItem? { items.indices.contains(index) ? items[index] : nil }
 }
 
@@ -68,10 +71,12 @@ final class SceneSwitcher {
         // 只列这块屏自己的场景（加上所属的屏没接、临时借住的）：在哪块屏切，就不会切出别的屏的窗口
         // 已经摆在另一块屏上的不列：点它只会把窗口从那块屏抢过来
         let mine = model.switcherScenes(for: state.display).filter { !model.isBlank($0.id) && !model.sceneElsewhere($0, from: state.display) }
-        // 只列当前有可用窗口（或 App 正在运行但被原生隐藏，如微信 4.x）的场景；真正退出的休眠场景留在工作台和命令栏里
+        // 只列当前有可用窗口（或 App 正在运行但被原生隐藏，如微信 4.x）的场景；真正退出的休眠场景默认折叠
         let active = mine.filter { c in
             !model.sceneDormant(c) && (model.sceneSlots(c).contains { $0.window?.axAvailable == true } || model.sceneHasHiddenRunningApp(c))
         }
+        let dormant = mine.filter { c in !active.contains { $0.id == c.id } }
+        state.dormantCount = dormant.count
         if state.hud {
             items = active.map { .scene($0) }
             // 最后一张永远是空桌面：⌃→ 走到头就是开一张新的（和调度中心最右边的 ＋ 一个意思）
@@ -79,6 +84,7 @@ final class SceneSwitcher {
         } else {
             if model.profile.displays.count > 1 { items += model.combos.map { .combo($0) } }
             items += active.map { .scene($0) }
+            if state.showDormant { items += dormant.map { .scene($0) } }
             items.append(.add)
         }
         state.items = items
@@ -216,6 +222,11 @@ final class SceneSwitcher {
                 guard let self else { return }
                 self.hide()
                 if case .scene(let c) = self.state.selected { self.openStudio(c.id, false) } else { self.openStudio(nil, false) }
+            },
+            toggleDormant: { [weak self] in
+                guard let self else { return }
+                self.state.showDormant.toggle()
+                self.rebuild()
             }))
         panel = p
         place()
@@ -401,6 +412,7 @@ struct SceneSwitcherView: View {
     var move: () -> Void
     var merge: () -> Void
     var edit: () -> Void
+    var toggleDormant: () -> Void = {}
 
     static let cardW: CGFloat = 280
     static let spacing: CGFloat = 22
@@ -486,7 +498,12 @@ struct SceneSwitcherView: View {
             }
             if state.confirmDelete { Text("再按一次 ⌫ 删除").font(.system(size: 11, weight: .bold)).foregroundStyle(.red) }
             Spacer()
-            if state.hud || model.profile.displays.count < 2 { Text(state.hud ? "按着 ⌃ 再按 ← → 选（最右边是空桌面）· ⌃Tab 换屏 · 松开 ⌃ 就摆出来 · Esc 不换" : "← → / 两指滑 选 · ↩ 摆出来 · 数字直达 · D 空桌面 · Tab 换屏").font(.system(size: 10)).foregroundStyle(.tertiary).lineLimit(1) }
+            if state.hud || model.profile.displays.count < 2 { Text(state.hud ? "⌃←→ 选场景 · ⌃Tab 换屏 · 松开 ⌃ 立即切 · Esc 取消" : "← → / 两指滑 选 · ↩ 切换 · 数字直达 · Tab 换屏").font(.system(size: 10)).foregroundStyle(.tertiary).lineLimit(1) }
+            if !state.hud && state.dormantCount > 0 {
+                Button { toggleDormant() } label: {
+                    Text(state.showDormant ? "收起未开场景" : "未开场景 (\(state.dormantCount))").font(.system(size: 11, weight: .medium))
+                }.buttonStyle(.bordered).controlSize(.small)
+            }
             if !state.hud, model.profile.displays.count > 1, case .scene = state.selected {
                 Button { move() } label: { Label("换到另一块屏", systemImage: "arrow.left.arrow.right").font(.system(size: 11, weight: .medium)).fixedSize() }
                     .buttonStyle(.bordered).controlSize(.small).help("这个场景以后归另一块屏（M）")

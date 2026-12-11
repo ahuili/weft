@@ -22,8 +22,8 @@ enum DockPresence {
                 DispatchQueue.main.async { MainActor.assumeIsolated { refresh() } }
             }
         }
-        // orderOut 没有通知：兜底每两秒看一次
-        Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { _ in MainActor.assumeIsolated { refresh() } }
+        // orderOut 没有通知：挂到统一心跳里兜底检查
+        TickCoordinator.shared.register("dockPresence") { refresh() }
     }
 
     static func refresh() {

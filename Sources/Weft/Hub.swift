@@ -53,13 +53,18 @@ final class HubState: ObservableObject {
     func rebuild(_ m: AppModel) {
         let q = query.trimmingCharacters(in: .whitespaces)
         let acts = actions(m)
-        let scenes = m.switcherScenes(for: display).filter { !m.sceneDormant($0) && !m.isBlank($0.id) }
+        let scenes = m.switcherScenes(for: display).filter { !m.isBlank($0.id) }
+        let activeScenes = scenes.filter { !m.sceneDormant($0) }
+        let dormantScenes = scenes.filter { m.sceneDormant($0) }
         var out: [BarGroup] = []
         if q.isEmpty {
+            if !activeScenes.isEmpty {
+                out.append(BarGroup(id: "scenes", title: "当前屏场景（回车直切）", items: activeScenes.map { .scene($0, current: m.showingScene[display] == $0.id) }, numbered: true))
+            }
             let pred = m.predicted(5)
-            if !pred.isEmpty { out.append(BarGroup(id: "next", title: "接下来可能要去", items: pred.map { .window($0) }, numbered: true)) }
-            if !scenes.isEmpty {
-                out.append(BarGroup(id: "scenes", title: "这块屏的场景", items: scenes.map { .scene($0, current: m.showingScene[display] == $0.id) }))
+            if !pred.isEmpty { out.append(BarGroup(id: "next", title: "最近 / 常用窗口", items: pred.map { .window($0) }, numbered: activeScenes.isEmpty)) }
+            if !dormantScenes.isEmpty {
+                out.append(BarGroup(id: "dormant", title: "固定场景（未开 · 回车自动拉起）", items: dormantScenes.map { .scene($0, current: false) }))
             }
             out.append(BarGroup(id: "actions", title: "动作", items: acts.map { .action($0) }))
         } else {
@@ -173,7 +178,12 @@ struct HubView: View {
                 }
             }
             .padding(.horizontal, 18).padding(.vertical, 14)
-            Divider().opacity(0.5)
+            if model.stageActive {
+                workspaceStatusStrip
+                Divider().opacity(0.4)
+            } else {
+                Divider().opacity(0.5)
+            }
             HStack(alignment: .top, spacing: 0) {
                 ScrollViewReader { proxy in
                     ScrollView(.vertical, showsIndicators: false) {
@@ -226,6 +236,56 @@ struct HubView: View {
         .clipShape(RoundedRectangle(cornerRadius: 16))
         .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(.white.opacity(0.16)))
         .shadow(color: .black.opacity(0.4), radius: 30, y: 12)
+    }
+
+    /// 顶部紧凑状态条：一眼看到每块屏当前工作区 + 临时悬浮列表（一键取消）+ 高频操作按钮
+    var workspaceStatusStrip: some View {
+        HStack(spacing: 8) {
+            ForEach(model.profile.displays, id: \.uuid) { d in
+                let roleName = model.role(of: d.uuid).map(DisplayProfile.roleName) ?? String(d.name.prefix(6))
+                let scName = model.showingScene[d.uuid].flatMap { id in model.contexts.first { $0.id == id } }.map { "\($0.emoji) \($0.name)" } ?? "临时专注"
+                HStack(spacing: 4) {
+                    Text(roleName).font(.system(size: 10, weight: .bold)).foregroundStyle(.secondary)
+                    Text(scName).font(.system(size: 10.5, weight: .semibold)).lineLimit(1)
+                }
+                .padding(.horizontal, 8).padding(.vertical, 3)
+                .background(Capsule().fill(Color.white.opacity(0.08)))
+            }
+            if !model.tempFloatingApps.isEmpty {
+                ForEach(model.tempFloatingApps.prefix(3), id: \.self) { bid in
+                    Button {
+                        model.toggleTempFloat(bundleID: bid)
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text("📌 \(model.appName(bundleID: bid))").font(.system(size: 10, weight: .medium)).lineLimit(1)
+                            Image(systemName: "xmark").font(.system(size: 8, weight: .bold))
+                        }
+                        .padding(.horizontal, 7).padding(.vertical, 3)
+                        .background(Capsule().fill(Color.purple.opacity(0.32)))
+                    }
+                    .buttonStyle(.plain)
+                    .help("点一下取消临时悬浮")
+                }
+            }
+            Spacer(minLength: 4)
+            Button {
+                close()
+                NotificationCenter.default.post(name: .init("WeftRescuePopups"), object: nil)
+            } label: {
+                Label("弹小窗", systemImage: "macwindow.on.rectangle").font(.system(size: 10, weight: .semibold))
+                    .padding(.horizontal, 7).padding(.vertical, 3)
+                    .background(Capsule().fill(Color.white.opacity(0.1)))
+            }.buttonStyle(.plain).help("一键弹出被挡住的小窗口（⌃⌥↑）")
+            Button {
+                close()
+                model.healStage()
+            } label: {
+                Label("归位", systemImage: "arrow.triangle.2.circlepath").font(.system(size: 10, weight: .semibold))
+                    .padding(.horizontal, 7).padding(.vertical, 3)
+                    .background(Capsule().fill(Color.white.opacity(0.1)))
+            }.buttonStyle(.plain).help("所有工作区窗口重新对齐")
+        }
+        .padding(.horizontal, 16).padding(.bottom, 8)
     }
 
     func hint(_ k: String, _ v: String) -> some View {
@@ -309,6 +369,10 @@ struct BarRow: View {
             return p.joined(separator: " · ")
         case .app(let a): return a.running ? "开着，但没有窗口 · 新开一个" : "没在运行 · 打开"
         case .scene(let c, let current):
+            if model.sceneDormant(c) {
+                let apps = c.members.filter { !$0.bundleID.isEmpty }.map { model.appName(bundleID: $0.bundleID) }
+                return "未打开（回车自动拉起）· " + apps.prefix(3).joined(separator: " + ")
+            }
             let names = model.resolved(c).map(\.appName)
             var seen = Set<String>()
             let apps = names.filter { seen.insert($0).inserted }.prefix(4).joined(separator: " + ")
