@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import CoreGraphics
 import Foundation
 
@@ -31,6 +32,23 @@ final class SceneKeys {
     fileprivate var holding = false
 
     var isRunning: Bool { tap.map { CGEvent.tapIsEnabled(tap: $0) } ?? false }
+    /// 截取最后一次收到按键的时间
+    fileprivate var lastSeen = Date()
+    private var watchdog: Timer?
+
+    /// 截取跑了几天后可能「系统说开着、其实一个键都收不到」（⌃←→ 突然没反应，重启 Weft 才好）。
+    /// 每 10 秒对一下：系统刚收到过按键，我们却很久没收到 → 拆掉重新接上
+    private func watch() {
+        watchdog?.invalidate()
+        watchdog = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
+            guard let self, self.tap != nil else { return }
+            let sys = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown)
+            // 输密码时（安全输入）系统本来就不给截取按键，不算坏了
+            guard sys < 10, !IsSecureEventInputEnabled(), Date().timeIntervalSince(self.lastSeen) > sys + 20 else { return }
+            self.log("按键截取收不到按键了，重新接上")
+            self.stop(); self.start()
+        }
+    }
 
     func start() {
         guard tap == nil else { return }
@@ -42,6 +60,8 @@ final class SceneKeys {
         source = CFMachPortCreateRunLoopSource(nil, t, 0)
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         CGEvent.tapEnable(tap: t, enable: true)
+        lastSeen = Date()
+        if watchdog == nil { watch() }
     }
 
     func stop() {
@@ -54,6 +74,7 @@ final class SceneKeys {
 
     /// 返回 true = 这个按键归 Weft，系统看不到
     fileprivate func handle(_ type: CGEventType, _ e: CGEvent) -> Bool {
+        lastSeen = Date()
         let flags = e.flags
         if type == .flagsChanged {
             if holding && !flags.contains(.maskControl) {
@@ -141,6 +162,26 @@ final class SceneSwipe {
             devices.append(dev)
         }
         running = !devices.isEmpty
+    }
+
+    /// 睡眠唤醒、插拔外接触控板以后，系统会重建触控板设备，之前登记的回调就收不到触点了（四指滑突然没反应）。
+    /// 这时整个拆掉重新登记一遍
+    func restart() {
+        if running, let fw = dlopen("/System/Library/PrivateFrameworks/MultitouchSupport.framework/MultitouchSupport", RTLD_NOW) {
+            typealias Unregister = @convention(c) (UnsafeMutableRawPointer, MTCallback) -> Void
+            typealias Stop = @convention(c) (UnsafeMutableRawPointer) -> Void
+            let unreg = dlsym(fw, "MTUnregisterContactFrameCallback").map { unsafeBitCast($0, to: Unregister.self) }
+            let stopDev = dlsym(fw, "MTDeviceStop").map { unsafeBitCast($0, to: Stop.self) }
+            for dev in devices {
+                unreg?(dev, swipeCallback)
+                stopDev?(dev)
+                Unmanaged<AnyObject>.fromOpaque(dev).release()
+            }
+        }
+        devices.removeAll()
+        running = false
+        SwipeState.shared.reset()
+        start()
     }
 
     /// first：这次手势的第一步（要先问一下现在接不接管；不接管就整个手势都不管）

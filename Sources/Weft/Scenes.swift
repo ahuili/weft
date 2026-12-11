@@ -767,6 +767,98 @@ extension AppModel {
         return NSRunningApplication.runningApplications(withBundleIdentifier: b).contains { !$0.isTerminated } && system.windows().contains { $0.bundleID == b }
     }
 
+    /// 刷新窗口列表时：上一次还在、这次没了，而且它的 App 还开着（同一个进程）→ 是你关掉的这个窗口。
+    /// App 整个退出（进程没了）不算：那种场景要记着，App 再开还认得回来
+    func noteClosedWindows(before: [WindowInfo], live: [WindowInfo]) {
+        guard !live.isEmpty else { return }
+        let now = Set(live.map(\.id))
+        for w in before where !now.contains(w.id) && w.pid > 0 && pendingClosed[w.id] == nil {
+            if system.exists(w.id) { continue }   // 只是这一下没拿到（别的系统桌面、AX 慢）
+            pendingClosed[w.id] = (w, Date())
+        }
+        // 等 3 秒再下结论：退出 App 时窗口先没、进程还会多活一会儿，不能当成关窗口。
+        // 3 秒后 App 还开着、而且还有别的窗口 = 你只关了这一个（App 一个窗口都不剩也当成退了，跟 keepInScene 一样）
+        var fresh: [WindowInfo] = []
+        for (id, (w, t)) in pendingClosed where Date().timeIntervalSince(t) >= 3 {
+            pendingClosed[id] = nil
+            guard let app = NSRunningApplication(processIdentifier: w.pid), !app.isTerminated,
+                  live.contains(where: { $0.pid == w.pid }), !now.contains(id) else { continue }
+            closedWindows.insert(id)
+            fresh.append(w)
+        }
+        if !fresh.isEmpty { pruneClosedFromScenes(fresh) }
+    }
+
+    /// 关掉的窗口从「没摆着」的场景里拿掉（正摆着的场景由 syncScenes 管）。
+    /// 以前没摆着的场景不知道窗口关了，下次切场景时借同一个 App 的别的窗口顶上：卡片里一直挂着早关掉的窗口。
+    /// 场景里没有窗口了：收进废纸篓（能找回来）
+    func pruneClosedFromScenes(_ gone: [WindowInfo]) { pruneClosedFromScenes(ids: Set(gone.map(\.id))) }
+
+    /// 一次性清理以前攒下的：场景里记的窗口早就不在了、它的 App 还开着、也没有标题对得上的窗口 → 去掉。
+    /// App 没开的不动（App 再开还要认回来）。`weft ctl prune-scenes`
+    @discardableResult
+    func pruneStaleScenes() -> Int {
+        let live = system.windows()
+        let alive = Set(live.map(\.id))
+        var dead = Set<UInt32>()
+        for c in contexts {
+            for m in sceneMembers(c) where !m.bundleID.isEmpty {
+                guard let id = m.lastWindowID, !alive.contains(id), live.contains(where: { $0.bundleID == m.bundleID }),
+                      NSRunningApplication.runningApplications(withBundleIdentifier: m.bundleID).contains(where: { !$0.isTerminated }) else { continue }
+                dead.insert(id)
+            }
+        }
+        return pruneClosedFromScenes(ids: dead, includeShowing: true)
+    }
+
+    @discardableResult
+    func pruneClosedFromScenes(ids: Set<UInt32>, includeShowing: Bool = false) -> Int {
+        guard !ids.isEmpty else { return 0 }
+        let showing = includeShowing ? [] : Set(showingScene.values)
+        var trash: [String] = []
+        var changed = false
+        var touched = 0
+        for i in contexts.indices where !showing.contains(contexts[i].id) {
+            guard var pl = contexts[i].plan?.first else { continue }
+            let empty = WorkContext.Member(bundleID: "", title: "")
+            var piles: [[WorkContext.Member]] = pl.members.indices.map { j in
+                (pl.stacks.map { j < $0.count ? $0[j] : [] } ?? []) + [pl.members[j]]
+            }
+            var hit: [String] = []
+            for j in piles.indices {
+                let keep = piles[j].filter { m in
+                    guard !m.bundleID.isEmpty, let id = m.lastWindowID, ids.contains(id) else { return true }
+                    // 同一个 App 还有一个标题对得上的窗口（关了又开了一个一样的）：留着
+                    if system.windows().contains(where: { $0.bundleID == m.bundleID && WindowMatcher.similarity($0.title, m.title) > 0.6 }) { return true }
+                    hit.append(m.title.isEmpty ? m.bundleID : m.title)
+                    return false
+                }
+                piles[j] = keep.filter { !$0.bundleID.isEmpty }
+            }
+            guard !hit.isEmpty else { continue }
+            changed = true
+            touched += 1
+            // 一个窗口都不剩：原样收进废纸篓（清空了再收，废纸篓会当成空场景直接丢掉）
+            if piles.allSatisfy(\.isEmpty) {
+                trash.append(contexts[i].id)
+                stageLog.append(AppModel.clock.string(from: Date()) + " 场景「\(contexts[i].name)」的窗口都关掉了，收进废纸篓")
+                continue
+            }
+            pl.members = piles.map { $0.last ?? empty }
+            let under = piles.map { Array($0.dropLast()) }
+            pl.stacks = under.contains { !$0.isEmpty } ? under : nil
+            contexts[i].plan = [pl]
+            contexts[i].members = pl.members.filter { !$0.bundleID.isEmpty }
+            stageLog.append(AppModel.clock.string(from: Date()) + " 窗口关掉了，场景「\(contexts[i].name)」里也去掉：\(hit.joined(separator: "、").prefix(60))")
+        }
+        if !trash.isEmpty {
+            trashScenes(trash)
+            for id in trash { sceneUsedAt[id] = nil; for (u, s) in showingScene where s == id { showingScene[u] = nil } }
+        }
+        if changed { saveContexts() }
+        return touched
+    }
+
     /// 自动开的单独场景（你没存过、也没往里加别的窗口）：它的窗口没了（App 退了 / 窗口关了）→ 场景跟着收掉，
     /// 正摆着它的那块屏回到之前的场景
     func reapAutoSolos() {

@@ -236,6 +236,7 @@ public final class StageManager {
         for u in stages.keys { if let s = cur[u] { spaceOf[u] = s } }
     }
 
+    private var lastAway = Set<String>()
     /// 现在不在舞台那个桌面上的屏幕
     public func awayDisplays() -> Set<String> {
         let cur = actions.displaySpaces()
@@ -1004,6 +1005,7 @@ public final class StageManager {
         let prof = actions.profile()
         let settled = Date().timeIntervalSince(lastOwnAction) >= promoteDelay * 2
         let away = awayDisplays()
+        if away != lastAway { log(away.isEmpty ? "回到舞台桌面" : "\(away.count) 块屏不在舞台桌面（切到别的系统桌面了？）"); lastAway = away }
         for u in Array(stages.keys) where !away.contains(u) {
             // 屏幕暂时看不到（锁屏、睡眠、正在插拔）：先不动它，插拔由显示器变化的流程统一处理
             guard prof.display(uuid: u) != nil else { continue }
@@ -1429,7 +1431,8 @@ public final class StageManager {
     /// 插拔屏：拔掉的屏上的舞台先记着（它的窗口被系统挪到剩下的屏上，会退到后台，场景随时能在剩下的屏上摆出来）；
     /// 插回来时，那块屏上原来的舞台自动恢复
     public func displaysChanged() {
-        guard isActive, actions.canObserve else { return }
+        guard isActive else { return }
+        guard actions.canObserve else { log("锁屏中插拔了屏：等解锁后再处理"); return }
         touch()
         let prof = actions.profile()
         for u in Array(stages.keys) where prof.display(uuid: u) == nil {
@@ -1457,6 +1460,20 @@ public final class StageManager {
         markSpaces()
         sweep(actions.windows())
         layoutAll()
+        // 插拔后系统会重建各块屏的桌面（Space），编号可能过几秒才换。刚才记下的还是旧编号的话，
+        // 这块屏会一直被当成「你切到别的系统桌面去了」：不藏、不排、不对账，窗口落在角落里，要点一下才回去。
+        // 过几秒再认一次：那时还显示「不在舞台桌面」的，就当是编号换了
+        for delay in [3.0, 8.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, self.isActive, self.actions.canObserve else { return }
+                let away = self.awayDisplays()
+                guard !away.isEmpty else { return }
+                self.log("插拔后桌面编号变了（\(away.count) 块屏），重新认一下")
+                self.markSpaces()
+                self.sweep(self.actions.windows())
+                self.layoutAll()
+            }
+        }
     }
 
     /// 屏幕可用区域变了（Dock 变长 / 隐藏、菜单栏变化）但屏幕没换：原地按新区域重排

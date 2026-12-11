@@ -187,9 +187,10 @@ final class SceneSwitcher {
     func cancelPeek() { if isVisible && state.hud { hide() } }
 
     private func present(key: Bool) {
-        // 手势调出来的：只补还没有的缩略图（后台的窗口截图变化不大；一次截几十个窗口会让滑动卡一下）
+        // 手势调出来的：没有的补上，再顺带更新几张最旧的（一次截几十个窗口会让滑动卡一下）。
+        // 平时后台也在轮流更新（AppModel.freshenThumbs），卡片上的截图不会一直停在很久以前
         let ids = model.sceneWindowIDs
-        let want = state.hud ? ids.filter { model.thumbs[$0] == nil } : ids
+        let want = state.hud ? Array(Set(ids.filter { model.thumbs[$0] == nil } + model.thumbnails.stalest(ids, olderThan: 60, limit: 6))) : ids
         model.thumbnails.refresh(want, maxWidth: 520) { [weak self] new in
             guard let self else { return }
             if self.state.hud { self.model.thumbs.merge(new) { $1 } }

@@ -33,6 +33,11 @@ final class AppModel: ObservableObject {
     var sceneAssignCache: [String: (ids: [UInt32?], sure: [Bool])]?
     /// 这次运行里见过的窗口（判断「窗口没了」是你这次关掉的，还是重启后 / App 刚重开、只是还没认出来）
     var seenWindows = Set<UInt32>()
+    /// 这次运行里你亲手关掉的窗口（窗口没了、App 还开着）：场景里也跟着去掉
+    var closedWindows = Set<UInt32>()
+    var pendingClosed: [UInt32: (WindowInfo, Date)] = [:]
+    /// 上一次看窗口关没关时的窗口列表
+    var closeWatch: [WindowInfo] = []
     /// 自动场景的窗口这次运行里出现过（之后它的窗口都没了才收掉；重启后 App 还没开的不收）
     var autoSeen = Set<String>()
     /// 最近收掉的场景（7 天内能找回来）
@@ -173,6 +178,13 @@ final class AppModel: ObservableObject {
         let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!) > 600
         habits.observe(focused: system.focusedWindow(), away: idle)
         tick += 1
+        if tick % 10 == 5 { freshenThumbs() }
+        // 每 2 秒看一眼有没有窗口被关掉（场景跟着去掉，见 noteClosedWindows）
+        if tick % 2 == 0 && system.canObserve {
+            let live = system.windows().filter { $0.pid != me }
+            if !closeWatch.isEmpty { noteClosedWindows(before: closeWatch, live: live) }
+            closeWatch = live
+        }
         if tick % 20 == 0 && !stageActive { engine.autosaveTick() }
         if tick % 60 == 0 { habits.persistIfNeeded() }
         if stageActive { comboTick() }
@@ -186,6 +198,17 @@ final class AppModel: ObservableObject {
             }
             stashed = stash.entries
         }
+    }
+
+    /// 场景卡片的缩略图：后台每 10 秒更新最旧的 4 张（超过 1 分钟没更新的），
+    /// 以前手势调出卡片时只补没有的，截图会一直停在几小时前，看着像出错了
+    func freshenThumbs() {
+        guard stageActive, Permissions.screenCapture, system.canObserve, !thumbnails.busy else { return }
+        let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!) > 300
+        guard !idle else { return }   // 人不在就不截
+        let want = thumbnails.stalest(sceneWindowIDs, olderThan: 60, limit: 4)
+        guard !want.isEmpty else { return }
+        thumbnails.refresh(want, maxWidth: 520) { [weak self] new in self?.thumbs.merge(new) { $1 } }
     }
 
     func shutdown() {
@@ -484,7 +507,10 @@ final class AppModel: ObservableObject {
 
     func toggleStage() { stageActive ? exitStage() : enterStage() }
 
-    var stageLog: [String] = []
+    /// 舞台日志：内存里留最近的，同时写进 ~/Library/Logs/Weft/stage.log（重启 Weft 也不丢，插拔屏这类问题事后能查）
+    var stageLog: [String] = [] {
+        didSet { if stageLog.count > oldValue.count, let l = stageLog.last { StageLogFile.append(l) } }
+    }
     static let clock: DateFormatter = { let f = DateFormatter(); f.dateFormat = "HH:mm:ss"; return f }()
 
     /// 撤销上一步舞台操作（换了谁、换了版式、拖了位置……）
@@ -1474,5 +1500,27 @@ final class AppModel: ObservableObject {
     func modelLabel() -> String {
         guard aiConfig.isConfigured else { return "未配置" }
         return models.first(where: { $0.id == aiConfig.model })?.label ?? aiConfig.model
+    }
+}
+
+
+/// 舞台日志落盘：按天加日期，超过 2MB 就把旧的挪成 stage.old.log
+enum StageLogFile {
+    static let url: URL = {
+        let d = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Weft", isDirectory: true)
+        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        return d.appendingPathComponent("stage.log")
+    }()
+    private static let day: DateFormatter = { let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"; return f }()
+
+    static func append(_ line: String) {
+        let fm = FileManager.default
+        if let n = (try? fm.attributesOfItem(atPath: url.path))?[.size] as? Int, n > 2_000_000 {
+            let old = url.deletingLastPathComponent().appendingPathComponent("stage.old.log")
+            try? fm.removeItem(at: old); try? fm.moveItem(at: url, to: old)
+        }
+        guard let data = (day.string(from: Date()) + " " + line + "\n").data(using: .utf8) else { return }
+        if let h = try? FileHandle(forWritingTo: url) { h.seekToEndOfFile(); h.write(data); try? h.close() }
+        else { try? data.write(to: url) }
     }
 }

@@ -12,6 +12,34 @@ final class Curtain {
     private var shownLook: CurtainLook?
 
     var isShown: Bool { !panels.isEmpty }
+    /// 双击幕布临时露出的桌面：切到别的 App（打开了桌面上的文件、点了别的窗口）就盖回去
+    private(set) var peeking = false
+    private var peekObserver: NSObjectProtocol?
+
+    /// 双击幕布：露出桌面，桌面上的文件能点、能拖。你切去别的 App 时自动盖回去
+    func peekDesktop() {
+        guard isShown else { return }
+        hide()
+        peeking = true
+        Toast.show("🗂 桌面露出来了 · 切到别的 App 时自动盖回去", seconds: 1.8)
+        if let o = peekObserver { NSWorkspace.shared.notificationCenter.removeObserver(o) }
+        peekObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] n in
+            let b = (n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
+            guard b != "com.apple.finder", b != Bundle.main.bundleIdentifier else { return }
+            MainActor.assumeIsolated { self?.endPeek(reshow: true) }
+        }
+    }
+
+    /// 退出舞台：不再等着盖回去
+    func endPeekQuietly() { endPeek(reshow: false) }
+
+    private func endPeek(reshow: Bool) {
+        if let o = peekObserver { NSWorkspace.shared.notificationCenter.removeObserver(o) }
+        peekObserver = nil
+        guard peeking else { return }
+        peeking = false
+        if reshow { show() }
+    }
 
     /// 设置里换了样子：开着的话原地换
     func restyle(_ l: CurtainLook) {
@@ -20,6 +48,7 @@ final class Curtain {
     }
 
     func show() {
+        if peeking { endPeek(reshow: false) }
         hide(animated: false)
         shownLook = look
         let level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) + 1)
@@ -32,7 +61,7 @@ final class Curtain {
             p.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenNone]
             // 透出壁纸、而且系统没开「点按墙纸显示桌面」：不用接住点击，桌面图标照常能点、能往桌面拖文件
             p.ignoresMouseEvents = look == .wallpaper && !SystemWindowSettings.clickWallpaperShowsDesktop
-            p.contentView = NSHostingView(rootView: CurtainView(hint: hint, look: look))
+            p.contentView = NSHostingView(rootView: CurtainView(hint: hint, look: look, peek: { [weak self] in self?.peekDesktop() }))
             p.setFrame(s.frame, display: true)
             p.alphaValue = 0
             p.orderFrontRegardless()
@@ -54,6 +83,7 @@ final class Curtain {
 struct CurtainView: View {
     let hint: String
     var look: CurtainLook = .glass
+    var peek: () -> Void = {}
     var body: some View {
         ZStack(alignment: .bottom) {
             switch look {
@@ -69,6 +99,8 @@ struct CurtainView: View {
                 .shadow(color: .black.opacity(look == .glass ? 0 : 0.5), radius: 3).padding(.bottom, 26)
         }
         .ignoresSafeArea()
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) { peek() }
     }
 }
 

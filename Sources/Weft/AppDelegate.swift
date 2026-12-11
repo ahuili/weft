@@ -19,12 +19,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     lazy var veil = ParkVeil(model: model)
     lazy var studio = SceneStudio(model: model)
     lazy var demo = DemoVeil()
+    lazy var covered = CoveredHint(model: model)
     let sceneKeys = SceneKeys()
     let sceneSwipe = SceneSwipe()
     var statusItem: NSStatusItem!
     var screenDebounce: DispatchWorkItem?
     /// 上一次的屏幕组合（哪几块屏、各自的位置和尺寸）
     var lastScreenKey = AppDelegate.screenKey()
+    var swipeScreenKey = AppDelegate.screenKey()
     static func screenKey() -> String {
         NSScreen.screens.map { s in
             let n = (s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.intValue ?? 0
@@ -109,6 +111,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         watchDisplays()
         scenes.openStudio = { [weak self] id, new in self?.studio.show(select: id, new: new) }
         setupSceneGestures()
+        covered.start()
         // 上次开着舞台关机 / 退出的：等窗口出来，每块屏摆回上次的场景
         model.restoreSession()
         DockPresence.install()
@@ -229,10 +232,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         deck.refreshPlaceholders()
         if on && model.settings.stageCurtain {
             curtain.look = model.settings.curtainLook
-            curtain.hint = "舞台模式 · 鼠标碰\(model.settings.shelfEdge == .right ? "右" : "左")边缘看后台 · \(model.settings.stageTrigger.display) \(model.settings.hubTrigger == .off ? "打开总控" : "退出")"
+            curtain.hint = "舞台模式 · 鼠标碰\(model.settings.shelfEdge == .right ? "右" : "左")边缘看后台 · 双击空白处看桌面 · \(model.settings.stageTrigger.display) \(model.settings.hubTrigger == .off ? "打开总控" : "退出")"
             curtain.show()
         } else {
             curtain.hide()
+            curtain.endPeekQuietly()
         }
         statusItem.button?.image = WeftGlyph.menuBar(stage: on)
     }
@@ -611,6 +615,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             out += "--- stage log ---\n" + model.stageLog.suffix(80).joined(separator: "\n") + "\n"
             let path = a.count > 1 ? a[1] : NSTemporaryDirectory() + "weft-dump.txt"
             try? out.write(toFile: path, atomically: true, encoding: .utf8)
+        case "prune-scenes":
+            let n = model.pruneStaleScenes()
+            model.stageLog.append(AppModel.clock.string(from: Date()) + " 清理过期窗口：动了 \(n) 个场景")
         default: break
         }
     }
@@ -624,6 +631,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.screenDebounce?.cancel()
                 let w = DispatchWorkItem { [weak self] in
                     guard let self else { return }
+                    self.screenDebounce = nil
+                    // 锁屏 / 合盖睡眠里插拔了屏：这时动不了窗口（舞台那边会直接跳过），也不能把这次变化记成「处理过了」。
+                    // 以前这里先记下新的屏幕组合、舞台却什么都没做：拔掉的屏上那几个窗口被系统挪到笔记本左下角，
+                    // 插回来也不摆回去，要手动点一下。现在先不记，解锁后（或下面的定时检查）再处理
+                    guard self.model.system.canObserve else { return }
                     // 这个通知很吵：最小化一个窗口（Dock 变长）、Dock 自动隐藏、唤醒都会发。
                     // 屏幕没真的变（还是那几块、位置尺寸一样）就只在舞台里原地重排，不退出舞台
                     let key = Self.screenKey()
@@ -653,6 +665,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                                object: nil, queue: .main, using: trigger)
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification,
                                                           object: nil, queue: .main, using: trigger)
+        // 唤醒 / 解锁 / 插拔屏（外接触控板常跟着扩展坞一起插拔）后，触控板设备会被系统重建：四指滑重新登记
+        let rearm: (Notification) -> Void = { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                guard let self else { return }
+                self.sceneSwipe.restart()
+                self.model.stageLog.append(AppModel.clock.string(from: Date()) + " 四指滑重新接上：\(self.sceneSwipe.running ? "好了" : "没找到触控板")")
+            }
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main, using: rearm)
+        DistributedNotificationCenter.default().addObserver(forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main, using: rearm)
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            // 这个通知很吵（Dock 变化也发）：只在屏幕组合真的变了时重登
+            guard let self, Self.screenKey() != self.swipeScreenKey else { return }
+            self.swipeScreenKey = Self.screenKey()
+            rearm(Notification(name: NSApplication.didChangeScreenParametersNotification))
+        }
+        // 解锁：锁着的时候没处理的插拔，现在补上
+        DistributedNotificationCenter.default().addObserver(forName: Notification.Name("com.apple.screenIsUnlocked"),
+                                                            object: nil, queue: .main, using: trigger)
+        // 兜底：屏幕组合跟上次处理的不一样（通知漏了 / 当时锁着），又能操作窗口了，就补一次
+        Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.screenDebounce == nil, self.model.system.canObserve,
+                      Self.screenKey() != self.lastScreenKey else { return }
+                self.model.stageLog.append(AppModel.clock.string(from: Date()) + " 屏幕组合变了但没处理过（当时锁屏？），现在补上")
+                trigger(Notification(name: NSApplication.didChangeScreenParametersNotification))
+            }
+        }
     }
 
     // MARK: 菜单

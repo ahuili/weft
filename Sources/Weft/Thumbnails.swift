@@ -6,13 +6,23 @@ import WeftCore
 @MainActor
 final class ThumbnailService {
     private(set) var cache: [UInt32: NSImage] = [:]
+    /// 每张缩略图是什么时候截的
+    private(set) var shotAt: [UInt32: Date] = [:]
+    var busy: Bool { inflight }
+
+    /// 最久没更新的几张（没有截图的算最旧）
+    func stalest(_ ids: [UInt32], olderThan age: TimeInterval, limit: Int) -> [UInt32] {
+        let now = Date()
+        return Array(Set(ids).filter { now.timeIntervalSince(shotAt[$0] ?? .distantPast) > age }
+            .sorted { (shotAt[$0] ?? .distantPast) < (shotAt[$1] ?? .distantPast) }.prefix(limit))
+    }
     private var inflight = false
 
     var available: Bool { Permissions.screenCapture }
 
     /// 关掉的窗口的缩略图扔掉（以前一直留着，开开关关一天能攒几百 MB）
     func prune(keep: Set<UInt32>) {
-        for k in Array(cache.keys) where !keep.contains(k) { cache[k] = nil }
+        for k in Array(cache.keys) where !keep.contains(k) { cache[k] = nil; shotAt[k] = nil }
     }
 
     /// 刷新指定窗口的缩略图，完成后回调（主线程）
@@ -43,6 +53,8 @@ final class ThumbnailService {
                     if let img0 { let img = await MainActor.run { DemoMode.on } ? DemoMode.blur(img0) : img0; results[id] = NSImage(cgImage: img, size: NSSize(width: img.width / 2, height: img.height / 2)) }
                 }
             }
+            // 截不到的（最小化、在别的系统桌面）也记一下时间：不然它永远排最旧，别的窗口轮不到
+            for k in want { self.shotAt[k] = Date() }
             for (k, v) in results { self.cache[k] = v }
             done(results)
         }
