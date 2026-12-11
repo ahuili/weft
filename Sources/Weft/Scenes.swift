@@ -95,10 +95,8 @@ extension AppModel {
     func homeAway(_ c: WorkContext) -> Bool { c.home != nil && homeDisplay(c) == nil }
 
     /// 某块屏的场景切换器里列哪些：自己的场景，再加上「所属的屏没接」的场景（临时借住）。
-    /// v1 显式工作区模式下过滤掉旧版自动创建的 autoSolo 临时场景，只展示有意识建好的工作区
     func switcherScenes(for u: String) -> [WorkContext] {
-        let base = settings.freeFloatUnassigned ? scenes.filter { $0.autoSolo != true } : scenes
-        return base.filter { belongs($0, to: u) } + base.filter { homeAway($0) }
+        scenes.filter { belongs($0, to: u) } + scenes.filter { homeAway($0) }
             .sorted { DisplayProfile.roleOrder($0.home ?? "") < DisplayProfile.roleOrder($1.home ?? "") }
     }
 
@@ -585,18 +583,15 @@ extension AppModel {
     /// 不再悄悄换掉你右边的窗口
     @discardableResult
     func handleActivation(_ w: WindowInfo) -> Bool {
-        // v1 Opt-in 显式工作区：不拦截 Dock / ⌘Tab 切换，不自动建 autoSolo，不弹 PlacementChooser 卡片
+        // 如果用户显式开启了「未归类窗口自由叠放」，则不接管
         if settings.freeFloatUnassigned { return false }
         guard stageActive, stage.stageable(w) else { return false }
-        // 刚开的 App 冒出来的新窗口：窗口列表还是上一次刷新的，里面没有它，认不出它属于哪个场景，
-        // 就会给它另开一个单独场景（App 退了再开，有时回得去、有时多出一个场景，就是这个时间差）
+        // 刚开的 App 冒出来的新窗口：窗口列表还是上一次刷新的，里面没有它，认不出它属于哪个场景
         if window(w.id) == nil { refresh(captureThumbs: false) }
         let here = stage.currentDisplay() ?? profile.main?.uuid ?? ""
         let fromDock = clickedDock()
         // 这块屏是一张空桌面：你就是来拉窗口的，直接放进来（不跳去它原来的场景）
         if let sid = showingScene[here], isBlank(sid), stage.stage(for: here)?.windows.isEmpty != false {
-            // 不是你切过来的：清屏、关掉挑窗口的面板时，系统自己把焦点交给了随便哪个窗口。
-            // 以前这一下就把它塞进了空桌面（「一打开空桌面，第一个 App 自己就进去了」）。点了 Dock 的才算你要它
             if !clickedDock(within: 3), Date() < deskQuietUntil || deskSkip == w.id {
                 deskSkip = w.id
                 return true
@@ -611,16 +606,26 @@ extension AppModel {
         }
         let hits = scenesContaining(w)
         if let sc = hits.first {
-            // 场景正摆在某块屏上就去那块屏；不然回到它所属的那块屏（大屏的场景不会被挤到笔记本上）；那块屏没接才摆在你正在用的屏
+            // 场景正摆在某块屏上就去那块屏；不然回到它所属的那块屏；那块屏没接才摆在你正在用的屏
             let u = showingOn(sc.id) ?? homeDisplay(sc) ?? here
             applyScene(sc, on: u)
             if stage.stackLocate(w.id) != nil { stage.raiseInStack(w.id) }
             system.focus(w.id)
-            // 它还在别的场景里、哪个都没摆着：先去最近用的那个，顶上给一排「也在」，点一下换过去
-            if sceneShowing(sc) != nil, hits.count > 1, !hits.dropFirst().contains(where: { sceneShowing($0) != nil }) {
+            // 旧版角落停靠模式才弹「也在这些场景里」；v1 保持安静零打扰
+            if settings.hideStrategy == .offscreenPark, sceneShowing(sc) != nil, hits.count > 1,
+               !hits.dropFirst().contains(where: { sceneShowing($0) != nil }) {
                 lastAltOffer = Date()
                 onOfferScenes(w, Array(hits.dropFirst().prefix(4)), u)
             }
+            return true
+        }
+        // v1 干净聚焦：不在任何场景里的窗口 → 临时独享当前屏幕（保持眼前干净），绝不建垃圾 autoSolo 场景、绝不弹 5 秒倒计时卡片！
+        if settings.hideStrategy != .offscreenPark {
+            if let prev = showingScene[here], !isBlank(prev) { lastSceneBeforeTemp[here] = prev }
+            showingScene[here] = nil
+            stage.applySlots([(here, StageSpec(.focus), [w.id], [:])])
+            stageChanged()
+            system.focus(w.id)
             return true
         }
         let prevStage = stage.stage(for: here)
@@ -800,7 +805,8 @@ extension AppModel {
         var fresh: [WindowInfo] = []
         for (id, (w, t)) in pendingClosed where Date().timeIntervalSince(t) >= 3 {
             pendingClosed[id] = nil
-            guard let app = NSRunningApplication(processIdentifier: w.pid), !app.isTerminated,
+            // 原生隐藏（⌘H）的 App 绝不能当成用户关掉了窗口
+            guard let app = NSRunningApplication(processIdentifier: w.pid), !app.isTerminated, !app.isHidden,
                   live.contains(where: { $0.pid == w.pid }), !now.contains(id) else { continue }
             closedWindows.insert(id)
             fresh.append(w)
@@ -860,10 +866,14 @@ extension AppModel {
             guard !hit.isEmpty else { continue }
             changed = true
             touched += 1
-            // 一个窗口都不剩：原样收进废纸篓（清空了再收，废纸篓会当成空场景直接丢掉）
+            // 一个窗口都不剩：
+            // 仅当是自动临时场景（autoSolo）或用户显式触发清理（includeShowing == true）时才收进废纸篓；
+            // 用户手动建的正经场景（如「回消息·微信」）绝不因为关窗被悄悄删掉，留在工作台里，App 重开自动回来！
             if piles.allSatisfy(\.isEmpty) {
-                trash.append(contexts[i].id)
-                stageLog.append(AppModel.clock.string(from: Date()) + " 场景「\(contexts[i].name)」的窗口都关掉了，收进废纸篓")
+                if contexts[i].autoSolo == true || includeShowing {
+                    trash.append(contexts[i].id)
+                    stageLog.append(AppModel.clock.string(from: Date()) + " 场景「\(contexts[i].name)」的窗口都关掉了，收进废纸篓")
+                }
                 continue
             }
             pl.members = piles.map { $0.last ?? empty }

@@ -15,8 +15,8 @@ final class CoveredHint {
     private var timer: Timer?
     /// 你点了 × 的
     private var ignored = Set<UInt32>()
-    /// 挡住多少算「挡住了」
-    static let coveredRatio: CGFloat = 0.6
+    /// 挡住多少算「挡住了」（35% 即提示，小弹窗露一角也常点不到）
+    static let coveredRatio: CGFloat = 0.35
 
     init(model: AppModel) { self.model = model }
 
@@ -27,14 +27,14 @@ final class CoveredHint {
         }
     }
 
-    private func check() {
-        // 仅在旧版角落停靠模式（offscreenPark）下才需要抢救被压住的小弹窗；v1 原生隐藏/自由浮动模式下零开销退出
-        guard model.stageActive, model.settings.hideStrategy == .offscreenPark, model.system.canObserve else { return show([:]) }
-        let live = model.system.cachedWindows().filter { $0.pid != ProcessInfo.processInfo.processIdentifier }
+    /// 扫描各块屏上被台上窗口挡住的小窗口 / 弹窗（所有舞台模式均生效，包含原生隐藏模式）
+    private func scanCovered(useFresh: Bool = false) -> (found: [String: [WindowInfo]], stillCovered: Set<UInt32>) {
+        guard model.stageActive, model.system.canObserve else { return ([:], []) }
+        let raw = useFresh ? model.system.windows() : model.system.cachedWindows()
+        let live = raw.filter { $0.pid != ProcessInfo.processInfo.processIdentifier }
         let prof = model.profile
         let onStage = model.stage.onStage
-        // 真的画在屏幕上、而且不透明的窗口。Electron 这类 App 常开着完全透明的窗口（Tuo 就有一个和主窗口一样大的），
-        // 看不见也不用点，不能当成「被挡住的小窗口」
+        // 真的画在屏幕上、而且不透明的窗口（过滤 Electron 透明层如 Tuo）
         let drawn = Set(((CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? [])
             .filter { ($0[kCGWindowAlpha as String] as? Double ?? 1) > 0.05 && ($0[kCGWindowLayer as String] as? Int) == 0 }
             .compactMap { $0[kCGWindowNumber as String] as? UInt32 })
@@ -45,19 +45,45 @@ final class CoveredHint {
             let vis = d.frame.intersection(w.frame)
             guard !vis.isNull, vis.width > 60, vis.height > 40 else { continue }   // 藏在屏幕外的不算
             if w.pid > 0, NSRunningApplication(processIdentifier: w.pid)?.isHidden == true { continue }
-            // 取单窗最大遮挡或非重叠累加的保守估算，避免多窗重叠时双计导致误报
+            // 在 hybridFocus / raiseOnly 模式下，如果是同 App 的其他全屏大窗（比如 Chrome 5 个窗口叠在后面）不算「小弹窗」，
+            // 只挑出真正容易被压死的小弹窗 / 对话框 / 固定尺寸窗 / 附属窗 / 临时悬浮窗
+            let isSmallOrPopup = !model.stage.stageable(w) || w.fixedSize == true || w.frame.width < 760 || w.frame.height < 560
+            if model.settings.hideStrategy != .offscreenPark && !isSmallOrPopup { continue }
             let blockers = live.filter { $0.zIndex < w.zIndex && onStage.contains($0.id) }
             let areas = blockers.map { $0.frame.intersection(vis) }.filter { !$0.isNull }
-            let maxSingle = areas.map { $0.width * $0.height }.max() ?? 0
-            let covered = maxSingle
+            let covered = areas.map { $0.width * $0.height }.max() ?? 0
             guard covered >= vis.width * vis.height * Self.coveredRatio else { continue }
             stillCovered.insert(w.id)
-            if ignored.contains(w.id) { continue }
+            if !useFresh && ignored.contains(w.id) { continue }
             found[u, default: []].append(w)
         }
+        return (found, stillCovered)
+    }
+
+    private func check() {
+        let (found, stillCovered) = scanCovered(useFresh: false)
         // 露出来过、或者关掉了的：下次再被挡住还提示
         ignored.formIntersection(stillCovered)
         show(found)
+    }
+
+    /// 一键弹出被挡住的小窗口 / 弹窗（快捷键 ⌃⌥↑、命令栏、菜单栏调用）
+    @discardableResult
+    func bringAllCovered(preferDisplay u: String? = nil) -> Int {
+        let (found, _) = scanCovered(useFresh: true)
+        let target: [WindowInfo]
+        if let u, let ws = found[u], !ws.isEmpty { target = ws }
+        else { target = found.values.flatMap { $0 } }
+        guard !target.isEmpty else {
+            Toast.show("当前没有被挡住的小窗口或弹窗", seconds: 1.4)
+            return 0
+        }
+        ignored.subtract(target.map(\.id))
+        bring(target)
+        let names = target.prefix(3).map { $0.title.isEmpty ? $0.appName : "\($0.appName)「\($0.title.prefix(16))」" }.joined(separator: "、")
+        Toast.show("🪟 已弹出 \(target.count) 个小窗口：\(names)", seconds: 1.8)
+        check()
+        return target.count
     }
 
     private func show(_ found: [String: [WindowInfo]]) {
@@ -117,7 +143,7 @@ private struct CoveredHintView: View {
                         Image(nsImage: icon).resizable().frame(width: 18, height: 18)
                     }
                     Text(label).font(.system(size: 12, weight: .medium)).lineLimit(1)
-                    Text("点这里拿到前面").font(.system(size: 11)).foregroundStyle(.secondary)
+                    Text("点击或按 ⌃⌥↑ 弹出").font(.system(size: 11)).foregroundStyle(.secondary)
                 }
             }.buttonStyle(.plain)
             Button(action: dismiss) { Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundStyle(.secondary) }

@@ -996,7 +996,7 @@ do {
     let st = StageManager(actions: f, stash: sm)
     st.verifyDelay = 0; st.promoteDelay = 0; st.settleDelay = 0
     st.floatingApps = ["com.electron.lark"]
-    check(st.hideStrategy == .hybridFocus && st.freeFloatUnassigned && !st.autoSnapBack, "v1 默认策略：hybridFocus + freeFloat + 不强制吸回")
+    check(st.hideStrategy == .hybridFocus && !st.freeFloatUnassigned && !st.autoSnapBack, "v1 默认策略：hybridFocus + 干净聚焦 + 不强制吸回")
     // DELL 放 Chrome(11)，LAPTOP 放 iTerm(31)
     st.applySlots([(display: "DELL", spec: StageSpec(.full), slots: [11], stacks: [:]),
                    (display: "LAPTOP", spec: StageSpec(.focus), slots: [31], stacks: [:])])
@@ -1004,13 +1004,19 @@ do {
     check(f.hiddenBundles.contains("com.tencent.xinWeChat"), "未上台的微信被原生隐藏")
     check(!f.hiddenBundles.contains("com.google.Chrome"), "Chrome 在外接屏上使用中，多屏安全：绝不隐藏 Chrome")
     check(!f.hiddenBundles.contains("com.electron.lark"), "随手 App（飞书）不被隐藏")
-    // 切回微信工作区：自动取消原生隐藏，并把不再上台的 iTerm 原生隐藏
+    // 动态临时悬浮（tempFloatingBundles）：这会儿要浮着、切场景不藏；取消后下次切场景乖乖收起
+    st.tempFloatingBundles.insert("com.googlecode.iterm2")
     st.applySlots([(display: "LAPTOP", spec: StageSpec(.focus), slots: [21], stacks: [:])])
     check(!f.hiddenBundles.contains("com.tencent.xinWeChat"), "切回微信时自动 unhide")
-    check(f.hiddenBundles.contains("com.googlecode.iterm2"), "换下的 iTerm 被原生隐藏")
+    check(!f.hiddenBundles.contains("com.googlecode.iterm2"), "临时悬浮中的 iTerm 切场景时不隐藏")
+    st.tempFloatingBundles.remove("com.googlecode.iterm2")
+    st.applySlots([(display: "LAPTOP", spec: StageSpec(.focus), slots: [21], stacks: [:])])
+    check(f.hiddenBundles.contains("com.googlecode.iterm2"), "取消临时悬浮后，切场景立刻原生隐藏")
     check(sm.entries.isEmpty, "切换工作区全程零角落藏窗")
-    // 2. Opt-in 自由浮动：用户点 Dock / ⌘Tab 打开飞书或未归类窗口，不抢工作区、reconcile 也不把它扫走
-    check(st.focusChanged(41) == .ignored && st.stages["LAPTOP"]?.slots == [21], "v1 自由浮动：切到未归类窗口不抢当前工作区")
+    // 2. Opt-in 自由叠放开关：打开时切到未归类窗口不抢工作区；reconcile 绝不扫走临时打开的 App
+    st.freeFloatUnassigned = true
+    check(st.focusChanged(41) == .ignored && st.stages["LAPTOP"]?.slots == [21], "freeFloatUnassigned=true 时切到未归类窗口不抢当前工作区")
+    st.freeFloatUnassigned = false
     f.hiddenBundles.remove("com.googlecode.iterm2")
     st.reconcile()
     check(!f.hiddenBundles.contains("com.googlecode.iterm2"), "reconcile 不会把用户临时打开的 App 重新扫走")
@@ -1063,14 +1069,14 @@ do {
 }
 
 do {
-    // 7. 旧版 settings.json 自动迁移到 v1 默认，已迁移用户的自定义选择不被覆盖
+    // 7. 旧版 settings.json 自动迁移到 v1 默认（保留幕布设置），已迁移用户的自定义选择不被覆盖
     let oldJSON = #"{"setupDone":true,"stageCurtain":true,"stageAutoPromote":true}"#.data(using: .utf8)!
     let migrated = try! JSONDecoder().decode(WeftSettings.self, from: oldJSON)
-    check(migrated.v1Migrated == true && migrated.hideStrategy == .hybridFocus && migrated.freeFloatUnassigned && !migrated.stageCurtain && !migrated.autoSnapBack,
-          "旧版 settings.json 自动迁移至 v1 默认")
-    let customJSON = #"{"setupDone":true,"v1Migrated":true,"hideStrategy":"raiseOnly","stageCurtain":true,"freeFloatUnassigned":false}"#.data(using: .utf8)!
+    check(migrated.v1Migrated == true && migrated.hideStrategy == .hybridFocus && !migrated.freeFloatUnassigned && migrated.stageCurtain && !migrated.autoSnapBack,
+          "旧版 settings.json 自动迁移至 v1 默认并保留幕布")
+    let customJSON = #"{"setupDone":true,"v1Migrated":true,"hideStrategy":"raiseOnly","stageCurtain":false,"freeFloatUnassigned":true}"#.data(using: .utf8)!
     let custom = try! JSONDecoder().decode(WeftSettings.self, from: customJSON)
-    check(custom.hideStrategy == .raiseOnly && custom.stageCurtain && !custom.freeFloatUnassigned, "已迁移用户的自定义配置保持不变")
+    check(custom.hideStrategy == .raiseOnly && !custom.stageCurtain && custom.freeFloatUnassigned, "已迁移用户的自定义配置保持不变")
 }
 
 print("\n离线测试：\(passes) 通过，\(failures) 失败")

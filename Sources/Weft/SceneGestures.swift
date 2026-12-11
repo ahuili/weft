@@ -101,16 +101,16 @@ final class SceneKeys {
         // 只认「只按了 ⌃」：普通方向键和 ⌃⌥← 等直接放行，绝不在 HID 回调里打日志写盘
         guard flags.contains(.maskControl), flags.intersection([.maskCommand, .maskAlternate, .maskShift]).isEmpty else { return false }
         let isHolding = holding
+        let step = code == 124 ? 1 : -1
         DispatchQueue.main.async { [weak self] in self?.log("⌃方向键 code=\(code) flags=\(flags.rawValue) holding=\(isHolding)") }
         if holding {
-            let step = code == 124 ? 1 : -1
             MainActor.assumeIsolated { onStep(step) }
             return true
         }
         guard MainActor.assumeIsolated({ enabled() }) else { return false }
         holding = true
-        // 第一下只浮出来，不挪：不然一按就已经选到下一个了
-        MainActor.assumeIsolated { onOpen() }
+        // 还原系统原生 ⌃← / ⌃→ 手感：第一下直接选中左/右相邻场景，松开 ⌃ 立刻切换；按住 ⌃ 连按可继续挑
+        MainActor.assumeIsolated { onStep(step) }
         return true
     }
 }

@@ -54,7 +54,9 @@ struct CheatSheetView: View {
     var core: [Row] {
         var r = [Row(key: settings.stageTrigger.display, what: settings.hubTrigger == .off ? "进舞台；舞台开着时 = 总控（搜索、换版式、整理、退出舞台）" : "舞台模式：选版式、挑窗口；再按一次退出")]
         if settings.quickSwitch != .off { r.append(Row(key: settings.quickSwitch.display, what: "按住连按：先翻这一格里叠着的，再是这块屏别的场景（最近用的在前）；松开就过去")) }
-        if settings.sceneSwipe { r.append(Row(key: "⌃ ←  /  ⌃ →", what: "按位置挨个切场景（四指左右滑也行），最右边是空桌面")) }
+        if settings.sceneSwipe { r.append(Row(key: "⌃ ←  /  ⌃ →", what: "立即切到左/右相邻场景（按住 ⌃ 连按连续挑，四指左右滑也行）")) }
+        r.append(Row(key: "⌃⌥ ↑", what: "一键弹出被工作区挡住的小窗口 / 弹窗"))
+        r.append(Row(key: "⌃⌥ F", what: "当前 App 临时浮在上面 / 取消悬浮（随用随开，不写死）"))
         return r
     }
 

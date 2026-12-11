@@ -101,6 +101,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { self.hub.show(arrange: true) }
             }
         }
+        nc.addObserver(forName: .init("WeftRescuePopups"), object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                _ = self.covered.bringAllCovered(preferDisplay: self.scenes.mouseDisplay())
+            }
+        }
 
         DistributedNotificationCenter.default().addObserver(forName: .init("local.weft.ctl"), object: nil, queue: .main) { [weak self] n in
             let cmd = (n.object as? String) ?? ""
@@ -179,6 +185,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func bindTriggers() {
         let s = model.settings
+        TriggerCenter.shared.applyUtilities(
+            rescuePopups: { [weak self] in
+                guard let self else { return }
+                _ = self.covered.bringAllCovered(preferDisplay: self.scenes.mouseDisplay())
+            },
+            toggleTempFloat: { [weak self] in self?.model.toggleTempFloatFocused() })
         TriggerCenter.shared.applySlots(s.slotModifier,
             jump: { [weak self] n in self?.model.jumpSlot(n) },
             pin: { [weak self] n in
@@ -446,7 +458,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case "settle": if a.count > 1 { try? model.stage.settleDebug().write(toFile: a[1], atomically: true, encoding: .utf8) }
         case "minimize": if a.count > 1, let id = UInt32(a[1]) { model.system.setMinimized(id, a.count > 2 ? a[2] != "0" : true) }
         case "focuswin": if a.count > 1, let id = UInt32(a[1]) { model.system.focus(id) }
-        case "scenes": scenes.show()
         case "login-on": LoginItem.set(true); Toast.show(LoginItem.enabled ? "已设成开机自动启动" : "没设成", seconds: 1.6)
         case "restore": model.stageWasOn = true; model.restoreSession()
         case "offer":
@@ -464,9 +475,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             model.offerAltsAfterDock()
         case "flow": quick.debugFlow()
         case "newdesk": model.newDesk(on: nil)
-        case "studio": studio.show(select: a.count > 1 ? model.scenes.dropFirst((Int(a[1]) ?? 1) - 1).first?.id : nil)
         case "scenekey": scenes.toggleOrNext()
-        case "peek": scenes.peek(a.count > 1 ? (Int(a[1]) ?? 1) : 1, display: nil)
         case "peek-commit": scenes.commitPeek()
         case "ctrlarrow":
             // ctrlarrow <次数> [hold]：由 Weft 自己发 ⌃→（测试事件截取；外部进程没辅助功能权限时发的键会被系统丢掉）
@@ -624,6 +633,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             model.stageLog.append(AppModel.clock.string(from: Date()) + " 清理临时自动场景：收掉 \(n) 个")
         case "add-to-workspace":
             model.addWindowToCurrentWorkspace()
+        case "rescue-popups":
+            _ = covered.bringAllCovered(preferDisplay: scenes.mouseDisplay())
+        case "toggle-temp-float":
+            model.toggleTempFloatFocused()
         default: break
         }
     }
@@ -732,6 +745,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         st.state = model.stageActive ? .on : .off
         _ = add(s.sceneTrigger == .off ? "场景切换…" : "场景切换…（\(s.sceneTrigger.display)）", #selector(openScenes))
         _ = add("场景工作台（建 / 改场景）…", #selector(openStudio))
+        if model.stageActive {
+            _ = add("🪟 弹出被挡住的小窗口（⌃⌥↑）", #selector(rescuePopups))
+            _ = add("📌 当前 App 临时浮在上面 / 取消（⌃⌥F）", #selector(toggleTempFloat))
+            if !model.tempFloatingApps.isEmpty {
+                let sub = NSMenu()
+                for b in model.tempFloatingApps {
+                    let it = NSMenuItem(title: "取消悬浮：\(model.appName(bundleID: b))", action: #selector(unfloatTempApp(_:)), keyEquivalent: "")
+                    it.representedObject = b
+                    it.target = self
+                    sub.addItem(it)
+                }
+                sub.addItem(.separator())
+                let all = NSMenuItem(title: "全部取消临时悬浮", action: #selector(clearTempFloats), keyEquivalent: "")
+                all.target = self
+                sub.addItem(all)
+                let parent = add("正在临时悬浮（\(model.tempFloatingApps.count)）", nil)
+                parent.submenu = sub
+            }
+        }
         _ = add("打开后台侧栏", #selector(openShelf))
         _ = add("排布建议…", #selector(openArrange))
         _ = add("整理窗口…", #selector(openTidy))
@@ -761,5 +793,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func openPermissions() { setup.show(wizard: false, page: .permissions) }
     @objc func openGuide() { setup.show(wizard: true) }
     @objc func openDataDir() { NSWorkspace.shared.open(Store.shared.dir) }
+    @objc func rescuePopups() { _ = covered.bringAllCovered(preferDisplay: scenes.mouseDisplay()) }
+    @objc func toggleTempFloat() { model.toggleTempFloatFocused() }
+    @objc func unfloatTempApp(_ sender: NSMenuItem) { if let b = sender.representedObject as? String { model.toggleTempFloat(bundleID: b) } }
+    @objc func clearTempFloats() { model.clearAllTempFloats() }
     @objc func quit() { NSApp.terminate(nil) }
 }

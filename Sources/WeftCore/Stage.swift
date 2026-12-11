@@ -218,12 +218,12 @@ public final class StageManager {
     public private(set) var isActive = false
     public private(set) var stages: [String: DisplayStage] = [:]
     public var gap: CGFloat = 10
-    public var autoPromote = false
+    public var autoPromote = true
     public var defaultSpec = StageSpec(.focus)
     /// v1 后台隔离策略：默认原生隐藏（⌘H）+ 置顶覆盖，告别屏幕角落 1px 停靠
     public var hideStrategy: HideStrategy = .hybridFocus
-    /// v1 显式工作区模式（Opt-in）：未归类/临时点开的窗口自由浮动，不强行上台、不建临时场景
-    public var freeFloatUnassigned = true
+    /// false = 点 Dock/⌘Tab 切到未归类窗口时保持眼前干净（由上层临时独享，不建垃圾场景）；true = 自由叠在当前窗口上
+    public var freeFloatUnassigned = false
     /// 手动挪动窗口后是否强行吸回格子（false = 尊重用户手拖，按需用归位/拖入预览）
     public var autoSnapBack = false
     /// 由 hybridFocus 原生隐藏的 App（退出舞台时一并恢复）
@@ -285,8 +285,12 @@ public final class StageManager {
 
     public func homeDisplay(_ id: UInt32) -> String? { home[id] }
 
-    /// 随手 App（bundleID）：窗口原样悬浮，不上台、不藏
+    /// 永久随手 App（bundleID）：窗口原样悬浮，不上台、不藏
     public var floatingApps = Set<String>()
+    /// 临时浮在上面（会话级动态开关，随用随开/关，不写死进永久名单）
+    public var tempFloatingBundles = Set<String>()
+    /// 当前所有不参与舞台且切场景不藏的 App
+    public var effectiveFloatingApps: Set<String> { floatingApps.union(tempFloatingBundles) }
 
     // MARK: 附属窗口
     //
@@ -366,7 +370,7 @@ public final class StageManager {
     }
 
     public func stageable(_ w: WindowInfo) -> Bool {
-        w.axAvailable && w.fixedSize != true && !fixed.contains(w.id) && !floatingApps.contains(w.bundleID)
+        w.axAvailable && w.fixedSize != true && !fixed.contains(w.id) && !effectiveFloatingApps.contains(w.bundleID)
             && (everStaged.contains(w.id) || (w.frame.width >= minSize.width && w.frame.height >= minSize.height))
     }
 
@@ -940,6 +944,12 @@ public final class StageManager {
             focusedDisplay = first.display
             actions.focus(id)
         }
+        // 把台上 App 附带的小弹窗/对话框自动提在最前面，避免切场景后被主窗口压死
+        let activeBundles = Set(after.filter { onStage.contains($0.id) }.map(\.bundleID))
+        for w in after where w.axAvailable && !w.isMinimized && !onStage.contains(w.id) && !stageable(w)
+            && activeBundles.contains(w.bundleID) && !actions.isAppHidden(bundleID: w.bundleID) {
+            actions.focus(w.id)
+        }
     }
 
     // MARK: 跟随用户
@@ -1439,9 +1449,9 @@ public final class StageManager {
         let live = actions.windows()
         guard let w = live.first(where: { $0.id == id }) else { return }
         if hideStrategy == .hybridFocus {
-            // 多屏安全：只有当该 App 在所有屏幕的当前工作区里都不需要、且不是随手 App 时，才原生隐藏它
+            // 多屏安全：只有当该 App 在所有屏幕的当前工作区里都不需要、且不是随手/临时悬浮 App 时，才原生隐藏它
             let on = onStage
-            let usedBundles = Set(live.filter { on.contains($0.id) }.map(\.bundleID)).union(floatingApps)
+            let usedBundles = Set(live.filter { on.contains($0.id) }.map(\.bundleID)).union(effectiveFloatingApps)
             if !usedBundles.contains(w.bundleID) {
                 if actions.hideApp(bundleID: w.bundleID) { hiddenApps.insert(w.bundleID) }
             }
@@ -1464,7 +1474,7 @@ public final class StageManager {
         case .hybridFocus:
             let stagedDisplays = Set(stages.keys).subtracting(awayDisplays())
             let on = onStage
-            let keepBundles = Set(live.filter { on.contains($0.id) }.map(\.bundleID)).union(floatingApps)
+            let keepBundles = Set(live.filter { on.contains($0.id) }.map(\.bundleID)).union(effectiveFloatingApps)
             var hidden = Set<UInt32>()
             var hidBundles = Set<String>()
             for w in live where stageable(w) && !w.isMinimized && !on.contains(w.id) && !keepBundles.contains(w.bundleID) {

@@ -157,16 +157,16 @@ public struct WeftSettings: Codable, Equatable {
     public var shelfHandleY: Double = 0.5
     /// 舞台窗口之间的间隙
     public var stageGap: Double = 10
-    /// 舞台模式时用毛玻璃盖住桌面图标（v1 默认关闭，桌面文件随时可点）
-    public var stageCurtain = false
+    /// 舞台模式时用幕布盖住桌面图标（默认开启；双击空白处可临时露桌面点文件）
+    public var stageCurtain = true
     /// 幕布的样子
     public var curtainLook: CurtainLook = .glass
-    /// 舞台模式下，你用 ⌘Tab / 点 Dock 切到的窗口自动上台（仅在 freeFloatUnassigned == false 时生效）
-    public var stageAutoPromote = false
+    /// 舞台模式下，你用 ⌘Tab / 点 Dock 切到的窗口自动聚焦（保持眼前干净）
+    public var stageAutoPromote = true
     /// 后台窗口隔离策略（v1 默认原生隐藏 + 置顶覆盖）
     public var hideStrategy: HideStrategy = .hybridFocus
-    /// 显式工作区模式（Opt-in）：未归类/临时点开的窗口默认自由浮动，不抢场景、不建临时场景、不弹倒计时卡片
-    public var freeFloatUnassigned = true
+    /// 是否让未归类窗口直接叠在当前屏幕上（false = 保持眼前干净，临时独享当前屏但不建垃圾场景；true = 纯自由浮动不隐藏旧窗口）
+    public var freeFloatUnassigned = false
     /// 手动挪动窗口后是否强制吸回格子（false = 尊重手拖，按需用「归位」或拖入预览）
     public var autoSnapBack = false
     /// 切到工作区时自动打开尚未运行的成员 App
@@ -212,14 +212,13 @@ public struct WeftSettings: Codable, Equatable {
         slotModifier = (try? c.decode(SlotModifier.self, forKey: .slotModifier)) ?? d.slotModifier
         sceneSwipe = (try? c.decode(Bool.self, forKey: .sceneSwipe)) ?? d.sceneSwipe
         floatingApps = (try? c.decode([String].self, forKey: .floatingApps)) ?? d.floatingApps
-        // 从 v0.7 升级到 v1：一次性切到新默认（关掉挡桌面的幕布、启用原生隐藏 + 自由浮动 + 按需归位）
+        // 从 v0.7 升级到 v1：一次性切到新默认（原生隐藏 + 干净聚焦不造垃圾场景 + 保留用户原有的幕布设置）
         if v1Migrated != true {
             v1Migrated = true
-            stageCurtain = false
             hideStrategy = .hybridFocus
-            freeFloatUnassigned = true
+            freeFloatUnassigned = false
             autoSnapBack = false
-            stageAutoPromote = false
+            stageAutoPromote = true
         }
     }
 

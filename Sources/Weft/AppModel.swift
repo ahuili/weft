@@ -59,6 +59,10 @@ final class AppModel: ObservableObject {
     var sceneUsedAt: [String: Date] = [:]
     /// 自动开的单独场景是从哪个场景切过来的：它的 App 退了、场景收掉时回到那个场景
     var soloReturn: [String: String] = [:]
+    /// 临时独享某个未归类窗口前，这块屏原本摆着的场景（供 ⌃←→ 延续位置 / 设成临时悬浮时还原原场景）
+    var lastSceneBeforeTemp: [String: String] = [:]
+    /// 动态「临时浮在上面」的 App（会话级，不写死进永久名单：这会儿需要浮着、等会儿一键取消）
+    @Published var tempFloatingApps: [String] = []
     /// 空桌面刚开 / 挑窗口的面板刚关：这一小会儿里系统自己换的焦点不算你要把窗口放进空桌面
     var deskQuietUntil = Date.distantPast
     /// 空桌面上被系统塞过来、没收下的那个窗口：之后焦点还停在它身上也不收（点 Dock 才收）
@@ -239,6 +243,53 @@ final class AppModel: ObservableObject {
         stage.freeFloatUnassigned = settings.freeFloatUnassigned
         stage.autoSnapBack = settings.autoSnapBack
         stage.floatingApps = Set(settings.floatingApps)
+        stage.tempFloatingBundles = Set(tempFloatingApps)
+    }
+
+    /// 当前 App 是否处于「临时浮在上面」状态
+    func isTempFloating(_ bundleID: String) -> Bool { tempFloatingApps.contains(bundleID) }
+
+    /// 一键开/关当前窗口所属 App 的「临时浮在上面」（切场景不藏，用完再按一次取消，不写死进永久名单）
+    func toggleTempFloatFocused() {
+        guard Permissions.accessibility else { Toast.show("需要先授予辅助功能权限"); return }
+        let w = system.focusedWindow() ?? currentWindow
+        let bid = w?.bundleID ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+        guard !bid.isEmpty, bid != Bundle.main.bundleIdentifier else { Toast.show("没有可临时悬浮的窗口"); return }
+        toggleTempFloat(bundleID: bid, window: w)
+    }
+
+    func toggleTempFloat(bundleID bid: String, window w: WindowInfo? = nil) {
+        let name = w?.appName ?? appName(bundleID: bid)
+        if let idx = tempFloatingApps.firstIndex(of: bid) {
+            tempFloatingApps.remove(at: idx)
+            stage.tempFloatingBundles = Set(tempFloatingApps)
+            Toast.show("取消临时悬浮：\(name)（下次切场景会一起收起）", seconds: 1.8)
+            stageChanged()
+            return
+        }
+        tempFloatingApps.append(bid)
+        stage.tempFloatingBundles = Set(tempFloatingApps)
+        // 如果这个窗口现在占着一个临时独享屏，放手并把刚才离开的工作区摆回它下面，让它真正浮在工作区之上
+        if let w, stageActive, let (u, _) = stage.locate(w.id) {
+            stage.letGo(w.id)
+            if showingScene[u] == nil, let prevID = lastSceneBeforeTemp[u], let prev = contexts.first(where: { $0.id == prevID }) {
+                applyScene(prev, on: u, quiet: true)
+            }
+            system.focus(w.id)
+        } else if let w {
+            if system.isAppHidden(bundleID: bid) { system.unhideApp(bundleID: bid) }
+            system.focus(w.id)
+        }
+        Toast.show("📌 \(name) 临时浮在上面（切场景不藏 · 再按 ⌃⌥F 取消）", seconds: 2.2)
+        stageChanged()
+    }
+
+    func clearAllTempFloats() {
+        guard !tempFloatingApps.isEmpty else { return }
+        tempFloatingApps.removeAll()
+        stage.tempFloatingBundles.removeAll()
+        stageChanged()
+        Toast.show("已取消全部临时悬浮", seconds: 1.4)
     }
 
     // MARK: 刷新

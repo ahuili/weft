@@ -580,7 +580,7 @@ struct StagePane: View {
                     }
                 }
             }
-            Text("工作区模式：切到某个场景时只排好该场景的 1~4 个窗口。未归类或点 Dock 临时打开的软件默认自由浮动，不打断你、不自动建临时场景。")
+            Text("工作区模式：眼前永远只留当前工作区的窗口，其余 App 用系统原生方式隐藏（⌘H）。点 Dock 打开未归类的软件时临时独享当前屏，不造垃圾场景、不弹倒计时；想让某个 App 这会儿一直浮在上面，按 ⌃⌥F 随时开关；小弹窗被盖住按 ⌃⌥↑ 一键弹出。")
                 .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
@@ -593,10 +593,7 @@ struct StagePane: View {
                 Text(model.settings.hideStrategy.note)
                     .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
-            Toggle("显式工作区（推荐）：点 Dock / ⌘Tab 打开未归类窗口时自由浮动，不抢场景、不弹卡片", isOn: bind(\.freeFloatUnassigned))
-            if !model.settings.freeFloatUnassigned {
-                Toggle("切到的窗口自动上台（旧版强接管：⌘Tab、点 Dock、点通知自动建临时场景）", isOn: bind(\.stageAutoPromote))
-            }
+            Toggle("点 Dock / ⌘Tab 打开未归类窗口时直接叠在当前屏上（关 = 临时独享当前屏，保持眼前干净）", isOn: bind(\.freeFloatUnassigned))
             Toggle("尊重手动拖窗（挪开窗口后不自动弹回，需要对齐时点「归位」）", isOn: Binding(
                 get: { !model.settings.autoSnapBack },
                 set: { model.settings.autoSnapBack = !$0; model.saveSettings() }))

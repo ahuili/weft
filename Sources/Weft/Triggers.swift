@@ -75,6 +75,14 @@ final class TriggerCenter {
     private var slotMod: SlotModifier = .off
     private var onSlot: ((Int) -> Void)?
     private var onPin: ((Int) -> Void)?
+    private var onRescuePopups: (() -> Void)?
+    private var onToggleTempFloat: (() -> Void)?
+
+    /// 实用全局快捷动作：⌃⌥↑ 弹出被挡住的小窗口，⌃⌥F 当前 App 临时浮在上面
+    func applyUtilities(rescuePopups: @escaping () -> Void, toggleTempFloat: @escaping () -> Void) {
+        onRescuePopups = rescuePopups
+        onToggleTempFloat = toggleTempFloat
+    }
 
     /// 数字槽位：修饰键+1~9 跳转，修饰键+⇧+1~9 钉住
     func applySlots(_ mod: SlotModifier, jump: @escaping (Int) -> Void, pin: @escaping (Int) -> Void) {
@@ -135,6 +143,16 @@ final class TriggerCenter {
                 if !HotKeys.shared.register(keyCode: k, modifiers: slotMod.carbon | KeyCombo.shift, { [weak self] in self?.taps.reset(); pin(n) }) { slotFail = true }
             }
             if slotFail { fail.append("\(slotMod.symbol)数字（部分）") }
+        }
+        if let rescue = onRescuePopups {
+            _ = HotKeys.shared.register(keyCode: kVK_UpArrow, modifiers: KeyCombo.control | KeyCombo.option) { [weak self] in
+                self?.taps.reset(); rescue()
+            }
+        }
+        if let toggleFloat = onToggleTempFloat {
+            _ = HotKeys.shared.register(keyCode: kVK_ANSI_F, modifiers: KeyCombo.control | KeyCombo.option) { [weak self] in
+                self?.taps.reset(); toggleFloat()
+            }
         }
         failures = fail
         return fail

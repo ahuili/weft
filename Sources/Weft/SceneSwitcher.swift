@@ -68,16 +68,15 @@ final class SceneSwitcher {
         // 只列这块屏自己的场景（加上所属的屏没接、临时借住的）：在哪块屏切，就不会切出别的屏的窗口
         // 已经摆在另一块屏上的不列：点它只会把窗口从那块屏抢过来
         let mine = model.switcherScenes(for: state.display).filter { !model.isBlank($0.id) && !model.sceneElsewhere($0, from: state.display) }
+        // 只列当前有可用窗口的场景（窗口全关了的休眠场景留在场景工作台和命令栏里，绝不占切换器的坑位）
+        let active = mine.filter { c in !model.sceneDormant(c) && model.sceneSlots(c).contains { $0.window?.axAvailable == true } }
         if state.hud {
-            // 一个窗口都摆不出来的场景（窗口全关了 / 都在别的桌面上）不进来
-            items = mine.filter { c in model.sceneSlots(c).contains { $0.window?.axAvailable == true } }.map { .scene($0) }
+            items = active.map { .scene($0) }
             // 最后一张永远是空桌面：⌃→ 走到头就是开一张新的（和调度中心最右边的 ＋ 一个意思）
             items.append(.blank)
         } else {
             if model.profile.displays.count > 1 { items += model.combos.map { .combo($0) } }
-            // 窗口都没开的场景排在后面：点它会把 App 打开
-            items += mine.filter { !model.sceneDormant($0) }.map { .scene($0) } + mine.filter { model.sceneDormant($0) }.map { .scene($0) }
-            // 列表里不再放「空桌面」那张卡：它删不掉、选到它还会清屏。要空桌面按 D，或者 ⌃→ 滑过最后一个场景
+            items += active.map { .scene($0) }
             items.append(.add)
         }
         state.items = items
@@ -125,12 +124,11 @@ final class SceneSwitcher {
         peekMoved = step != 0
         guard Permissions.accessibility else { return }
         let t0 = Date()
-        // 先用手上现成的窗口列表马上浮出来（刷新窗口列表要 ~50ms，手势跟手比数据新 0.1 秒重要），浮出来以后再刷新
-        // 很久没刷过（列表可能差很多）就还是先刷一下
-        let fresh = !model.windows.isEmpty && Date().timeIntervalSince(model.refreshedAt) < 20
-        if !fresh { model.refresh(captureThumbs: false) }
+        // 只要缓存里有窗口列表就直接瞬间浮出（~10ms），消灭 200ms 主线程卡顿；浮出后下一帧异步刷新
+        let needSync = model.windows.isEmpty
+        if needSync { model.refresh(captureThumbs: false) }
         model.assignHomes()
-        defer { model.stageLog.append(AppModel.clock.string(from: Date()) + " 场景卡片浮出 \(Int(Date().timeIntervalSince(t0) * 1000))ms\(fresh ? "" : "（先刷新了窗口列表）")") }
+        defer { model.stageLog.append(AppModel.clock.string(from: Date()) + " 场景卡片浮出 \(Int(Date().timeIntervalSince(t0) * 1000))ms\(needSync ? "（首次刷新）" : "")") }
         guard let target = u ?? mouseDisplay() ?? model.profile.main?.uuid, model.profile.display(uuid: target) != nil else { return }
         state.display = target
         state.renaming = false
@@ -146,11 +144,13 @@ final class SceneSwitcher {
         }
         state.index = currentIndex(on: target).map { (($0 + step) % n + n) % n } ?? (step >= 0 ? 0 : n - 1)
         present(key: false)
-        if fresh { DispatchQueue.main.async { [weak self] in
-            guard let self, self.isVisible else { return }
-            self.model.refresh(captureThumbs: false)
-            self.rebuild()
-        } }
+        if !needSync && Date().timeIntervalSince(model.refreshedAt) > 6 {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isVisible else { return }
+                self.model.refresh(captureThumbs: false)
+                self.rebuild()
+            }
+        }
     }
 
     /// 手指刚搭上触控板 / 刚按下 ⌃：卡片可能马上要浮出来，趁这会儿先把窗口列表刷新好
@@ -159,9 +159,13 @@ final class SceneSwitcher {
         model.refresh(captureThumbs: false)
     }
 
-    /// 这块屏现在摆着的场景在第几张
+    /// 这块屏现在摆着的场景在第几张（临时独享其他 App 时，以离开前的场景为起点）
     private func currentIndex(on u: String) -> Int? {
-        state.items.firstIndex { if case .scene(let c) = $0 { return model.sceneShowing(c) == u }; return false }
+        if let i = state.items.firstIndex(where: { if case .scene(let c) = $0 { return model.sceneShowing(c) == u }; return false }) { return i }
+        if let prev = model.lastSceneBeforeTemp[u] {
+            return state.items.firstIndex { if case .scene(let c) = $0 { return c.id == prev }; return false }
+        }
+        return nil
     }
 
     /// 按着 ⌃ 按 Tab：换到下一块屏，选中项跳到那块屏现在的场景
