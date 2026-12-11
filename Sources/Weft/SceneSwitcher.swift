@@ -68,8 +68,10 @@ final class SceneSwitcher {
         // 只列这块屏自己的场景（加上所属的屏没接、临时借住的）：在哪块屏切，就不会切出别的屏的窗口
         // 已经摆在另一块屏上的不列：点它只会把窗口从那块屏抢过来
         let mine = model.switcherScenes(for: state.display).filter { !model.isBlank($0.id) && !model.sceneElsewhere($0, from: state.display) }
-        // 只列当前有可用窗口的场景（窗口全关了的休眠场景留在场景工作台和命令栏里，绝不占切换器的坑位）
-        let active = mine.filter { c in !model.sceneDormant(c) && model.sceneSlots(c).contains { $0.window?.axAvailable == true } }
+        // 只列当前有可用窗口（或 App 正在运行但被原生隐藏，如微信 4.x）的场景；真正退出的休眠场景留在工作台和命令栏里
+        let active = mine.filter { c in
+            !model.sceneDormant(c) && (model.sceneSlots(c).contains { $0.window?.axAvailable == true } || model.sceneHasHiddenRunningApp(c))
+        }
         if state.hud {
             items = active.map { .scene($0) }
             // 最后一张永远是空桌面：⌃→ 走到头就是开一张新的（和调度中心最右边的 ＋ 一个意思）

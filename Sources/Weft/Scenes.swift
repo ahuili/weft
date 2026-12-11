@@ -100,8 +100,17 @@ extension AppModel {
             .sorted { DisplayProfile.roleOrder($0.home ?? "") < DisplayProfile.roleOrder($1.home ?? "") }
     }
 
-    /// 场景里的窗口一个都没开着（App 退了 / 窗口全关了）：切换器里不列，场景工作台里还在，开了就回来
+    /// 场景里是否有处于原生隐藏（⌘H）状态的正在运行 App（如微信 4.x 在隐藏时 AX 会报 0 窗口，但它其实开着！）
+    func sceneHasHiddenRunningApp(_ c: WorkContext) -> Bool {
+        let bids = Set(sceneMembers(c).map(\.bundleID).filter { !$0.isEmpty })
+        return bids.contains { b in
+            NSRunningApplication.runningApplications(withBundleIdentifier: b).contains { !$0.isTerminated && $0.isHidden }
+        }
+    }
+
+    /// 场景里的窗口一个都没开着（App 退了 / 窗口全关了，且没有隐藏中的运行 App）：切换器里不列，场景工作台里还在
     func sceneDormant(_ c: WorkContext) -> Bool {
+        if sceneHasHiddenRunningApp(c) { return false }
         let slots = sceneSlots(c).filter { !$0.member.bundleID.isEmpty }
         return !slots.isEmpty && slots.allSatisfy { $0.window == nil }
     }
@@ -177,12 +186,33 @@ extension AppModel {
         let away = slots.filter(\.elsewhere).count
         guard let p = placement(c, on: u, used: &used) else {
             let blank = c.plan?.first?.members.allSatisfy(\.bundleID.isEmpty) ?? true
-            // 如果场景里的 App 都没打开，且没有在别的桌面上：自动拉起缺失的 App（类似 Tangrid launch action），窗口出来后自动补进格子
+            // 场景里的 App 处于原生隐藏（如微信 4.x 隐藏时 AX 报 0 窗口）或未打开：先唤醒 / 拉起，窗口一出来就自动摆进格子
             if !blank && away == 0 {
+                var woke = false
+                for m in sceneMembers(c) where !m.bundleID.isEmpty {
+                    let apps = NSRunningApplication.runningApplications(withBundleIdentifier: m.bundleID).filter { !$0.isTerminated }
+                    if !apps.isEmpty {
+                        for a in apps {
+                            if a.isHidden { _ = a.unhide() }
+                            a.activate(options: [])
+                        }
+                        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: m.bundleID) {
+                            let cfg = NSWorkspace.OpenConfiguration(); cfg.activates = true
+                            NSWorkspace.shared.openApplication(at: url, configuration: cfg) { _, _ in }
+                        }
+                        woke = true
+                    }
+                }
                 launchMissing(c.id)
-                if pendingFill[c.id] != nil {
+                if woke || pendingFill[c.id] != nil {
+                    pendingFill[c.id] = Date().addingTimeInterval(20)
                     markShowing(c.id, on: u)
-                    if !quiet { Toast.show("🚀 正在打开「\(c.name)」的 App，窗口出现后自动排好…", seconds: 2.2) }
+                    // 唤醒后很快就能拿到 AX 窗口，0.25 秒后立刻补摆一次，不等 2 秒对账周期
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                        self?.refresh(captureThumbs: false)
+                        self?.fillPending()
+                    }
+                    if !quiet { Toast.show("\(c.emoji) 正在唤醒「\(c.name)」…", seconds: 1.4) }
                     return true
                 }
             }

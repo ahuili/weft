@@ -326,7 +326,16 @@ public final class SystemWindows: WindowActions {
         let err = AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &raw)
         // 没有窗口的 App 会返回空数组或 noValue；超时 / 无法通信才算「读失败」
         if err == .cannotComplete || err == .apiDisabled || err == .notImplemented { return nil }
-        guard err == .success, let axWins = raw as? [AXUIElement] else { return [] }
+        guard err == .success, let axWins = raw as? [AXUIElement] else {
+            if NSRunningApplication(processIdentifier: pid)?.isHidden == true, let old = appEntries[pid], !old.isEmpty { return nil }
+            return []
+        }
+        // 微信 4.x（Qt）等 App 在原生隐藏（⌘H）期间会临时撤掉 AX 窗口列表（返回空数组）：
+        // 保留隐藏前的窗口缓存，避免场景在切换器里一会有一会没有
+        if axWins.isEmpty, NSRunningApplication(processIdentifier: pid)?.isHidden == true,
+           let old = appEntries[pid], !old.isEmpty {
+            return nil
+        }
         // 锁屏 / 屏保时 AX 会回一堆「没有窗口号」的假窗口：当成读失败，保留上一次的结果
         if !axWins.isEmpty && !canObserve { return nil }
         var out: [AXEntry] = []
@@ -567,7 +576,12 @@ public final class SystemWindows: WindowActions {
         let apps = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).filter { !$0.isTerminated && $0.isHidden }
         guard !apps.isEmpty else { return false }
         var ok = false
-        for a in apps { if a.unhide() { ok = true } }
+        for a in apps {
+            if a.unhide() {
+                ok = true
+                markDirty(a.processIdentifier)
+            }
+        }
         return ok
     }
 
