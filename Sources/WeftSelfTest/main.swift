@@ -1109,10 +1109,10 @@ do {
     check(SnapZones.nextCycle(direction: .toggleMaximize, currentFrame: fFull, in: vis, gap: 10) == .focus, "铺满时按 ⌃⌥↩ → 切回居中专注")
 
     // 9. 按场景自动适配背景氛围（CurtainLook.resolveAuto）+ 单场景专属背景序列化
-    check(CurtainLook.resolveAuto(sceneName: "代码与终端", bundleIDs: ["com.mitchellh.ghostty"], focusedBundleID: nil) == .grid, "代码场景自动适配科技点阵")
-    check(CurtainLook.resolveAuto(sceneName: "回消息· 微信", bundleIDs: ["com.tencent.xinWeChat"], focusedBundleID: nil) == .aura, "聊天场景自动适配氛围光晕")
-    check(CurtainLook.resolveAuto(sceneName: "Chrome · AI相关", bundleIDs: ["com.google.Chrome"], focusedBundleID: nil) == .stage, "浏览器/AI 场景自动适配场景极光")
-    check(CurtainLook.resolveAuto(sceneName: "自定义", bundleIDs: ["com.unknown.app"], focusedBundleID: nil) == .spotlight, "其他场景默认适配聚焦聚光灯")
+    check(CurtainLook.resolveAuto(sceneName: "代码与终端", bundleIDs: ["com.mitchellh.ghostty"], focusedBundleID: nil) == .cyber, "代码场景自动适配赛博脉冲（敲字发光）")
+    check(CurtainLook.resolveAuto(sceneName: "回消息· 微信", bundleIDs: ["com.tencent.xinWeChat"], focusedBundleID: nil) == .aura, "聊天场景自动适配流光呼吸")
+    check(CurtainLook.resolveAuto(sceneName: "Chrome · AI相关", bundleIDs: ["com.google.Chrome"], focusedBundleID: nil) == .meteor, "浏览器/AI 场景自动适配星空流星雨")
+    check(CurtainLook.resolveAuto(sceneName: "自定义", bundleIDs: ["com.unknown.app"], focusedBundleID: nil) == .stage, "其他场景默认适配极光剧场")
     var sc = WorkContext(name: "测试", emoji: "🎬", color: 0, members: [])
     sc.backdrop = .grid
     let scData = try! JSONEncoder().encode(sc)

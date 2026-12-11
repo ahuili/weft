@@ -73,23 +73,27 @@ public enum Trigger: Codable, Equatable {
 
 public enum ShelfEdge: String, Codable, CaseIterable { case left, right, off }
 
-/// 舞台模式的背景幕布风格：支持按场景自动适配、氛围光晕、聚焦聚光灯、科技点阵、场景极光、纯净壁纸、毛玻璃。
+/// 舞台模式的背景幕布风格：支持按场景自动适配、赛博脉冲（敲字发光）、星空流星雨、流光呼吸、聚焦聚光灯、科技点阵、极光剧场、纯净壁纸、毛玻璃。
 public enum CurtainLook: String, Codable, CaseIterable {
-    case auto       // 按当前场景内容自动适配（代码→点阵、聊天→光晕、文档/浏览器→聚光灯或极光）
-    case aura       // 🌈 跟随聚焦窗口的 App 主题色呼吸光晕
-    case spotlight  // 🔦 聚焦聚光灯（周围压暗、当前窗口打光）
-    case grid       // 🧭 科技点阵画布（靠近当前窗口的点阵微光点亮）
-    case stage      // ✨ 场景极光流彩 + 留白场景名与专注时长水印
-    case wallpaper  // 🖼 纯净壁纸
-    case glass      // 🌫 经典毛玻璃
+    case auto       // 🪄 按当前场景自动适配（代码→赛博脉冲、浏览器/文档→星空流星雨、聊天→流光呼吸、其余→极光剧场）
+    case cyber      // ⚡️ 赛博脉冲（敲字越快发光越强、电火花与霓虹扫光）
+    case meteor     // 🌠 星空流星雨（深空星海 + 斜掠流星，打字或切场景触发流星爆发）
+    case aura       // 🌈 流光呼吸（提取当前 App 主题色，动态流动光晕 + 敲字增亮）
+    case spotlight  // 🔦 聚焦聚光灯（周围压暗、当前窗口霓虹高亮锁焦）
+    case grid       // 🧭 科技点阵（极客蓝图点阵 + 四角发光准星 + 敲字脉冲）
+    case stage      // ✨ 极光剧场（流动北极光色带 + 角落场景名与专注时长水印）
+    case wallpaper  // 🖼 纯净壁纸（克制无前景特效）
+    case glass      // 🌫 经典毛玻璃（全屏磨砂无前景特效）
 
     public var title: String {
         switch self {
         case .auto: return "按场景自动适配"
-        case .aura: return "氛围光晕"
+        case .cyber: return "赛博脉冲 · 敲字发光"
+        case .meteor: return "星空流星雨"
+        case .aura: return "流光呼吸"
         case .spotlight: return "聚焦聚光灯"
         case .grid: return "科技点阵"
-        case .stage: return "场景极光"
+        case .stage: return "极光剧场"
         case .wallpaper: return "纯净壁纸"
         case .glass: return "经典毛玻璃"
         }
@@ -98,6 +102,8 @@ public enum CurtainLook: String, Codable, CaseIterable {
     public var emoji: String {
         switch self {
         case .auto: return "🪄"
+        case .cyber: return "⚡️"
+        case .meteor: return "🌠"
         case .aura: return "🌈"
         case .spotlight: return "🔦"
         case .grid: return "🧭"
@@ -109,13 +115,15 @@ public enum CurtainLook: String, Codable, CaseIterable {
 
     public var note: String {
         switch self {
-        case .auto: return "代码/终端自动切科技点阵、聊天自动切氛围光晕、浏览器/文档切聚焦聚光灯或极光；也可在工作台给单个场景指定专属风格"
-        case .aura: return "自动提取当前窗口 App 主题色，在当前窗口背后投射随焦点丝滑游动的 GPU 呼吸光晕"
-        case .spotlight: return "周围柔和压暗，只把当前正在打字的窗口精准打亮，多屏与分屏一眼锁定焦点"
-        case .grid: return "深色极简画布 + 细腻点阵微网格，靠近当前窗口四周的点阵按主题色微微发光"
-        case .stage: return "按当前工作区色盘铺开柔和极光流彩，并在留白角落显示场景名与本次专注时长"
-        case .wallpaper: return "透出你的原版壁纸，最清爽克制"
-        case .glass: return "全屏磨砂毛玻璃盖住桌面图标，极致专注"
+        case .auto: return "代码/终端自动切赛博脉冲（敲字发光）、浏览器/文档切星空流星雨、聊天切流光呼吸、其余切极光剧场；也可在工作台给单场景单独指定"
+        case .cyber: return "专为编程打造：跟随敲字节奏实时增亮窗口霓虹边框与屏幕边缘流光，手速越快越炽热并迸发细碎电火花（绝不记录按键内容）"
+        case .meteor: return "深邃星空 + 轻盈半透明流星斜掠屏幕（100% 穿透不挡点击），切场景或连续打字时触发流星雨爆发"
+        case .aura: return "自动提取当前窗口 App 主题色，流动呼吸光晕 + 屏幕四周流光边带，打字时同步脉动"
+        case .spotlight: return "周围柔和压暗，只把当前聚焦窗口打上高对比霓虹描边与聚光灯，分屏一眼锁焦"
+        case .grid: return "深色极客点阵画布 + 当前窗口四角发光 HUD 准星，打字时微微脉冲"
+        case .stage: return "柔和流动北极光背景 + 留白角落场景名与本次专注时长"
+        case .wallpaper: return "透出你的原版壁纸，关闭所有前景灯效，最清爽克制"
+        case .glass: return "全屏磨砂毛玻璃盖住桌面图标，关闭所有前景灯效，极致安静"
         }
     }
 
@@ -124,10 +132,10 @@ public enum CurtainLook: String, Codable, CaseIterable {
         let lowerName = (sceneName ?? "").lowercased()
         let allBundles = (bundleIDs + [focusedBundleID].compactMap { $0 }).map { $0.lowercased() }
 
-        let codeHints = ["vscode", "code", "ghostty", "iterm", "terminal", "tabby", "xcode", "cursor", "windsurf", "codex", "orca", "dsh", "jetbrains", "warp"]
+        let codeHints = ["vscode", "code", "ghostty", "iterm", "terminal", "tabby", "xcode", "cursor", "windsurf", "codex", "orca", "dsh", "herdr", "jetbrains", "warp"]
         if lowerName.contains("代码") || lowerName.contains("终端") || lowerName.contains("code") || lowerName.contains("dev")
             || allBundles.contains(where: { b in codeHints.contains { b.contains($0) } }) {
-            return .grid
+            return .cyber
         }
         let chatHints = ["wechat", "wework", "dingtalk", "telegram", "lark", "slack", "teams", "discord", "qq"]
         if lowerName.contains("消息") || lowerName.contains("聊天") || lowerName.contains("微信") || lowerName.contains("钉钉")
@@ -137,9 +145,9 @@ public enum CurtainLook: String, Codable, CaseIterable {
         let browserOrDocHints = ["chrome", "brave", "safari", "arc", "firefox", "macdown", "obsidian", "notion", "yinxiang", "notes", "word", "pages"]
         if lowerName.contains("ai") || lowerName.contains("调研") || lowerName.contains("文档") || lowerName.contains("工作")
             || allBundles.contains(where: { b in browserOrDocHints.contains { b.contains($0) } }) {
-            return .stage
+            return .meteor
         }
-        return .spotlight
+        return .stage
     }
 }
 

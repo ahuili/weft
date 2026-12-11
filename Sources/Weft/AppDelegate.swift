@@ -77,9 +77,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         model.onDropPreview = { [weak self] f, label in
             if let f { self?.deck.showDropPreview(f, label: label) } else { self?.deck.hideDropPreview() }
         }
-        model.onDragSnapUpdate = { [weak self] w, p, mods in self?.snap.updateDrag(window: w, cursor: p, modifiers: mods) ?? false }
-        model.onDragSnapFinish = { [weak self] w in self?.snap.finishDrag(window: w) ?? false }
-        model.onDragSnapCancel = { [weak self] in self?.snap.hidePreview() }
+        model.onDragSnapUpdate = { [weak self] w, p, mods in
+            self?.curtain.setDragging(true)
+            return self?.snap.updateDrag(window: w, cursor: p, modifiers: mods) ?? false
+        }
+        model.onDragSnapFinish = { [weak self] w in
+            let res = self?.snap.finishDrag(window: w) ?? false
+            self?.curtain.setDragging(false)
+            return res
+        }
+        model.onDragSnapCancel = { [weak self] in
+            self?.snap.hidePreview()
+            self?.curtain.setDragging(false)
+        }
         model.onOfferPlacement = { [weak self] o in self?.altCard.hide(); self?.chooser.show(o) }
         model.onOfferScenes = { [weak self] w, alts, u in self?.chooser.hide(keep: false); self?.altCard.show(w, alts, on: u) }
         model.onHideHub = { [weak self] in self?.hub.hide(); self?.shelf.hide() }
@@ -181,6 +191,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         sceneKeys.onTab = { [weak self] in self?.scenes.peekNextDisplay() }
         sceneKeys.onCommit = { [weak self] in self?.scenes.commitPeek() }
         sceneKeys.onCancel = { [weak self] in self?.scenes.cancelPeek() }
+        sceneKeys.onKeystroke = { [weak self] in
+            MainActor.assumeIsolated { self?.curtain.pulseTyping() }
+        }
         sceneSwipe.enabled = on
         // 触控板：换鼠标所在的那块屏
         sceneSwipe.onStep = { [weak self] d in self?.scenes.peek(d, display: nil) }

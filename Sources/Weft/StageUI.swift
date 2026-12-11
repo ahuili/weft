@@ -2,12 +2,27 @@ import AppKit
 import SwiftUI
 import WeftCore
 
-/// 舞台模式的「幕布」：纯原生 CoreAnimation GPU 视图，贴在所有普通窗口下面。
-/// 支持跟随当前聚焦窗口的氛围光晕、聚焦聚光灯、科技点阵、场景极光、纯净壁纸、经典毛玻璃，以及「按场景自动适配」。
-/// 双击空白处可临时露出桌面点文件，切到别的 App 自动盖回。
+/// 舞台模式的「幕布 + 前景穿透灯效」：纯原生 CoreAnimation GPU 双层视图。
+/// - 底层 `BackdropNSView` 贴在所有窗口下面：负责深空星海、赛博点阵扫光、极光流彩、大光晕与场景水印；双击空白处可临时露桌面
+/// - 前景 `AmbientOverlayNSView` 100% 鼠标穿透：负责聚焦窗口霓虹外框、屏幕四边流光、敲字电火花与轻盈流星雨（解决满屏平铺时看不到背后特效的问题）
 @MainActor
 final class Curtain {
-    private var entries: [String: (panel: NSPanel, view: BackdropNSView, screen: NSScreen)] = [:]
+    private struct DisplayEntry {
+        let panel: NSPanel
+        let view: BackdropNSView
+        let overlayPanel: NSPanel
+        let overlayView: AmbientOverlayNSView
+        let screen: NSScreen
+    }
+
+    private var entries: [String: DisplayEntry] = [:]
+    private var lastEffectiveLook: [String: CurtainLook] = [:]
+    private var lastSceneKey: [String: String] = [:]
+    /// 每块屏各自的打字/切场景能量（0.0 = 静止，1.0 = 高燃过载），归零后自动停表（静止 0% CPU）
+    private var energyByDisplay: [String: CGFloat] = [:]
+    private var decayTimer: Timer?
+    private var focusedDisplayUUID: String?
+
     var hint = ""
     var look: CurtainLook = .auto
     private var shownLook: CurtainLook?
@@ -43,15 +58,86 @@ final class Curtain {
         if reshow { show() }
     }
 
-    /// 设置里换了样子：开着的话原地 GPU 平滑过渡
+    /// 拖动窗口期间暂时隐去前景聚焦边框，杜绝拖窗残影
+    func setDragging(_ dragging: Bool) {
+        for entry in entries.values {
+            entry.overlayView.setDragging(dragging)
+        }
+    }
+
+    /// 收到一次全局敲字节奏（仅作能量累加，绝不读取任何按键内容）
+    func pulseTyping() {
+        guard isShown else { return }
+        let targetUUID = focusedDisplayUUID ?? entries.keys.first
+        guard let u = targetUUID, entries[u] != nil else { return }
+        let eff = lastEffectiveLook[u] ?? look
+        guard eff != .wallpaper && eff != .glass else { return }
+        let cur = energyByDisplay[u] ?? 0
+        // 连续敲字时能量快速攀升，停手后 1.4 秒平滑回落
+        let next = min(1.0, cur + (cur < 0.4 ? 0.24 : 0.14))
+        energyByDisplay[u] = next
+        applyEnergy(next, to: u)
+        ensureDecayTimer()
+    }
+
+    /// 切场景或换风格时的轻量开场脉冲（例如流星雨瞬间掠过几颗、赛博边框闪亮一下）
+    private func triggerBurst(on displayUUID: String, amount: CGFloat = 0.68) {
+        guard entries[displayUUID] != nil else { return }
+        let next = max(energyByDisplay[displayUUID] ?? 0, amount)
+        energyByDisplay[displayUUID] = next
+        applyEnergy(next, to: displayUUID)
+        ensureDecayTimer()
+    }
+
+    private func applyEnergy(_ energy: CGFloat, to uuid: String) {
+        guard let entry = entries[uuid] else { return }
+        entry.view.setTypingEnergy(energy)
+        entry.overlayView.setTypingEnergy(energy)
+    }
+
+    private func ensureDecayTimer() {
+        guard decayTimer == nil else { return }
+        decayTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.stepDecay() }
+        }
+    }
+
+    private func stepDecay() {
+        var anyActive = false
+        for u in Array(energyByDisplay.keys) {
+            let cur = energyByDisplay[u] ?? 0
+            let next = cur * 0.90 - 0.012
+            if next <= 0.005 {
+                energyByDisplay.removeValue(forKey: u)
+                applyEnergy(0, to: u)
+            } else {
+                energyByDisplay[u] = next
+                applyEnergy(next, to: u)
+                anyActive = true
+            }
+        }
+        if !anyActive {
+            decayTimer?.invalidate()
+            decayTimer = nil
+        }
+    }
+
+    /// 设置里换了样子：开着的话原地 GPU 平滑过渡并给一次开场脉冲预览
     func restyle(_ l: CurtainLook) {
         look = l
         shownLook = l
         if isShown {
-            for entry in entries.values {
+            for (u, entry) in entries {
                 entry.panel.ignoresMouseEvents = l == .wallpaper && !SystemWindowSettings.clickWallpaperShowsDesktop
+                lastSceneKey.removeValue(forKey: u)
             }
             refreshReactive(animated: true)
+            for u in entries.keys {
+                let eff = lastEffectiveLook[u] ?? l
+                if eff != .wallpaper && eff != .glass {
+                    triggerBurst(on: u, amount: 0.72)
+                }
+            }
         }
     }
 
@@ -59,11 +145,12 @@ final class Curtain {
         if peeking { endPeek(reshow: false) }
         hide(animated: false)
         shownLook = look
-        let level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) + 1)
+        let bgLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) + 1)
+        let fxLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.floatingWindow)) - 1)
         for s in NSScreen.screens {
             guard let uuid = screenUUID(s) else { continue }
             let p = NSPanel(contentRect: s.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-            p.level = level
+            p.level = bgLevel
             p.isOpaque = false
             p.backgroundColor = .clear
             p.hasShadow = false
@@ -75,18 +162,38 @@ final class Curtain {
             p.setFrame(s.frame, display: true)
             p.alphaValue = 0
             p.orderFrontRegardless()
-            entries[uuid] = (p, view, s)
-            NSAnimationContext.runAnimationGroup { $0.duration = 0.3; p.animator().alphaValue = 1 }
+
+            let op = NSPanel(contentRect: s.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            op.level = fxLevel
+            op.isOpaque = false
+            op.backgroundColor = .clear
+            op.hasShadow = false
+            op.ignoresMouseEvents = true
+            op.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenNone]
+            let oview = AmbientOverlayNSView(frame: NSRect(origin: .zero, size: s.frame.size))
+            op.contentView = oview
+            op.setFrame(s.frame, display: true)
+            op.alphaValue = 0
+            op.orderFrontRegardless()
+
+            entries[uuid] = DisplayEntry(panel: p, view: view, overlayPanel: op, overlayView: oview, screen: s)
+            NSAnimationContext.runAnimationGroup {
+                $0.duration = 0.3
+                p.animator().alphaValue = 1
+                op.animator().alphaValue = 1
+            }
         }
         refreshReactive(animated: false)
     }
 
-    /// 根据各块屏当前的场景、聚焦窗口位置与 App 主题色，平滑更新 GPU 背景（静止时 0% CPU）
+    /// 根据各块屏当前的场景、聚焦窗口位置与 App 主题色，平滑更新底层幕布与前景穿透灯效
     func refreshReactive(animated: Bool = true) {
         guard isShown, let model else { return }
         let primaryH = NSScreen.screens.first?.frame.height ?? 0
         let focusedWin = model.system.focusedWindow()
         let focusedID = focusedWin?.id
+        focusedDisplayUUID = focusedWin.flatMap { model.profile.display(containing: $0.frame.center)?.uuid } ?? entries.keys.first
+
         for (u, entry) in entries {
             let scene = model.showingScene[u].flatMap { id in model.contexts.first { $0.id == id } }
             let st = model.stage.stage(for: u)
@@ -131,15 +238,29 @@ final class Curtain {
             let stObj = BackdropState(look: effective, primaryColor: colors.primary, secondaryColor: colors.secondary,
                                       activeWindowRect: localRect, sceneBadge: badge, hint: hint)
             entry.view.apply(stObj, animated: animated)
+            entry.overlayView.apply(stObj, animated: animated)
+
+            let sceneKey = "\(scene?.id ?? "none")|\(effective.rawValue)|\(activeWin?.bundleID ?? "")"
+            let changed = lastSceneKey[u] != nil && lastSceneKey[u] != sceneKey
+            lastEffectiveLook[u] = effective
+            lastSceneKey[u] = sceneKey
+            if changed && effective != .wallpaper && effective != .glass {
+                triggerBurst(on: u, amount: 0.62)
+            }
         }
     }
 
     func hide(animated: Bool = true) {
-        let old = Array(entries.values.map(\.panel))
+        decayTimer?.invalidate()
+        decayTimer = nil
+        energyByDisplay.removeAll()
+        lastEffectiveLook.removeAll()
+        lastSceneKey.removeAll()
+        let oldPanels = entries.values.flatMap { [$0.panel, $0.overlayPanel] }
         entries.removeAll()
-        guard animated else { old.forEach { $0.orderOut(nil) }; return }
-        NSAnimationContext.runAnimationGroup({ $0.duration = 0.26; old.forEach { $0.animator().alphaValue = 0 } }) {
-            old.forEach { $0.orderOut(nil) }
+        guard animated else { oldPanels.forEach { $0.orderOut(nil) }; return }
+        NSAnimationContext.runAnimationGroup({ $0.duration = 0.24; oldPanels.forEach { $0.animator().alphaValue = 0 } }) {
+            oldPanels.forEach { $0.orderOut(nil) }
         }
     }
 

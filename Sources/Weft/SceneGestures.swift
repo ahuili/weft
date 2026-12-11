@@ -24,12 +24,15 @@ final class SceneKeys {
     var onTab: () -> Void = {}
     var onCommit: () -> Void = {}
     var onCancel: () -> Void = {}
+    /// 敲字节奏脉冲（绝不读取任何按键内容或字符，仅在非安全输入时按节流通知灯效引擎）
+    var onKeystroke: (() -> Void)?
     var log: (String) -> Void = { _ in }
 
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
     /// 正在「按住 ⌃ 选场景」
     fileprivate var holding = false
+    fileprivate var lastPulseAt: CFAbsoluteTime = 0
 
     var isRunning: Bool { tap.map { CGEvent.tapIsEnabled(tap: $0) } ?? false }
     /// 截取最后一次收到按键的时间
@@ -87,6 +90,13 @@ final class SceneKeys {
             return false
         }
         guard type == .keyDown else { return false }
+        if let pulse = onKeystroke, !IsSecureEventInputEnabled() {
+            let now = CFAbsoluteTimeGetCurrent()
+            if now - lastPulseAt >= 0.055 {
+                lastPulseAt = now
+                DispatchQueue.main.async { pulse() }
+            }
+        }
         let code = e.getIntegerValueField(.keyboardEventKeycode)
         if holding && code == 53 {   // Esc：不换了
             holding = false
