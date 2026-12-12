@@ -15,6 +15,7 @@ import WeftCore
 final class SnapController {
     let model: AppModel
     private var previewPanel: NSPanel?
+    private var previewGeneration = 0
     private let previewState = SnapPreviewState()
     private var activeZone: (window: UInt32, display: String, zone: SnapZone)?
 
@@ -35,19 +36,13 @@ final class SnapController {
             hidePreview()
             return false
         }
-        let zone: SnapZone?
-        let hint: String
-        if modifiers.contains(.control) {
-            zone = SnapZones.detectGridZone(point: p, in: d.visible)
-            hint = "松手贴合 · 网格模式"
-        } else {
-            zone = SnapZones.detectEdgeZone(point: p, in: d.visible)
-            hint = "松手贴合 · 按住 ⌃ 可选任意网格"
-        }
-        guard let zone else {
+        let grid = modifiers.contains(.control)
+        guard let zone = SnapZones.detect(point: p, in: d.visible, screenFrame: d.frame,
+                                        allScreenFrames: model.profile.displays.map(\.frame), grid: grid) else {
             hidePreview()
             return false
         }
+        let hint = grid ? "松手贴合 · 网格模式" : "松手贴合 · 按住 ⌃ 可选任意网格"
         let rect = SnapZones.frame(for: zone, in: d.visible, gap: CGFloat(model.settings.stageGap))
         if activeZone?.window != w.id || activeZone?.display != d.uuid || activeZone?.zone != zone {
             activeZone = (w.id, d.uuid, zone)
@@ -70,15 +65,20 @@ final class SnapController {
         guard activeZone != nil else { return }
         activeZone = nil
         guard let p = previewPanel, p.isVisible else { return }
+        let generation = previewGeneration
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.14
             p.animator().alphaValue = 0
         }) { [weak self, weak p] in
-            Task { @MainActor in if self?.activeZone == nil { p?.orderOut(nil) } }
+            Task { @MainActor in
+                guard self?.previewGeneration == generation else { return }
+                p?.orderOut(nil)
+            }
         }
     }
 
     private func showPreview(rect: CGRect, zone: SnapZone, hint: String) {
+        previewGeneration &+= 1
         let primaryH = NSScreen.screens.first?.frame.height ?? rect.maxY
         let ns = NSRect(x: rect.minX, y: primaryH - rect.maxY, width: rect.width, height: rect.height)
         previewState.title = zone.title

@@ -91,6 +91,30 @@ package struct AXWindowInventory {
     }
 }
 
+package enum WindowOcclusion {
+    package static let coveredRatio: CGFloat = 0.35
+
+    package static func isSmall(_ frame: CGRect, in visible: CGRect) -> Bool {
+        frame.width < min(700, visible.width * 0.45) || frame.height < min(520, visible.height * 0.55)
+    }
+
+    /// 先裁到窗口可见部分。每两个相邻 x 边界之间，合并所有相交的 y 区间，重叠部分只算一次。
+    package static func coveredArea(in visible: CGRect, by blockers: [CGRect]) -> CGFloat {
+        let rects = blockers.map { $0.intersection(visible) }.filter { !$0.isEmpty }.sorted { $0.minY < $1.minY }
+        guard rects.count > 1 else { return rects.first.map { $0.width * $0.height } ?? 0 }
+        let xs = rects.flatMap { [$0.minX, $0.maxX] }.sorted()
+        var area: CGFloat = 0
+        for (left, right) in zip(xs, xs.dropFirst()) where left < right {
+            var end = visible.minY
+            for r in rects where r.minX < right && r.maxX > left && r.maxY > end {
+                area += (right - left) * (r.maxY - max(r.minY, end))
+                end = r.maxY
+            }
+        }
+        return area
+    }
+}
+
 public final class SystemWindows: WindowActions {
     private var terminationObserver: NSObjectProtocol?
 
@@ -473,20 +497,33 @@ public final class SystemWindows: WindowActions {
         return !arr.isEmpty
     }
 
-    /// 锁屏 / 登录窗口在前面时，AX 拿不到窗口：这时不做任何「窗口没了」的判断
-    public func displaySpaces() -> [String: Int] {
-        guard let arr = CGSCopyManagedDisplaySpaces(CGSMainConnectionID())?.takeRetainedValue() as? [[String: Any]] else { return [:] }
-        let prof = profile()
-        var out: [String: Int] = [:]
-        for d in arr {
-            guard let sid = (d["Current Space"] as? [String: Any])?["ManagedSpaceID"] as? Int else { continue }
-            let id = d["Display Identifier"] as? String ?? ""
-            // 「显示器使用独立空间」关掉时只有一个 "Main"：所有屏共用
-            if id == "Main" { for x in prof.displays { out[x.uuid] = sid } } else { out[id] = sid }
-        }
-        return out
+    public func displaySpaces() -> [String: Int] { displaySpaceSnapshot().ids }
+
+    /// 幕布也覆盖尚未摆场景的屏。一次查询同时识别这些屏上的原生全屏 Space。
+    package func displaySpaceSnapshot() -> (ids: [String: Int], fullscreen: Set<String>) {
+        let arr = CGSCopyManagedDisplaySpaces(CGSMainConnectionID())?.takeRetainedValue() as? [[String: Any]] ?? []
+        return Self.spaceSnapshot(arr, allDisplays: profile().displays.map(\.uuid))
     }
 
+    package static func spaceSnapshot(_ spaces: [[String: Any]], allDisplays: @autoclosure () -> [String])
+        -> (ids: [String: Int], fullscreen: Set<String>) {
+        var out: [String: Int] = [:]
+        var fullscreen: Set<String> = []
+        for d in spaces {
+            guard let current = d["Current Space"] as? [String: Any], let sid = current["ManagedSpaceID"] as? Int,
+                  let id = d["Display Identifier"] as? String else { continue }
+            let type = current["type"] as? Int ?? (d["Spaces"] as? [[String: Any]])?
+                .first(where: { $0["ManagedSpaceID"] as? Int == sid })?["type"] as? Int ?? 0
+            // 「显示器使用独立空间」关掉时只有一个 "Main"：所有屏共用
+            for u in id == "Main" ? allDisplays() : [id] {
+                out[u] = sid
+                if type != 0 { fullscreen.insert(u) }
+            }
+        }
+        return (out, fullscreen)
+    }
+
+    /// 锁屏 / 登录窗口在前面时，AX 拿不到窗口：这时不做任何「窗口没了」的判断
     public var canObserve: Bool {
         if let d = CGSessionCopyCurrentDictionary() as? [String: Any] {
             if (d["CGSSessionScreenIsLocked"] as? Bool) == true { return false }
@@ -527,9 +564,10 @@ public final class SystemWindows: WindowActions {
         var wid: CGWindowID = 0
         guard _AXUIElementGetWindow(w, &wid) == .success, wid != 0 else { return nil }
         lock.lock(); axCache[wid] = (app.processIdentifier, w); lock.unlock()
+        let frame = w.frame ?? frames(of: [wid])[wid] ?? .zero
         return WindowInfo(id: wid, pid: app.processIdentifier, bundleID: app.bundleIdentifier ?? "",
                           appName: app.localizedName ?? "", title: w.attr(kAXTitleAttribute) ?? "",
-                          frame: w.frame ?? .zero)
+                          frame: frame, displayUUID: frame.isEmpty ? nil : profile().display(containing: frame.center)?.uuid)
     }
 
     // MARK: - 操作

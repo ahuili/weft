@@ -29,10 +29,12 @@ final class Curtain {
     private var energyByDisplay: [String: CGFloat] = [:]
     private var decayTimer: Timer?
     private var focusedDisplayUUID: String?
+    private var pausedDisplays = Set<String>()
+    private var reduceMotion = false
+    private var dragging = false
 
     var hint = ""
     var look: CurtainLook = .auto
-    private var shownLook: CurtainLook?
     weak var model: AppModel?
 
     var isShown: Bool { !entries.isEmpty }
@@ -46,7 +48,6 @@ final class Curtain {
         hide()
         peeking = true
         Toast.show("🗂 桌面露出来了 · 切到别的 App 时自动盖回去", seconds: 1.8)
-        if let o = peekObserver { NSWorkspace.shared.notificationCenter.removeObserver(o) }
         peekObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] n in
             let b = (n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
             guard b != "com.apple.finder", b != Bundle.main.bundleIdentifier else { return }
@@ -54,29 +55,27 @@ final class Curtain {
         }
     }
 
-    /// 退出舞台：不再等着盖回去
-    func endPeekQuietly() { endPeek(reshow: false) }
-
     private func endPeek(reshow: Bool) {
         if let o = peekObserver { NSWorkspace.shared.notificationCenter.removeObserver(o) }
         peekObserver = nil
         guard peeking else { return }
         peeking = false
-        if reshow { show() }
+        if reshow, model?.stageActive == true, model?.settings.stageCurtain == true { show() }
     }
 
     /// 拖动窗口期间暂时隐去前景聚焦边框，杜绝拖窗残影
     func setDragging(_ dragging: Bool) {
+        guard self.dragging != dragging else { return }
+        self.dragging = dragging
         for entry in entries.values {
             entry.overlayView.setDragging(dragging)
         }
+        if !dragging { refreshReactive(animated: false) }
     }
 
     /// 收到一次全局敲字节奏（仅作能量累加，绝不读取任何按键内容）
     func pulseTyping() {
-        guard isShown else { return }
-        let targetUUID = focusedDisplayUUID ?? entries.keys.first
-        guard let u = targetUUID, entries[u] != nil else { return }
+        guard !reduceMotion, let u = focusedDisplayUUID, entries[u] != nil, !pausedDisplays.contains(u) else { return }
         let eff = lastEffectiveLook[u] ?? look
         guard eff != .wallpaper && eff != .glass else { return }
         let cur = energyByDisplay[u] ?? 0
@@ -89,7 +88,7 @@ final class Curtain {
 
     /// 切场景或换风格时的轻量开场脉冲（例如流星雨瞬间掠过几颗、赛博边框闪亮一下）
     private func triggerBurst(on displayUUID: String, amount: CGFloat = 0.68) {
-        guard entries[displayUUID] != nil else { return }
+        guard !reduceMotion, entries[displayUUID] != nil, !pausedDisplays.contains(displayUUID) else { return }
         let next = max(energyByDisplay[displayUUID] ?? 0, amount)
         energyByDisplay[displayUUID] = next
         applyEnergy(next, to: displayUUID)
@@ -97,7 +96,7 @@ final class Curtain {
     }
 
     private func applyEnergy(_ energy: CGFloat, to uuid: String) {
-        guard let entry = entries[uuid] else { return }
+        guard !reduceMotion, !pausedDisplays.contains(uuid), let entry = entries[uuid] else { return }
         entry.view.setTypingEnergy(energy)
         entry.overlayView.setTypingEnergy(energy)
     }
@@ -110,7 +109,6 @@ final class Curtain {
     }
 
     private func stepDecay() {
-        var anyActive = false
         for u in Array(energyByDisplay.keys) {
             let cur = energyByDisplay[u] ?? 0
             let next = cur * 0.90 - 0.012
@@ -120,10 +118,13 @@ final class Curtain {
             } else {
                 energyByDisplay[u] = next
                 applyEnergy(next, to: u)
-                anyActive = true
             }
         }
-        if !anyActive {
+        stopDecayIfIdle()
+    }
+
+    private func stopDecayIfIdle() {
+        if energyByDisplay.isEmpty {
             decayTimer?.invalidate()
             decayTimer = nil
         }
@@ -131,27 +132,13 @@ final class Curtain {
 
     /// 设置里换了样子：开着的话原地 GPU 平滑过渡并给一次开场脉冲预览
     func restyle(_ l: CurtainLook) {
+        guard look != l else { return }
         look = l
-        shownLook = l
-        if isShown {
-            for (u, entry) in entries {
-                entry.panel.ignoresMouseEvents = l == .wallpaper && !SystemWindowSettings.clickWallpaperShowsDesktop
-                lastSceneKey.removeValue(forKey: u)
-            }
-            refreshReactive(animated: true)
-            for u in entries.keys {
-                let eff = lastEffectiveLook[u] ?? l
-                if eff != .wallpaper && eff != .glass {
-                    triggerBurst(on: u, amount: 0.72)
-                }
-            }
-        }
+        refreshReactive(animated: true)
     }
 
     func show() {
-        if peeking { endPeek(reshow: false) }
         hide(animated: false)
-        shownLook = look
         let bgLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) + 1)
         let fxLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.floatingWindow)) - 1)
         for s in NSScreen.screens {
@@ -162,13 +149,11 @@ final class Curtain {
             p.backgroundColor = .clear
             p.hasShadow = false
             p.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenNone]
-            p.ignoresMouseEvents = look == .wallpaper && !SystemWindowSettings.clickWallpaperShowsDesktop
             let view = BackdropNSView(frame: NSRect(origin: .zero, size: s.frame.size))
             view.onDoubleClick = { [weak self] in self?.peekDesktop() }
             p.contentView = view
             p.setFrame(s.frame, display: true)
             p.alphaValue = 0
-            p.orderFrontRegardless()
 
             let op = FreePanel(contentRect: s.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
             op.level = fxLevel
@@ -178,18 +163,13 @@ final class Curtain {
             op.ignoresMouseEvents = true
             op.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenNone]
             let oview = AmbientOverlayNSView(frame: NSRect(origin: .zero, size: s.frame.size))
+            oview.setDragging(dragging)
             op.contentView = oview
             op.setFrame(s.frame, display: true)
             op.alphaValue = 0
-            op.orderFrontRegardless()
-
             entries[uuid] = DisplayEntry(panel: p, view: view, overlayPanel: op, overlayView: oview, screen: s)
-            NSAnimationContext.runAnimationGroup {
-                $0.duration = 0.3
-                p.animator().alphaValue = 1
-                op.animator().alphaValue = 1
-            }
         }
+        // 等每块屏确认所在 Space、解析完场景样式再显示，避免在全屏 App 上闪一下。
         refreshReactive(animated: false)
     }
 
@@ -197,7 +177,16 @@ final class Curtain {
     /// 这里比对每块屏的最新坐标，只要偏移超过 1px 立刻对齐归位；屏幕增减时重建。
     @discardableResult
     func realignIfDrifted() -> Bool {
-        guard isShown else { return false }
+        refresh(animated: false, onlyIfChanged: true)
+    }
+
+    func refreshReactive(animated: Bool = true) {
+        _ = refresh(animated: animated, onlyIfChanged: false)
+    }
+
+    /// 通知即时刷新，2 秒心跳只在位置、Space 或动效开关变化时才重新读取窗口。
+    private func refresh(animated: Bool, onlyIfChanged: Bool) -> Bool {
+        guard isShown, let model, model.stageActive, model.settings.stageCurtain else { return false }
         var liveByUUID: [String: NSScreen] = [:]
         for s in NSScreen.screens {
             if let u = screenUUID(s) { liveByUUID[u] = s }
@@ -220,52 +209,54 @@ final class Curtain {
                 moved = true
             }
         }
-        if moved { refreshReactive(animated: false) }
-        return moved
-    }
+        let spaces = model.system.displaySpaceSnapshot()
+        // 切换中可能短暂读不到某块屏的 Space。等确认回到舞台再恢复。
+        let missing = pausedDisplays.subtracting(spaces.ids.keys)
+        let away = model.stage.awayDisplays(current: spaces.ids).union(spaces.fullscreen).union(missing).intersection(entries.keys)
+        let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || ProcessInfo.processInfo.isLowPowerModeEnabled
+        guard !onlyIfChanged || moved || away != pausedDisplays || reduced != reduceMotion else { return false }
+        reduceMotion = reduced
+        for u in away.subtracting(pausedDisplays) {
+            guard let entry = entries[u] else { continue }
+            entry.view.pause()
+            entry.overlayView.pause()
+            entry.panel.orderOut(nil)
+            entry.overlayPanel.orderOut(nil)
+            energyByDisplay[u] = nil
+            lastSceneKey[u] = nil
+        }
+        pausedDisplays = away
+        defer { stopDecayIfIdle() }
+        guard away.count < entries.count else { focusedDisplayUUID = nil; return true }
 
-    /// 根据各块屏当前的场景、聚焦窗口位置与 App 主题色，平滑更新底层幕布与前景穿透灯效
-    func refreshReactive(animated: Bool = true) {
-        guard isShown, let model else { return }
-        // 自愈：若系统悄悄挪动过任一幕布/灯效面板，立刻归位再渲染
-        var liveByUUID: [String: NSScreen] = [:]
-        for s in NSScreen.screens {
-            if let u = screenUUID(s) { liveByUUID[u] = s }
-        }
-        if Set(liveByUUID.keys) != Set(entries.keys) {
-            show()
-            return
-        }
-        for (u, s) in liveByUUID {
-            guard var entry = entries[u] else { continue }
-            if !entry.panel.frame.equalTo(s.frame) || !entry.overlayPanel.frame.equalTo(s.frame) {
-                entry.screen = s
-                entries[u] = entry
-                entry.panel.setFrame(s.frame, display: true)
-                entry.overlayPanel.setFrame(s.frame, display: true)
-            }
-        }
         let primaryH = NSScreen.screens.first?.frame.height ?? 0
         let focusedWin = model.system.focusedWindow()
-        let focusedID = focusedWin?.id
-        focusedDisplayUUID = focusedWin.flatMap { model.profile.display(containing: $0.frame.center)?.uuid } ?? entries.keys.first
-
-        for (u, entry) in entries {
+        var activeWindows: [String: WindowInfo] = [:]
+        for u in entries.keys where !away.contains(u) {
+            if let st = model.stage.stage(for: u), let id = st.slots[st.active] ?? st.windows.first {
+                activeWindows[u] = model.window(id) ?? model.system.lastKnown(id)
+            }
+        }
+        // 松手时 AX 几何可能落后一拍。两屏合并为一次 WindowServer 读数，聚焦窗口也以它为准。
+        var ids = Set(activeWindows.values.map(\.id))
+        if let focusedWin { ids.insert(focusedWin.id) }
+        let frames = model.system.frames(of: Array(ids))
+        if let fw = focusedWin {
+            let u = frames[fw.id].flatMap { model.profile.display(containing: $0.center)?.uuid } ?? fw.displayUUID
+            focusedDisplayUUID = u
+            if let u, !away.contains(u) { activeWindows[u] = fw }
+        } else {
+            focusedDisplayUUID = model.stage.currentDisplay()
+        }
+        let clickShowsDesktop = SystemWindowSettings.clickWallpaperShowsDesktop
+        for (u, entry) in entries where !away.contains(u) {
             let scene = model.showingScene[u].flatMap { id in model.contexts.first { $0.id == id } }
             let st = model.stage.stage(for: u)
-            // 这块屏的活跃窗口：优先系统当前聚焦的窗口（只要在这块屏上），否则取舞台当前格子的窗口
-            let activeWin: WindowInfo?
-            if let fw = focusedWin, model.profile.display(containing: fw.frame.center)?.uuid == u {
-                activeWin = fw
-            } else if let st, let id = st.slots[st.active] ?? st.windows.first {
-                activeWin = model.window(id) ?? model.system.lastKnown(id)
-            } else {
-                activeWin = nil
-            }
+            let activeWin = activeWindows[u]
             // 读取最新窗口坐标（CG 全局坐标 → 屏幕内左下原点局部坐标）
             var localRect: CGRect?
             if let w = activeWin {
-                let cgFrame = (w.id == focusedID ? w.frame : (model.system.frames(of: [w.id])[w.id] ?? w.frame))
+                let cgFrame = frames[w.id] ?? w.frame
                 if cgFrame.width >= 100 && cgFrame.height >= 80 {
                     let nsGlobal = CGRect(x: cgFrame.minX, y: primaryH - cgFrame.maxY, width: cgFrame.width, height: cgFrame.height)
                     let local = CGRect(x: nsGlobal.minX - entry.screen.frame.minX,
@@ -283,6 +274,7 @@ final class Curtain {
             } else {
                 effective = chosen
             }
+            entry.panel.ignoresMouseEvents = effective == .wallpaper && !clickShowsDesktop
             let colors = AppColorExtractor.colors(for: activeWin?.bundleID ?? scene?.members.first?.bundleID, pid: activeWin?.pid)
             var badge = ""
             if let scene {
@@ -292,29 +284,40 @@ final class Curtain {
                 badge = "🪟 \(w.appName)"
             }
             let stObj = BackdropState(look: effective, primaryColor: colors.primary, secondaryColor: colors.secondary,
-                                      activeWindowRect: localRect, sceneBadge: badge, hint: hint)
-            entry.view.apply(stObj, animated: animated)
-            entry.overlayView.apply(stObj, animated: animated)
+                                      activeWindowRect: localRect, sceneBadge: badge, hint: hint, reduceMotion: reduced)
+            entry.view.apply(stObj, animated: animated && !reduced)
+            entry.overlayView.apply(stObj, animated: animated && !reduced)
+            for panel in [entry.panel, entry.overlayPanel] where !panel.isVisible {
+                panel.orderFrontRegardless()
+                if reduced { panel.alphaValue = 1 }
+                else { NSAnimationContext.runAnimationGroup { $0.duration = 0.3; panel.animator().alphaValue = 1 } }
+            }
 
             let sceneKey = "\(scene?.id ?? "none")|\(effective.rawValue)|\(activeWin?.bundleID ?? "")"
             let changed = lastSceneKey[u] != nil && lastSceneKey[u] != sceneKey
             lastEffectiveLook[u] = effective
             lastSceneKey[u] = sceneKey
-            if changed && effective != .wallpaper && effective != .glass {
-                triggerBurst(on: u, amount: 0.62)
-            }
+            if !stObj.effectsEnabled { energyByDisplay[u] = nil }
+            else if changed { triggerBurst(on: u, amount: 0.62) }
         }
+        return true
     }
 
     func hide(animated: Bool = true) {
+        endPeek(reshow: false)
         decayTimer?.invalidate()
         decayTimer = nil
         energyByDisplay.removeAll()
+        pausedDisplays.removeAll()
         lastEffectiveLook.removeAll()
         lastSceneKey.removeAll()
+        for entry in entries.values {
+            entry.view.pause()
+            entry.overlayView.pause()
+        }
         let oldPanels = entries.values.flatMap { [$0.panel, $0.overlayPanel] }
         entries.removeAll()
-        guard animated else { oldPanels.forEach { $0.orderOut(nil) }; return }
+        guard animated && !reduceMotion else { oldPanels.forEach { $0.orderOut(nil) }; return }
         NSAnimationContext.runAnimationGroup({ $0.duration = 0.24; oldPanels.forEach { $0.animator().alphaValue = 0 } }) {
             oldPanels.forEach { $0.orderOut(nil) }
         }

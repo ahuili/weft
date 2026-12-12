@@ -118,6 +118,25 @@ public struct SceneCombo: Codable, Identifiable, Equatable {
     public var isLinked: Bool { linked == true }
 }
 
+/// 本次舞台会话内的往返记录。临时独享会清掉 showingScene，所以单独保留最后一次正式落位。
+package struct SceneHistory {
+    private var lastFormal: [String: String] = [:]
+    package private(set) var previousSceneByDisplay: [String: String] = [:]
+
+    package init() {}
+
+    package mutating func record(_ scene: WorkContext?, on display: String) {
+        guard let scene, scene.plan?.count == 1, scene.autoSolo != true, scene.id != lastFormal[display] else { return }
+        previousSceneByDisplay[display] = lastFormal[display]
+        lastFormal[display] = scene.id
+    }
+
+    package mutating func prune(keeping ids: Set<String>) {
+        lastFormal = lastFormal.filter { ids.contains($0.value) }
+        previousSceneByDisplay = previousSceneByDisplay.filter { ids.contains($0.value) }
+    }
+}
+
 /// 场景 = 一块屏上的一个版式 + 几个窗口，可以摆到任意一块屏上。
 public enum SceneBook {
     /// 只有明确唤醒整张休眠场景才能绕过自动启动开关。多个格子、多个场景共用一份在途请求。

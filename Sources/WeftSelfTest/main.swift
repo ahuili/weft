@@ -1587,6 +1587,126 @@ do {
     check(!inventory.keeps(41, pid: 41), "P2-2 进程已退出则删除该 PID 的所有缓存")
 }
 
+// MARK: - Batch 3：弹窗、物理屏幕边界、工作区往返与幕布暂停
+
+do {
+    let vis = CGRect(x: 100, y: -200, width: 200, height: 100)
+    let left = CGRect(x: 100, y: -200, width: 100, height: 50)
+    let right = left.offsetBy(dx: 100, dy: 0)
+    func area(_ rects: [CGRect]) -> CGFloat { WindowOcclusion.coveredArea(in: vis, by: rects) }
+    let threshold = vis.width * vis.height * WindowOcclusion.coveredRatio
+    check(area([]) == 0 && area([.zero, vis.offsetBy(dx: 200, dy: 0)]) == 0, "P2-5 空矩形和仅边缘接触不计遮挡")
+    check(area([left]) == 5_000 && area([left]) < threshold, "P2-5 单个前窗挡住 25% 不提示")
+    check(area([left, right]) == 10_000 && area([right, left]) >= threshold, "P2-5 两个前窗各挡 25%，合计 50% 达到 35% 提示线")
+    check(area([left, left, left.insetBy(dx: 5, dy: 5)]) == 5_000, "P2-5 重合与包含关系不重复计数")
+    check(area([left, left.offsetBy(dx: 50, dy: 25)]) == 8_750, "P2-5 x 与 y 均部分重叠的精确并集")
+    check(area([left.offsetBy(dx: -50, dy: -25), right]) == 6_250, "P2-5 负坐标跨屏窗口只计算本屏可见部分")
+    check(area([left, right, vis.insetBy(dx: -10, dy: -10)]) == 20_000, "P2-5 遮挡上限是可见窗口的面积")
+    let half = SnapZones.frame(for: .leftHalf, in: laptop.visible, gap: 10)
+    check(half.width == 741 && !WindowOcclusion.isSmall(half, in: laptop.visible), "P2-5 1512 屏留 10pt 缝的 741pt 半屏不是小窗")
+    check(WindowOcclusion.isSmall(CGRect(x: 0, y: 0, width: 450, height: 700), in: laptop.visible)
+          && WindowOcclusion.isSmall(CGRect(x: 0, y: 0, width: 900, height: 300), in: laptop.visible), "P2-5 窄对话框和矮弹窗仍可提示")
+    check(!WindowOcclusion.isSmall(CGRect(x: 0, y: 0, width: 700, height: 520), in: external.visible), "P2-5 大屏小窗阈值保留保守上限")
+}
+
+do {
+    let lower = laptop.frame
+    let visible = CGRect(x: 0, y: 33, width: 1512, height: 890) // 菜单栏 33，Dock 59
+    let upper = CGRect(x: -524, y: -1440, width: 2560, height: 1440)
+    func edge(_ x: CGFloat, _ y: CGFloat, on screen: CGRect) -> SnapZone? {
+        SnapZones.detect(point: CGPoint(x: x, y: y), in: screen == lower ? visible : upper,
+                         screenFrame: screen, allScreenFrames: [lower, upper])
+    }
+    check(edge(1, 981, on: lower) == .bottomLeft && edge(1511, 981, on: lower) == .bottomRight, "P2-11 Dock 留出 59pt 时物理左下和右下角都有落点")
+    check(SnapZones.detect(point: CGPoint(x: 1, y: 981), in: visible, screenFrame: lower, allScreenFrames: [lower, upper], grid: true) == .bottomLeft,
+          "P2-11 按住 ⌃ 拖出可见区后仍可落在 Dock 预留区的物理角")
+    check(SnapZones.detect(point: visible.center, in: visible, grid: true) == .focus
+          && SnapZones.detect(point: CGPoint(x: 756, y: visible.maxY - 1), in: visible) == nil, "P2-11 不传物理屏时保留原可见区落点")
+    let landed = SnapZones.frame(for: .bottomLeft, in: visible, gap: 10)
+    check(landed.maxY == visible.maxY - 10 && visible.contains(landed), "P2-11 命中物理角后落位保留 Dock 和工作区间距")
+    check(edge(756, 1, on: lower) == nil && edge(756, -1, on: upper) == nil, "P2-11 上下共享接缝两侧均留给跨屏插入")
+    check(edge(1, 1, on: lower) == nil && edge(1500, 40, on: lower) == .rightHalf, "P2-11 接缝端点不吸角，远离接缝后外边仍可分屏")
+    check(edge(756, -1439, on: upper) == .full && edge(756, 981, on: lower) == .focus, "P2-11 最外侧上边铺满，下边居中专注")
+    check(edge(-523, -1, on: upper) == .bottomLeft && edge(2035, -1, on: upper) == .bottomRight, "P2-11 上方宽屏伸出的非共享底角仍可贴合")
+    let side = CGRect(x: 1512, y: 200, width: 1920, height: 1080)
+    func sideEdge(_ x: CGFloat, _ y: CGFloat, on screen: CGRect) -> SnapZone? {
+        SnapZones.detectEdgeZone(point: CGPoint(x: x, y: y), in: screen, screenFrame: screen, allScreenFrames: [lower, side])
+    }
+    check(sideEdge(1511, 500, on: lower) == nil && sideEdge(1513, 500, on: side) == nil, "P2-11 左右拼接的内侧也不误触发")
+    check(sideEdge(1511, 100, on: lower) == .rightHalf, "P2-11 错位拼屏只避让重叠边段")
+}
+
+do {
+    let lower = laptop.uuid, upper = external.uuid
+    func scene(_ id: String, _ w: WindowInfo, _ u: String) -> WorkContext {
+        let m = ContextResolver.member(w)
+        var c = WorkContext(id: id, name: id, emoji: "", color: 0, members: [m])
+        c.plan = [ScenePlacement(displayUUID: u, displayIndex: u == lower ? 0 : 1, spec: StageSpec(.full), members: [m])]
+        return c
+    }
+    let code = scene("代码", ws[0], upper), docs = scene("文档", ws[1], upper)
+    let chat = scene("微信", ws[3], lower), mail = scene("邮件", ws[2], lower)
+    let f = FakeWindows(ws, both)
+    let st = batchStage(f, "previous-per-display")
+    var history = SceneHistory()
+    func show(_ c: WorkContext, _ u: String) {
+        let applied = st.applySlots([(u, StageSpec(.full), [c.members[0].lastWindowID], [:])], switchingScene: true)
+        if applied.contains(u) { history.record(c, on: u) }
+    }
+    show(mail, lower)
+    show(chat, lower)
+    show(code, upper)
+    check(history.previousSceneByDisplay == [lower: mail.id], "往返：各屏首次落位不产生虚假的上一场景")
+    let laptopStage = st.stages[lower], laptopGeneration = st.layoutGeneration[lower]
+    f.failFrame.insert(12)
+    show(docs, upper)
+    check(history.previousSceneByDisplay[upper] == nil && st.stages[upper]?.windows == [11], "往返：失败切换不消费历史")
+    f.failFrame.remove(12)
+    show(docs, upper)
+    show(docs, upper)
+    check(history.previousSceneByDisplay == [upper: code.id, lower: mail.id], "往返：同场景补位不会覆盖两屏各自的上一工作区")
+    var auto = scene("临时", ws[5], upper)
+    auto.autoSolo = true
+    history.record(nil, on: upper)
+    history.record(auto, on: upper)
+    check(history.previousSceneByDisplay[upper] == code.id, "往返：临时独享和自动场景覆盖期间冻结记录")
+    show(docs, upper)
+    check(history.previousSceneByDisplay[upper] == code.id, "往返：临时独享结束恢复原工作区时不改写历史")
+    func toggle() {
+        if let previous = [code, docs].first(where: { $0.id == history.previousSceneByDisplay[upper] }) { show(previous, upper) }
+    }
+    toggle()
+    check(st.stages[upper]?.windows == [11] && history.previousSceneByDisplay[upper] == docs.id, "往返：文档回到代码")
+    toggle()
+    check(st.stages[upper]?.windows == [12] && history.previousSceneByDisplay[upper] == code.id, "往返：再按一次回到文档")
+    check(st.stages[lower] == laptopStage && st.layoutGeneration[lower] == laptopGeneration && history.previousSceneByDisplay[lower] == mail.id,
+          "往返：外接屏来回切换，笔记本的微信布局和历史完全不动")
+    check(!st.canPlaceLocally([11, 21], on: upper, live: f.windows())
+          && !st.canPlaceLocally([11, 31], on: upper, live: f.windows()) && st.canPlaceLocally([11], on: upper, live: f.windows()),
+          "往返：既不借另一屏的台上微信，也不借另一屏的普通窗口")
+    st.waitForScene(code.id, on: upper, members: code.members, switching: true, keepOthers: true)
+    let request = st.pendingScenes[upper]!
+    var moved = f.windows()
+    moved[moved.firstIndex { $0.id == 11 }!].displayUUID = lower
+    check(!st.pendingReady(request, on: upper, ids: [11], live: moved)
+          && st.pendingReady(request, on: upper, ids: [11], live: f.windows()), "往返：异步唤醒后重新核对窗口没有移去另一块屏")
+    history.prune(keeping: [docs.id, chat.id, mail.id])
+    check(history.previousSceneByDisplay == [lower: mail.id], "往返：删除场景后只清除相关历史")
+}
+
+do {
+    let spaces = SystemWindows.spaceSnapshot([
+        ["Display Identifier": "lower", "Current Space": ["ManagedSpaceID": 1, "type": 0]],
+        ["Display Identifier": "upper", "Current Space": ["ManagedSpaceID": 7],
+         "Spaces": [["ManagedSpaceID": 6, "type": 0], ["ManagedSpaceID": 7, "type": 4]]]
+    ], allDisplays: ["upper", "lower"])
+    check(spaces.ids == ["lower": 1, "upper": 7] && spaces.fullscreen == ["upper"], "P2-7 独立 Space 只暂停进入原生全屏的上屏")
+    let shared = SystemWindows.spaceSnapshot([
+        ["Display Identifier": "Main", "Current Space": ["ManagedSpaceID": 9, "type": 4]]
+    ], allDisplays: ["upper", "lower"])
+    check(shared.fullscreen == ["upper", "lower"] && shared.ids.values.allSatisfy { $0 == 9 }, "P2-7 共用 Space 时全屏状态覆盖所有显示器")
+}
+
 print("\n离线测试：\(passes) 通过，\(failures) 失败")
 
 // MARK: - 在线测试：真实模型 + 假窗口（weft-selftest --live [model]）

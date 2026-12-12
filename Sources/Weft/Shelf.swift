@@ -671,9 +671,7 @@ final class ShelfController {
         model.pinStageDisplay(screen)
         state.query = ""
         let ids = (model.pinnedWindows() + model.predicted(8)).map(\.id) + model.stashed.map(\.windowID)
-        model.thumbnails.refresh(ids, maxWidth: 420) { [weak self] new in
-            withAnimation(.easeOut(duration: 0.2)) { self?.model.thumbs.merge(new) { $1 } }
-        }
+        model.refreshThumbnails(ids, maxWidth: 420, animated: true)
         let p = KeyPanel.make(level: .statusBar)
         p.contentView = NSHostingView(rootView: ShelfView(
             model: model, state: state,
@@ -697,7 +695,7 @@ final class ShelfController {
         panel = p
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
             guard let self else { return e }
-            return MainActor.assumeIsolated { self.handleKey(e) }
+            return self.handleKey(e)
         }
         // 快捷键打开的：在别的 App 里点了一下就收起（不跟着鼠标位置收）
         resignObserver = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
@@ -783,9 +781,8 @@ final class ShelfController {
     private func peek(_ w: WindowInfo?, _ r: CGRect) {
         guard let w, let p = panel else { peekPanel?.orderOut(nil); return }
         if model.thumbs[w.id] == nil {
-            model.thumbnails.refresh([w.id], maxWidth: 420) { [weak self] new in
-                guard let self else { return }
-                self.model.thumbs.merge(new) { $1 }
+            model.refreshThumbnails([w.id], maxWidth: 420) { [weak self] in
+                guard let self, self.state.hovered?.id == w.id, self.model.thumbs[w.id] != nil else { return }
                 if self.peekPanel?.isVisible == true { self.peek(w, r) }
             }
         }

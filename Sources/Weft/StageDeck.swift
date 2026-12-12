@@ -116,9 +116,7 @@ final class StageDeck {
         pickState.query = ""
         pickState.index = 0
         reloadCandidates()
-        model.thumbnails.refresh(Array(pickState.all.prefix(12).map(\.id)), maxWidth: 360) { [weak self] new in
-            self?.model.thumbs.merge(new) { $1 }
-        }
+        model.refreshThumbnails(pickState.all.prefix(12).map(\.id), maxWidth: 360)
         let p = pickPanel ?? KeyPanel.make(level: .floating)
         p.contentView = NSHostingView(rootView: SlotPickerView(model: model, state: pickState,
                                                                pick: { [weak self] w in self?.assign(w) },
@@ -477,9 +475,7 @@ final class StageDeck {
         guard let w = wheel, let f = model.stage.baseSlotFrames(w.target.display).dropFirst(w.target.slot).first else { return }
         fanState.ring = w.ring
         fanState.index = 0
-        model.thumbnails.refresh(w.ring.map(\.id), maxWidth: 700) { [weak self] new in
-            self?.model.thumbs.merge(new) { $1 }
-        }
+        model.refreshThumbnails(w.ring.map(\.id), maxWidth: 700)
         let p = fan ?? {
             let p = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
             p.level = .popUpMenu

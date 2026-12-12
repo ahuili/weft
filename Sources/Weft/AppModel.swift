@@ -26,7 +26,8 @@ final class AppModel: ObservableObject {
     let thumbnails = ThumbnailService()
 
     @Published var windows: [WindowInfo] = [] { didSet { sceneAssignCache = nil } }
-    @Published var thumbs: [UInt32: NSImage] = [:]
+    /// 所有面板直接读同一份有上限的缓存，淘汰后不再由另一份 UI 字典持有图片。
+    var thumbs: [UInt32: NSImage] { thumbnails.cache }
     @Published var predictions: [UInt32: Double] = [:]
     @Published var contexts: [WorkContext] = [] {
         didSet {
@@ -59,9 +60,16 @@ final class AppModel: ObservableObject {
     /// 每块屏现在摆着哪个场景（屏幕 → 场景 id）。这块屏上的调整会自动存进这个场景
     @Published var showingScene: [String: String] = [:] {
         didSet {
-            if oldValue != showingScene { sceneAssignCache = nil; stage.clearHistory() }
+            if oldValue != showingScene {
+                sceneAssignCache = nil
+                stage.clearHistory()
+                for (u, id) in showingScene where oldValue[u] != id {
+                    sceneHistory.record(contexts.first { $0.id == id }, on: u)
+                }
+            }
         }
     }
+    var sceneHistory = SceneHistory()
     /// 每个位置（笔记本 / 扩展屏1…）上次摆的属于它自己的场景：屏插回来 / 换了显示器时照这个摆回去
     var roleShowing: [String: String] = [:]
     /// 上次看到的「位置 → 显示器」
@@ -252,6 +260,13 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func refreshThumbnails(_ ids: [UInt32], maxWidth: CGFloat = 520, animated: Bool = false, done: (() -> Void)? = nil) {
+        thumbnails.refresh(ids, maxWidth: maxWidth) { [weak self] in
+            withAnimation(animated ? .easeOut(duration: 0.2) : nil) { self?.objectWillChange.send() }
+            done?()
+        }
+    }
+
     /// 场景卡片的缩略图：后台每 10 秒更新最旧的 4 张（超过 1 分钟没更新的），
     /// 以前手势调出卡片时只补没有的，截图会一直停在几小时前，看着像出错了
     func freshenThumbs() {
@@ -260,7 +275,7 @@ final class AppModel: ObservableObject {
         guard !idle else { return }   // 人不在就不截
         let want = thumbnails.stalest(sceneWindowIDs, olderThan: 60, limit: 4)
         guard !want.isEmpty else { return }
-        thumbnails.refresh(want, maxWidth: 520) { [weak self] new in self?.thumbs.merge(new) { $1 } }
+        refreshThumbnails(want)
     }
 
     func shutdown() {
@@ -360,14 +375,10 @@ final class AppModel: ObservableObject {
         predictions = habits.predict(windows)
         labels = WindowLabeler.labels(windows.map(displayable), profile: profile)
         thumbnails.prune(keep: Set(windows.map(\.id)))
-        thumbs = thumbnails.cache
         if captureThumbs {
             // 后台窗口在屏幕外也能截到
             let target = ids ?? windows.filter { !$0.isMinimized }.map(\.id)
-            thumbnails.refresh(target) { [weak self] new in
-                guard let self else { return }
-                withAnimation(.easeOut(duration: 0.2)) { self.thumbs.merge(new) { $1 } }
-            }
+            refreshThumbnails(target, animated: true)
         }
     }
 
@@ -562,15 +573,16 @@ final class AppModel: ObservableObject {
     func slotTarget(_ n: Int) -> SlotTarget { slots.resolve(n, windows: windows) }
 
     /// 放到指定位置：舞台模式下是槽位（0 主位 / 1 副位），否则是左右半屏
-    func place(_ w: WindowInfo, slot: Int) {
+    func place(_ w: WindowInfo, slot: Int, on display: String? = nil) {
         if stageActive {
-            let u = stage.currentDisplay()
+            guard let u = display ?? stage.currentDisplay(), system.profile().display(uuid: u) != nil,
+                  !stage.awayDisplays().contains(u) else { return }
             if slot >= 1, (stage.stage(for: u)?.spec.layout.slots ?? 1) < 2 { stage.setSpec(StageSpec(.split), display: u); stage.defaultSpec = StageSpec(.split) }
             stage.present(w, on: u, slot: slot)
             stageChanged()
             syncScenes()
         } else {
-            snap(w, slot == 0 ? .leftHalf : .rightHalf)
+            snap(w, slot == 0 ? .leftHalf : .rightHalf, on: display)
         }
     }
 
@@ -584,7 +596,7 @@ final class AppModel: ObservableObject {
         guard let id = habits.currentWindowID ?? system.focusedWindowID() else { return }
         if window(id) == nil { refresh(captureThumbs: false) }
         guard let w = window(id) else { return }
-        thumbnails.refresh([id]) { [weak self] new in self?.thumbs.merge(new) { $1 } }
+        refreshThumbnails([id])
         if stageActive && stage.isOnStage(id) { stage.dismiss(id); stageChanged() }
         stash.stash(w)
         stashed = stash.entries
@@ -600,9 +612,9 @@ final class AppModel: ObservableObject {
         saveContexts()
     }
 
-    func snap(_ w: WindowInfo, _ region: Region) {
+    func snap(_ w: WindowInfo, _ region: Region, on display: String? = nil) {
         let current = system.profile()
-        let uuid = displayable(w).displayUUID ?? current.main?.uuid
+        let uuid = display ?? displayable(w).displayUUID ?? current.main?.uuid
         guard let d = current.display(uuid: uuid) else { return }
         engine.undo.push("分屏", windows: windows)
         if stageActive {
@@ -829,6 +841,8 @@ final class AppModel: ObservableObject {
     var onDragSnapUpdate: ((WindowInfo, CGPoint, NSEvent.ModifierFlags) -> Bool)?
     var onDragSnapFinish: ((WindowInfo) -> Bool)?
     var onDragSnapCancel: (() -> Void)?
+    var onWindowDragChanged: (Bool) -> Void = { _ in }
+    private var draggingWindow = false
     private var dragWin: WindowInfo?
     private var dragFrom: (frame: CGRect, display: String?, screens: Set<String>)?
     private enum DragTarget: Equatable {
@@ -970,6 +984,7 @@ final class AppModel: ObservableObject {
         clearDragTarget()
         dragWin = nil; dragFrom = nil
         dragTimer?.invalidate(); dragTimer = nil
+        if draggingWindow { draggingWindow = false; onWindowDragChanged(false) }
     }
 
     private func dragMoved() {
@@ -978,6 +993,7 @@ final class AppModel: ObservableObject {
               abs(f.width - from.frame.width) < 4, let p = CGEvent(source: nil)?.location,
               let d = profile.displays.first(where: { $0.frame.contains(p) }),
               !stage.awayDisplays().contains(d.uuid) else { clearDragTarget(); return }
+        if !draggingWindow { draggingWindow = true; onWindowDragChanged(true) }
         let mods = NSEvent.modifierFlags
         if mods.contains(.shift), let (u, i) = stage.slotHit(p), let top = stage.stage(for: u)?.slots[i], top != w.id,
            stage.canStack(display: u, slot: i), let base = stage.baseSlotFrames(u).dropFirst(i).first {
@@ -1084,6 +1100,7 @@ final class AppModel: ObservableObject {
         for id in Set(showingScene.values) { dropIfBlank(id) }
         handMoved.removeAll(); pendingLeft.removeAll()
         showingScene.removeAll()
+        sceneHistory = SceneHistory()
         saveContexts()
         stashed = stash.entries
         stageChanged()
@@ -1268,6 +1285,9 @@ final class AppModel: ObservableObject {
         db.pinned = pinned
         // 组合里引用的场景被删了：那一块去掉，剩不到两块的组合也去掉
         let ids = Set(contexts.map(\.id))
+        sceneHistory.prune(keeping: ids)
+        // 原地编辑把自动场景转成了正式场景，屏上的 ID 没变，仍应从此刻起参与往返。
+        for (u, id) in showingScene { sceneHistory.record(contexts.first { $0.id == id }, on: u) }
         combos = combos.compactMap { c in
             var c = c
             c.parts.removeAll { !ids.contains($0.sceneID) }

@@ -155,27 +155,56 @@ public enum SnapZones {
         }
     }
 
+    /// ⌃ 网格按可见区划分。落在菜单栏或 Dock 预留区时仍可使用物理边角。
+    public static func detect(point p: CGPoint, in visible: CGRect, screenFrame: CGRect? = nil,
+                              allScreenFrames: [CGRect] = [], grid: Bool = false) -> SnapZone? {
+        if grid, let zone = detectGridZone(point: p, in: visible) { return zone }
+        return detectEdgeZone(point: p, in: visible, screenFrame: screenFrame, allScreenFrames: allScreenFrames)
+    }
+
     /// 普通拖窗靠边缘/角落触发落点（Rectangle / Tangrid 风格）：
     /// - 四角（距离角落 <= corner）：四分之一
     /// - 左/右边（距离边 <= edge）：左/右半屏
-    /// - 顶边（距离顶边 <= topEdge）：铺满全屏
-    public static func detectEdgeZone(point p: CGPoint, in visible: CGRect, edge: CGFloat = 24, corner: CGFloat = 68, topEdge: CGFloat = 18) -> SnapZone? {
-        guard visible.insetBy(dx: -40, dy: -40).contains(p) else { return nil }
-        let dLeft = p.x - visible.minX
-        let dRight = visible.maxX - p.x
-        let dTop = p.y - visible.minY
-        let dBottom = visible.maxY - p.y
+    /// - 顶边铺满，底边居中专注。命中用物理边界，落位仍由 frame(for:in:gap:) 使用可见区。
+    public static func detectEdgeZone(point p: CGPoint, in visible: CGRect, screenFrame: CGRect? = nil,
+                                      allScreenFrames: [CGRect] = [], edge: CGFloat = 24,
+                                      corner: CGFloat = 68, topEdge: CGFloat = 18) -> SnapZone? {
+        let screen = screenFrame ?? visible
+        guard !screen.isEmpty else { return nil }
+        if screenFrame != nil {
+            guard (screen.minX...screen.maxX).contains(p.x), (screen.minY...screen.maxY).contains(p.y) else { return nil }
+        } else if !visible.insetBy(dx: -40, dy: -40).contains(p) { return nil }
+        let dLeft = p.x - screen.minX
+        let dRight = screen.maxX - p.x
+        let dTop = p.y - screen.minY
+        let dBottom = screen.maxY - p.y
+
+        // 只避让与另一块屏实际重叠的那段接缝。宽屏伸出来的两侧仍保留外角落点。
+        var sharedLeft = false, sharedRight = false, sharedTop = false, sharedBottom = false
+        for other in allScreenFrames where other != screen {
+            if p.x >= other.minX && p.x < other.maxX {
+                if abs(other.maxY - screen.minY) < 0.5 { sharedTop = true }
+                if abs(other.minY - screen.maxY) < 0.5 { sharedBottom = true }
+            }
+            if p.y >= other.minY && p.y < other.maxY {
+                if abs(other.maxX - screen.minX) < 0.5 { sharedLeft = true }
+                if abs(other.minX - screen.maxX) < 0.5 { sharedRight = true }
+            }
+        }
+        if (sharedTop && dTop <= topEdge) || (sharedBottom && dBottom <= topEdge)
+            || (sharedLeft && dLeft <= edge) || (sharedRight && dRight <= edge) { return nil }
 
         // 先判四角
-        if dLeft <= corner && dTop <= corner { return .topLeft }
-        if dRight <= corner && dTop <= corner { return .topRight }
-        if dLeft <= corner && dBottom <= corner { return .bottomLeft }
-        if dRight <= corner && dBottom <= corner { return .bottomRight }
+        if !sharedLeft && !sharedTop && dLeft <= corner && dTop <= corner { return .topLeft }
+        if !sharedRight && !sharedTop && dRight <= corner && dTop <= corner { return .topRight }
+        if !sharedLeft && !sharedBottom && dLeft <= corner && dBottom <= corner { return .bottomLeft }
+        if !sharedRight && !sharedBottom && dRight <= corner && dBottom <= corner { return .bottomRight }
 
-        // 再判三边
+        // 再判外边
         if dLeft <= edge { return .leftHalf }
         if dRight <= edge { return .rightHalf }
         if dTop <= topEdge { return .full }
+        if screenFrame != nil && dBottom <= topEdge { return .focus }
         return nil
     }
 

@@ -53,6 +53,8 @@ final class SceneSwitcher {
     /// 打开场景工作台（编辑 / 新建）
     var openStudio: (String?, Bool) -> Void = { _, _ in }
     private var panel: KeyPanel?
+    private var panelGeneration = 0
+    private var presented = false
     private var keyMon: Any?
     private var scrollMon: Any?
     private var clickMon: Any?
@@ -60,7 +62,7 @@ final class SceneSwitcher {
 
     init(model: AppModel) { self.model = model }
 
-    var isVisible: Bool { panel?.isVisible ?? false }
+    var isVisible: Bool { presented && panel?.isVisible == true }
 
     /// 快捷键：没开就打开；开着就往后挪一个（连按着选）
     func toggleOrNext() { if isVisible { move(1) } else { show() } }
@@ -72,9 +74,7 @@ final class SceneSwitcher {
         // 已经摆在另一块屏上的不列：点它只会把窗口从那块屏抢过来
         let mine = model.switcherScenes(for: state.display).filter { !model.isBlank($0.id) && !model.sceneElsewhere($0, from: state.display) }
         // 只列当前有可用窗口（或 App 正在运行但被原生隐藏，如微信 4.x）的场景；真正退出的休眠场景默认折叠
-        let active = mine.filter { c in
-            !model.sceneDormant(c) && (model.sceneSlots(c).contains { $0.window?.axAvailable == true } || model.sceneHasHiddenRunningApp(c))
-        }
+        let active = mine.filter(model.sceneReadyForSwitch)
         let dormant = mine.filter { c in !active.contains { $0.id == c.id } }
         state.dormantCount = dormant.count
         if state.hud {
@@ -182,7 +182,7 @@ final class SceneSwitcher {
         nextDisplay()
     }
 
-    /// 松开 ⌃ / 抬手：摆出选中的场景（就是这块屏现在这个的话，什么都不做）。
+    /// 松开 ⌃ / 抬手：摆出选中的场景，再次选中当前工作区则回到上一个。
     /// ⌃ 只是按了一下、没挪：卡片留着，变成普通的场景切换器（方向键 / Tab / 回车 / Esc，点别处也会关）
     func commitPeek() {
         guard isVisible, state.hud else { return }
@@ -192,22 +192,19 @@ final class SceneSwitcher {
             panel?.makeKeyAndOrderFront(nil)
             return
         }
-        if case .scene(let c) = state.selected, model.sceneShowing(c) == state.display, model.wakingScene[state.display] == nil { hide(); return }
         apply()
     }
 
     func cancelPeek() { if isVisible && state.hud { hide() } }
 
     private func present(key: Bool) {
+        panelGeneration &+= 1
+        presented = true
         // 手势调出来的：没有的补上，再顺带更新几张最旧的（一次截几十个窗口会让滑动卡一下）。
         // 平时后台也在轮流更新（AppModel.freshenThumbs），卡片上的截图不会一直停在很久以前
         let ids = model.sceneWindowIDs
         let want = state.hud ? Array(Set(ids.filter { model.thumbs[$0] == nil } + model.thumbnails.stalest(ids, olderThan: 60, limit: 6))) : ids
-        model.thumbnails.refresh(want, maxWidth: 520) { [weak self] new in
-            guard let self else { return }
-            if self.state.hud { self.model.thumbs.merge(new) { $1 } }
-            else { withAnimation(.easeOut(duration: 0.25)) { self.model.thumbs.merge(new) { $1 } } }
-        }
+        model.refreshThumbnails(want, animated: !state.hud)
         let p = panel ?? KeyPanel.make(level: .popUpMenu)
         // 界面只建一次，之后靠 state 驱动（以前每次浮出都重建整排卡片，要 70~150ms）
         if p.contentView is FirstClickHostingView<SceneSwitcherView> { panel = p; place() } else {
@@ -247,17 +244,25 @@ final class SceneSwitcher {
     }
 
     func hide() {
+        guard presented else { return }
+        presented = false
         for m in [keyMon, scrollMon, clickMon].compactMap({ $0 }) { NSEvent.removeMonitor(m) }
         keyMon = nil; scrollMon = nil; clickMon = nil
         guard let p = panel, p.isVisible else { return }
-        NSAnimationContext.runAnimationGroup({ $0.duration = 0.14; p.animator().alphaValue = 0 }) { p.orderOut(nil) }
+        let generation = panelGeneration
+        NSAnimationContext.runAnimationGroup({ $0.duration = 0.14; p.animator().alphaValue = 0 }) { [weak self, weak p] in
+            Task { @MainActor in
+                guard self?.panelGeneration == generation else { return }
+                p?.orderOut(nil)
+            }
+        }
     }
 
     private func installMonitors() {
         if keyMon == nil {
             keyMon = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
                 guard let self, self.isVisible else { return e }
-                return MainActor.assumeIsolated { self.handleKey(e) }
+                return self.handleKey(e)
             }
         }
         if scrollMon == nil {
@@ -324,7 +329,11 @@ final class SceneSwitcher {
         case .scene(let c):
             let wake = !state.hud && state.showDormant && model.sceneDormant(c)
             hide()
-            model.switchScene(c, on: u, wakeDormant: wake)
+            if model.showingScene[u] == c.id, model.wakingScene[u] == nil {
+                model.togglePreviousScene(on: u)
+            } else {
+                model.switchScene(c, on: u, wakeDormant: wake)
+            }
         case .combo(let c):
             hide()
             model.applyCombo(c)

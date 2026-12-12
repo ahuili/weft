@@ -58,7 +58,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.bindTriggers(); self.shelf.rebuildTriggers()
             // 幕布：开关、样子在设置里一改就生效
             if self.model.stageActive {
-                if self.model.settings.stageCurtain != self.curtain.isShown { self.stageChanged(true) }
+                if self.model.settings.stageCurtain != (self.curtain.isShown || self.curtain.peeking) { self.stageChanged(true) }
                 else { self.curtain.restyle(self.model.settings.curtainLook) }
             }
         }
@@ -83,19 +83,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         model.onDropPreview = { [weak self] f, label in
             if let f { self?.deck.showDropPreview(f, label: label) } else { self?.deck.hideDropPreview() }
         }
+        model.onWindowDragChanged = { [weak self] dragging in self?.curtain.setDragging(dragging) }
         model.onDragSnapUpdate = { [weak self] w, p, mods in
-            self?.curtain.setDragging(true)
-            return self?.snap.updateDrag(window: w, cursor: p, modifiers: mods) ?? false
+            self?.snap.updateDrag(window: w, cursor: p, modifiers: mods) ?? false
         }
-        model.onDragSnapFinish = { [weak self] w in
-            let res = self?.snap.finishDrag(window: w) ?? false
-            self?.curtain.setDragging(false)
-            return res
-        }
-        model.onDragSnapCancel = { [weak self] in
-            self?.snap.hidePreview()
-            self?.curtain.setDragging(false)
-        }
+        model.onDragSnapFinish = { [weak self] w in self?.snap.finishDrag(window: w) ?? false }
+        model.onDragSnapCancel = { [weak self] in self?.snap.hidePreview() }
         model.onOfferPlacement = { [weak self] o in self?.altCard.hide(); self?.chooser.show(o) }
         model.onOfferScenes = { [weak self] w, alts, u in self?.chooser.hide(keep: false); self?.altCard.show(w, alts, on: u) }
         model.onHideHub = { [weak self] in self?.hub.hide(); self?.shelf.hide() }
@@ -149,7 +142,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             Toast.dismiss()
             self.covered.dismissHints()
             self.model.thumbnails.invalidate()
-            self.model.thumbs = [:]
             self.model.system.willSetFrame = DemoMode.on ? { [weak self] id, f in
                 guard Thread.isMainThread else { return }
                 MainActor.assumeIsolated { self?.demo.willMove(id, to: f) }
@@ -174,7 +166,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         if !model.settings.setupDone || !Permissions.accessibility {
             setup.show(wizard: true, page: model.settings.setupDone ? .permissions : .welcome)
-        } else {
+        } else if TriggerCenter.shared.failures.isEmpty {
             Toast.show("Weft 已就绪 · \(model.settings.hubTrigger.display) 打开总控")
         }
         if let show = ProcessInfo.processInfo.environment["WEFT_DEBUG_SHOW"] {
@@ -227,14 +219,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func bindTriggers() {
         let s = model.settings
-        TriggerCenter.shared.applyUtilities(
-            rescuePopups: { [weak self] in
-                guard let self else { return }
-                _ = self.covered.bringAllCovered(preferDisplay: self.scenes.mouseDisplay())
-            },
-            toggleTempFloat: { [weak self] in self?.model.toggleTempFloatFocused() },
-            snap: { [weak self] dir in self?.snap.snapFocused(dir) },
-            throwDisplay: { [weak self] in self?.snap.throwFocusedToNextDisplay() })
         TriggerCenter.shared.applySlots(s.slotModifier,
             jump: { [weak self] n in self?.model.jumpSlot(n) },
             pin: { [weak self] n in
@@ -242,7 +226,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 // 总控开着时钉选中的那个窗口，否则钉当前窗口
                 if self.hub.isVisible, let w = self.hub.selectedWindow { self.model.pinSlot(n, window: w) } else { self.model.pinSlot(n) }
             })
-        let fails = TriggerCenter.shared.apply(
+        var fails = TriggerCenter.shared.apply(
             hub: s.hubTrigger, stage: s.stageTrigger, quickSwitch: s.quickSwitch, shelf: s.shelfTrigger, scene: s.sceneTrigger,
             onHub: { [weak self] in
                 guard let self, !self.quick.isVisible else { return }
@@ -260,7 +244,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.scenes.toggleOrNext()
             },
             onQuick: { [weak self] d, hold in self?.quick.step(d, hold: hold) })
-        if !fails.isEmpty { Toast.show("\(fails.joined(separator: "、")) 被其他 App 占用了，可以在设置里换一个", seconds: 4) }
+        fails += TriggerCenter.shared.applyUtilities(
+            rescuePopups: { [weak self] in self?.rescuePopups() },
+            toggleTempFloat: { [weak self] in self?.model.toggleTempFloatFocused() },
+            snap: { [weak self] dir in self?.snap.snapFocused(dir) },
+            throwDisplay: { [weak self] in self?.snap.throwFocusedToNextDisplay() },
+            previousScene: { [weak self] in self?.previousScene() })
+        if !fails.isEmpty {
+            let message = "快捷键注册失败，可能已被占用 · " + fails.joined(separator: "、")
+            NSLog("[Weft] %@", message)
+            Toast.show(message, seconds: 4)
+        }
     }
 
     /// 舞台快捷键：没开 → 进入并弹出版式盘；开着 → 弹出版式盘；版式盘开着时再按 → 退出舞台
@@ -304,7 +298,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             curtain.show()
         } else {
             curtain.hide()
-            curtain.endPeekQuietly()
         }
         statusItem.button?.image = WeftGlyph.menuBar(stage: on)
     }
@@ -696,6 +689,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: 显示器
 
     func watchDisplays() {
+        let refreshCurtain: @Sendable (Notification) -> Void = { [weak self] _ in
+            MainActor.assumeIsolated { self?.curtain.refreshReactive(animated: false) }
+        }
+        let workspace = NSWorkspace.shared.notificationCenter
+        workspace.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main, using: refreshCurtain)
+        workspace.addObserver(forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main, using: refreshCurtain)
+        NotificationCenter.default.addObserver(forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: .main, using: refreshCurtain)
         let trigger: @Sendable (Notification) -> Void = { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
@@ -804,6 +804,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         _ = add("🔎 命令栏（\(s.hubTrigger == .off ? s.stageTrigger.display : s.hubTrigger.display)）", #selector(openHub))
         _ = add("🎬 场景切换（⌃← / ⌃→）…", #selector(openScenes))
+        if model.stageActive { _ = add("↩︎ 回到上个工作区（⌃⌥Tab）", #selector(previousScene)) }
         _ = add("🧩 场景工作台（管理固定场景）…", #selector(openStudio))
         menu.addItem(.separator())
         // 随手排版子菜单（⌃⌥ 家族）
@@ -879,6 +880,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func toggleStage() { model.toggleStage() }
     @objc func openStudio() { studio.show() }
     @objc func openScenes() { DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { self.scenes.show() } }
+    @objc func previousScene() {
+        let target = hub.isVisible ? hub.state.display : scenes.mouseDisplay() ?? model.stage.currentDisplay()
+        hub.hide()
+        scenes.hide()
+        model.togglePreviousScene(on: target)
+    }
     @objc func toggleAutoRestore() { model.engine.autoRestore.toggle() }
     @objc func openCheatSheet() { DispatchQueue.main.async { self.hub.hide(); self.cheat.show() } }
     @objc func openSettings() { setup.show(wizard: false) }

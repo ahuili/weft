@@ -208,7 +208,8 @@ final class QuickSwitchController {
         }
         let here = model.showingScene[u].flatMap { id in model.contexts.first { $0.id == id } }.flatMap { model.isBlank($0.id) ? nil : $0 }
         let scenes = model.switcherScenes(for: u).filter { c in
-            c.id != here?.id && !model.isBlank(c.id) && model.showingOn(c.id) == nil && !model.sceneElsewhere(c, from: u) && model.sceneSlots(c).contains { $0.window?.axAvailable == true }
+            c.id != here?.id && !model.isBlank(c.id) && model.showingOn(c.id) == nil
+                && !model.sceneElsewhere(c, from: u) && model.sceneReadyForSwitch(c)
         }.sorted { (model.sceneUsedAt[$0.id] ?? .distantPast) > (model.sceneUsedAt[$1.id] ?? .distantPast) }
         guard !under.isEmpty || !scenes.isEmpty else { return [] }
         var out: [FlowItem] = []
@@ -229,7 +230,7 @@ final class QuickSwitchController {
         flow.index = isCurrent(items[0]) ? 1 : 0
         var ids = items.compactMap { it -> UInt32? in if case .window(let w, _) = it { return w.id }; return nil }
         ids += model.sceneWindowIDs.filter { model.thumbs[$0] == nil }
-        model.thumbnails.refresh(ids, maxWidth: 700) { [weak self] new in self?.model.thumbs.merge(new) { $1 } }
+        model.refreshThumbnails(ids, maxWidth: 700)
         let p = KeyPanel.make(level: .popUpMenu)
         p.contentView = NSHostingView(rootView: FlowView(model: model, state: flow))
         panel = p
@@ -286,9 +287,7 @@ final class QuickSwitchController {
         model.refresh(captureThumbs: false)
         all = model.mruOrder()
         guard all.count > 0 else { Toast.show("没有可切换的窗口"); return }
-        model.thumbnails.refresh(Array(all.prefix(12).map(\.id)), maxWidth: 400) { [weak self] new in
-            self?.model.thumbs.merge(new) { $1 }
-        }
+        model.refreshThumbnails(all.prefix(12).map(\.id), maxWidth: 400)
         layout(all.count > 1 ? 1 : 0)
         let p = KeyPanel.make(level: .popUpMenu)
         p.contentView = NSHostingView(rootView: QuickSwitchView(model: model, state: state))

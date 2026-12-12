@@ -35,9 +35,7 @@ final class SceneStudio {
         if state.previewDisplay.flatMap({ model.profile.display(uuid: $0) }) == nil {
             state.previewDisplay = model.stage.currentDisplay() ?? model.profile.main?.uuid
         }
-        model.thumbnails.refresh(model.windows.map(\.id), maxWidth: 360) { [weak self] new in
-            withAnimation(.easeOut(duration: 0.2)) { self?.model.thumbs.merge(new) { $1 } }
-        }
+        model.refreshThumbnails(model.windows.map(\.id), maxWidth: 360, animated: true)
         if window == nil {
             let w = NSWindow(contentRect: .zero, styleMask: [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView],
                              backing: .buffered, defer: false)

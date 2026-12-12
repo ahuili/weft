@@ -97,6 +97,8 @@ final class HubState: ObservableObject {
         a.append(BarAction(id: "blank", title: "空桌面", detail: "这块屏清空（现在的场景原样留着），马上挑一个窗口放进来", symbol: "macwindow.badge.plus", key: "⌘N",
                            keywords: "new desk blank empty kong xinjian 新建 新场景 空 桌面") { m.newDesk(on: u.isEmpty ? nil : u) })
         if m.stageActive {
+            a.append(BarAction(id: "previous", title: "↩︎ 回到上个工作区", detail: "只切换这块屏，再按一次切回来", symbol: "arrow.uturn.backward", key: "⌃⌥Tab",
+                               keywords: "back previous workspace shangge 上一个 场景 往返") { m.togglePreviousScene(on: u) })
             a.append(BarAction(id: "rescue", title: "弹出被挡住的小窗口", detail: "把被工作区窗口压在后面的对话框、弹窗一键提到最前面", symbol: "macwindow.on.rectangle", key: "⌃⌥↑",
                                keywords: "popup dialog covered tanchuang xiaochuang 弹窗 小窗 挡住 弹出") { post("WeftRescuePopups") })
             a.append(BarAction(id: "temp-float", title: "当前 App 临时浮在上面 / 取消", detail: "动态开关：这会儿切场景不藏它，不需要时再按 ⌃⌥F 取消（不写死）", symbol: "pin", key: "⌃⌥F",
@@ -182,6 +184,9 @@ struct HubView: View {
                 if model.stageActive {
                     Text("🎭 舞台").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
                         .padding(.horizontal, 8).padding(.vertical, 3).background(Capsule().fill(Color.purple.opacity(0.25)))
+                } else if let d = model.profile.display(uuid: state.display) {
+                    Label("控制屏 · \(d.name)", systemImage: "display")
+                        .font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
             .padding(.horizontal, 18).padding(.vertical, 14)
@@ -249,14 +254,19 @@ struct HubView: View {
     var workspaceStatusStrip: some View {
         HStack(spacing: 8) {
             ForEach(model.profile.displays, id: \.uuid) { d in
+                let target = d.uuid == state.display
                 let roleName = model.role(of: d.uuid).map(DisplayProfile.roleName) ?? String(d.name.prefix(6))
                 let scName = model.showingScene[d.uuid].flatMap { id in model.contexts.first { $0.id == id } }.map { "\($0.emoji) \($0.name)" } ?? "临时专注"
                 HStack(spacing: 4) {
-                    Text(roleName).font(.system(size: 10, weight: .bold)).foregroundStyle(.secondary)
+                    Text(target ? "控制屏 · \(d.name)" : roleName)
+                        .font(.system(size: 10, weight: .bold)).lineLimit(1)
+                        .foregroundStyle(target ? Color.primary : Color.secondary).layoutPriority(1)
                     Text(scName).font(.system(size: 10.5, weight: .semibold)).lineLimit(1)
                 }
                 .padding(.horizontal, 8).padding(.vertical, 3)
-                .background(Capsule().fill(Color.white.opacity(0.08)))
+                .background(Capsule().fill(target ? Color.accentColor.opacity(0.35) : Color.white.opacity(0.08)))
+                .layoutPriority(target ? 1 : 0)
+                .help("\(roleName) · \(d.name) · \(scName)")
             }
             if !model.tempFloatingApps.isEmpty {
                 ForEach(model.tempFloatingApps.prefix(3), id: \.self) { bid in
@@ -414,10 +424,10 @@ final class HubController: NSObject, NSWindowDelegate {
     func show(arrange: Bool = false) {
         guard let screen = mouseScreen() else { return }
         if isVisible { if arrange { model.arrange() }; return }
-        model.pinStageDisplay(screen)
         model.arrangeVisible = false
         model.tidyVisible = false
         model.refresh()
+        model.pinStageDisplay(screen)
         state.display = model.stage.currentDisplay() ?? model.profile.main?.uuid ?? ""
         state.close = { [weak self] in self?.hide() }
         state.query = ""
@@ -487,11 +497,13 @@ final class HubController: NSObject, NSWindowDelegate {
             if overlay { return e }
             if let it = state.selectedItem { run(it) }
             return nil
-        case kVK_LeftArrow:
-            if cmd, let w = selectedWindow { hide(); model.place(w, slot: 0); return nil }
-            return e
-        case kVK_RightArrow:
-            if cmd, let w = selectedWindow { hide(); model.place(w, slot: 1); return nil }
+        case kVK_LeftArrow, kVK_RightArrow:
+            if cmd, !overlay, let w = selectedWindow {
+                let u = state.display
+                hide()
+                model.place(w, slot: Int(e.keyCode) == kVK_LeftArrow ? 0 : 1, on: u)
+                return nil
+            }
             return e
         case kVK_UpArrow: if overlay { return e }; state.move(-1); return nil
         case kVK_DownArrow: if overlay { return e }; state.move(1); return nil

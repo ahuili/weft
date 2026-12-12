@@ -108,6 +108,11 @@ extension AppModel {
         }
     }
 
+    /// 两种快捷切换器都能唤醒原生隐藏后 AX 列表暂时为空的 App。
+    func sceneReadyForSwitch(_ c: WorkContext) -> Bool {
+        sceneSlots(c).contains { $0.window?.axAvailable == true } || sceneHasHiddenRunningApp(c)
+    }
+
     /// 场景里的窗口一个都没开着（App 退了 / 窗口全关了，且没有隐藏中的运行 App）：切换器里不列，场景工作台里还在
     func sceneDormant(_ c: WorkContext) -> Bool {
         if sceneHasHiddenRunningApp(c) { return false }
@@ -196,6 +201,20 @@ extension AppModel {
         let name = profile.displays.count > 1 ? (profile.display(uuid: u).map { $0.isBuiltin ? " → 笔记本" : " → \($0.name.prefix(10))" } ?? "") : ""
         if !quiet { Toast.show("\(c.emoji) \(c.name)\(name)" + (away > 0 ? " · \(away) 个窗口在别的桌面上没摆" : ""), seconds: 1.4) }
         return true
+    }
+
+    /// 往返只切目标屏，不展开绑定组，也不从另一块屏借窗口。成功落位才会交换历史。
+    @discardableResult
+    func togglePreviousScene(on displayUUID: String? = nil) -> Bool {
+        guard stageActive, let u = displayUUID ?? stage.currentDisplay(), profile.display(uuid: u) != nil,
+              !stage.awayDisplays().contains(u),
+              let id = sceneHistory.previousSceneByDisplay[u], id != showingScene[u],
+              let c = switcherScenes(for: u).first(where: { $0.id == id && $0.autoSolo != true }),
+              showingOn(id) == nil, !wakingScene.contains(where: { $0.key != u && $0.value == id }) else {
+            Toast.show("这块屏暂时没有可返回的工作区", seconds: 1.4)
+            return false
+        }
+        return applyScene(c, on: u, keepOthers: true)
     }
 
     /// 摆出一个组合：每个场景回到上次那块屏；屏不够就只摆能摆的
@@ -385,20 +404,21 @@ extension AppModel {
         var ready: [(WorkContext, String)] = []
         for (c, u) in pairs where targets.contains(u) && profile.display(uuid: u) != nil {
             if let pending = stage.pendingScenes[u], pending.switching, pending.sceneID == c.id,
-               pending.members == sceneMembers(c), pending.until > Date() { continue }
-            stage.cancelSelection(on: u, keepingTemp: restoringTemp)
+               (!keepOthers || pending.keepOthers), pending.members == sceneMembers(c), pending.until > Date() { continue }
             if let other = showingOn(c.id), !targets.contains(other) { continue }
-            if restoringTemp && !stage.canRestore(sceneWindowSet(c), on: u, live: windows) { continue }
-            if keepOthers && !sceneWindowSet(c).isDisjoint(with: stage.occupiedOutside([u])) { continue }
+            if restoringTemp {
+                guard stage.canRestore(sceneWindowSet(c), on: u, live: windows) else { continue }
+            } else if keepOthers && !stage.canPlaceLocally(sceneWindowSet(c), on: u, live: windows) { continue }
+            stage.cancelSelection(on: u, keepingTemp: restoringTemp || keepOthers)
             let members = sceneMembers(c)
             guard let pl = c.plan?.first else { continue }
             let included = Set(pl.members.indices.prefix(pl.layout.slots).flatMap { pileIndices(pl, $0) })
             let waiting = stage.wakeHiddenMembers(c.id, on: u, members: members, ids: sceneAssignment(c).ids,
-                                                  live: windows, included: included, restoringTemp: restoringTemp)
+                                                  live: windows, included: included, restoringTemp: restoringTemp, keepOthers: keepOthers)
             if !waiting && !sceneWindowSet(c).isEmpty { ready.append((c, u)); continue }
             if !waiting {
                 guard !restoringTemp, launchMissing(c, wakeRequested: wakeDormant, dormant: sceneDormant(c)) else { continue }
-                stage.waitForScene(c.id, on: u, members: members, switching: true)
+                stage.waitForScene(c.id, on: u, members: members, switching: true, keepOthers: keepOthers)
             }
             guard let token = stage.pendingScenes[u]?.token else { continue }
             // 回调只服务本次选择，后续慢启动由心跳/对账刷新，不依赖这一拍。
@@ -431,8 +451,8 @@ extension AppModel {
         guard !list.isEmpty else { return [] }
         let applied = stage.applySlots(list, switchingScene: true)
         guard !applied.isEmpty else { return [] }
-        if !stageActive { beginStage() } else { stageChanged() }
         for (c, u) in pairs where applied.contains(u) { markShowing(c.id, on: u) }
+        if !stageActive { beginStage() } else { stageChanged() }
         return applied
     }
 
@@ -1186,7 +1206,8 @@ extension AppModel {
             stageLog.append(AppModel.clock.string(from: Date()) + " 「\(c.name)」窗口已到位")
             let placed = Set(stage.stage(for: u)?.allWindows ?? [])
             if task.members.filter({ !$0.bundleID.isEmpty }).count > placed.count {
-                stage.waitForScene(c.id, on: u, members: task.members, switching: false, timeout: task.until.timeIntervalSinceNow)
+                stage.waitForScene(c.id, on: u, members: task.members, switching: false, keepOthers: task.keepOthers,
+                                   timeout: task.until.timeIntervalSinceNow)
             }
             if task.switching && settings.autoLaunchMissing { launchMissing(c) }
         }

@@ -112,7 +112,7 @@ enum AppColorExtractor {
     }
 }
 
-// MARK: - 预烘焙超轻量 GPU 粒子纹理（总共不到 10 KB）
+// MARK: - 预烘焙 GPU 粒子纹理（RGBA8 原始像素合计约 52 KiB，不含行对齐）
 
 @MainActor
 private enum FXSprites {
@@ -204,6 +204,23 @@ struct BackdropState: Equatable {
     var sceneBadge: String
     /// 底部轻量提示
     var hint: String
+    var reduceMotion: Bool
+
+    var effectsEnabled: Bool { !reduceMotion && look != .wallpaper && look != .glass }
+    var animatedLook: CurtainLook? { effectsEnabled ? look : nil }
+    var staticAura: Bool { reduceMotion && look != .wallpaper && look != .glass }
+}
+
+private extension CAEmitterLayer {
+    /// 切走时立即停发并隐藏已有粒子，避免在新样式上继续飘几秒。
+    func setEmission(_ rate: Float) {
+        guard birthRate != rate || isHidden != (rate == 0) else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        birthRate = rate
+        isHidden = rate == 0
+        CATransaction.commit()
+    }
 }
 
 // MARK: - 1. 底层幕布视图（贴在所有窗口下面，纯原生 CoreAnimation GPU 渲染）
@@ -226,6 +243,7 @@ final class BackdropNSView: NSView {
     private let hintLayer = CATextLayer()
 
     private var currentState: BackdropState?
+    private var renderedBounds: CGRect = .null
     private var typingEnergy: CGFloat = 0
 
     private static let dotPatternColor: CGColor = {
@@ -366,6 +384,22 @@ final class BackdropNSView: NSView {
 
     @objc private func handleDoubleClick() { onDoubleClick() }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateTextScale()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        updateTextScale()
+    }
+
+    private func updateTextScale() {
+        guard let scale = window?.backingScaleFactor else { return }
+        badgeLayer.contentsScale = scale
+        hintLayer.contentsScale = scale
+    }
+
     override func layout() {
         super.layout()
         glassView.frame = bounds
@@ -388,11 +422,23 @@ final class BackdropNSView: NSView {
         if let st = currentState { apply(st, animated: false) }
     }
 
+    func pause() {
+        currentState = nil  // 隐藏时 layout() 也不能重启动画
+        typingEnergy = 0
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        stopScanline()
+        stopOrbDrift()
+        stopAuroraDrift()
+        starEmitter.setEmission(0)
+        meteorEmitter.setEmission(0)
+        CATransaction.commit()
+    }
+
     func apply(_ state: BackdropState, animated: Bool = true) {
+        guard currentState != state || renderedBounds != bounds else { return }
+        let old = currentState?.animatedLook, next = state.animatedLook
         currentState = state
-        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-        badgeLayer.contentsScale = scale
-        hintLayer.contentsScale = scale
 
         let p = state.primaryColor
         let s = state.secondaryColor
@@ -400,18 +446,20 @@ final class BackdropNSView: NSView {
         let winRect = state.activeWindowRect
 
         CATransaction.begin()
-        CATransaction.setAnimationDuration(animated ? 0.38 : 0)
+        CATransaction.setDisableActions(!animated || state.reduceMotion)
+        CATransaction.setAnimationDuration(0.38)
         CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeInEaseOut))
 
-        // 先复位动态图层
-        stopScanline()
-        stopOrbDrift()
-        stopAuroraDrift()
-        starEmitter.birthRate = 0
-        meteorEmitter.birthRate = 0
-        orbLayer.opacity = 0
+        // 扫光只依赖高度，光球轨迹依赖宽高，极光使用归一化坐标。焦点或水印变化保留循环相位。
+        if old == .cyber && (next != .cyber || renderedBounds.height != b.height) { stopScanline() }
+        if (old == .aura || old == .auto) && (old != next || renderedBounds.size != b.size) { stopOrbDrift() }
+        if old == .stage && next != .stage { stopAuroraDrift() }
+        renderedBounds = b
+        if !state.effectsEnabled { typingEnergy = 0 }
+        starEmitter.setEmission(next == .meteor ? 1 : 0)
+        if next != .meteor { meteorEmitter.setEmission(0) }
 
-        switch state.look {
+        switch state.staticAura ? .aura : state.look {
         case .glass:
             glassView.isHidden = false
             baseTintLayer.colors = [
@@ -465,8 +513,6 @@ final class BackdropNSView: NSView {
             baseTintLayer.opacity = 1
             dotGridLayer.opacity = 0
             spotlightDimLayer.opacity = 0
-            starEmitter.birthRate = 1.0
-            meteorEmitter.birthRate = 1.0
             updateAura(around: winRect, in: b, primary: p, secondary: s, alpha: 0.62, spread: 240)
             updateRim(around: winRect, color: p, alpha: 0.72, lineWidth: 5.0)
             badgeLayer.opacity = state.sceneBadge.isEmpty ? 0 : 0.85
@@ -481,9 +527,9 @@ final class BackdropNSView: NSView {
             baseTintLayer.opacity = 1
             dotGridLayer.opacity = 0
             spotlightDimLayer.opacity = 0
-            updateAura(around: winRect, in: b, primary: p, secondary: s, alpha: 0.86, spread: 280)
-            startOrbDrift(in: b, color: s)
-            updateRim(around: winRect, color: p, alpha: 0.85, lineWidth: 6.5)
+            updateAura(around: winRect, in: b, primary: p, secondary: s, alpha: state.staticAura ? 0.38 : 0.86, spread: 280)
+            if state.effectsEnabled { startOrbDrift(in: b, color: s) }
+            updateRim(around: winRect, color: p, alpha: state.staticAura ? 0.35 : 0.85, lineWidth: state.staticAura ? 3 : 6.5)
             badgeLayer.opacity = state.sceneBadge.isEmpty ? 0 : 0.82
 
         case .spotlight:
@@ -531,15 +577,14 @@ final class BackdropNSView: NSView {
     }
 
     func setTypingEnergy(_ energy: CGFloat) {
+        guard let st = currentState, st.effectsEnabled else { return }
         typingEnergy = min(max(energy, 0), 1)
-        guard let st = currentState else { return }
-        guard st.look != .glass && st.look != .wallpaper else { return }
         let hot = AppColorExtractor.energized(st.primaryColor, secondary: st.secondaryColor, energy: typingEnergy)
 
         CATransaction.begin()
         CATransaction.setAnimationDuration(0.10)
         if st.look == .meteor {
-            meteorEmitter.birthRate = Float(1.0 + typingEnergy * 3.5)
+            meteorEmitter.setEmission(Float(1.0 + typingEnergy * 3.5))
         }
         if st.look == .cyber || st.look == .aura || st.look == .grid || st.look == .stage || st.look == .spotlight {
             windowRimLayer.strokeColor = hot.withAlphaComponent(min(1.0, 0.75 + typingEnergy * 0.25)).cgColor
@@ -674,7 +719,7 @@ final class BackdropNSView: NSView {
     }
 }
 
-// MARK: - 2. 前景穿透灯效层（100% 鼠标穿透，解决平铺满屏时看不到背景特效的痛点，纯 GPU CALayer < 2 MB 显存）
+// MARK: - 2. 前景穿透灯效层（鼠标穿透，平铺满屏时也能看到边缘灯效）
 
 @MainActor
 final class AmbientOverlayNSView: NSView {
@@ -693,6 +738,7 @@ final class AmbientOverlayNSView: NSView {
     private let meteorOverlayEmitter = CAEmitterLayer()
 
     private var currentState: BackdropState?
+    private var renderedBounds: CGRect = .null
     private var typingEnergy: CGFloat = 0
     private var dragging = false
 
@@ -783,7 +829,6 @@ final class AmbientOverlayNSView: NSView {
         super.layout()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        layoutEdges(thickness: 16)
         focusRimLayer.frame = bounds
         bracketLayer.frame = bounds
         sparkEmitter.frame = bounds
@@ -805,36 +850,48 @@ final class AmbientOverlayNSView: NSView {
     func setDragging(_ isDragging: Bool) {
         guard dragging != isDragging else { return }
         dragging = isDragging
+        // 松手由 Curtain 取最新几何后统一 apply，不在这里回放拖动前的旧光框。
+        guard dragging else { currentState = nil; return }
         CATransaction.begin()
-        CATransaction.setAnimationDuration(0.08)
-        if dragging {
-            focusRimLayer.opacity = 0
-            bracketLayer.opacity = 0
-            sparkEmitter.birthRate = 0
-        } else if let st = currentState {
-            CATransaction.commit()
-            apply(st, animated: true)
-            return
-        }
+        CATransaction.setDisableActions(true)
+        focusRimLayer.opacity = 0
+        bracketLayer.opacity = 0
+        sparkEmitter.setEmission(0)
+        stopPulseBreath()
         CATransaction.commit()
     }
 
+    func pause() {
+        currentState = nil
+        typingEnergy = 0
+        sparkEmitter.setEmission(0)
+        meteorOverlayEmitter.setEmission(0)
+        stopPulseBreath()
+    }
+
     func apply(_ state: BackdropState, animated: Bool = true) {
+        guard currentState != state || renderedBounds != bounds else { return }
         currentState = state
-        let p = state.primaryColor
-        let s = state.secondaryColor
+        renderedBounds = bounds
         let winRect = state.activeWindowRect
 
         CATransaction.begin()
-        CATransaction.setAnimationDuration(animated ? 0.30 : 0)
+        CATransaction.setDisableActions(!animated || state.reduceMotion)
+        CATransaction.setAnimationDuration(0.30)
         CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
 
-        if state.look == .wallpaper || state.look == .glass {
-            for edge in [topEdge, bottomEdge, leftEdge, rightEdge] { edge.opacity = 0 }
+        if !state.effectsEnabled {
+            typingEnergy = 0
+            if state.staticAura {
+                layoutEdges(thickness: 12)
+                setEdgeColors(primary: state.primaryColor, secondary: state.secondaryColor, alpha: 0.15)
+            } else {
+                for edge in [topEdge, bottomEdge, leftEdge, rightEdge] { edge.opacity = 0 }
+            }
             focusRimLayer.opacity = 0
             bracketLayer.opacity = 0
-            sparkEmitter.birthRate = 0
-            meteorOverlayEmitter.birthRate = 0
+            sparkEmitter.setEmission(0)
+            meteorOverlayEmitter.setEmission(0)
             stopPulseBreath()
             CATransaction.commit()
             return
@@ -847,68 +904,29 @@ final class AmbientOverlayNSView: NSView {
             bracketLayer.path = makeCornerBrackets(around: r, arm: 26)
             sparkEmitter.emitterPosition = CGPoint(x: r.midX, y: max(6, r.minY + 2))
             sparkEmitter.emitterSize = CGSize(width: max(80, r.width * 0.85), height: 4)
+            switch state.look {
+            case .cyber:
+                focusRimLayer.opacity = 0.92
+                bracketLayer.opacity = 0.88
+                startPulseBreath(minOpacity: 0.65, maxOpacity: 0.98, duration: 2.2)
+            case .aura, .auto:
+                focusRimLayer.opacity = 0.86
+                bracketLayer.opacity = 0
+                startPulseBreath(minOpacity: 0.55, maxOpacity: 0.95, duration: 3.0)
+            case .stage:
+                focusRimLayer.opacity = 0.72
+                bracketLayer.opacity = 0
+                startPulseBreath(minOpacity: 0.50, maxOpacity: 0.85, duration: 3.6)
+            case .grid, .meteor, .spotlight:
+                focusRimLayer.opacity = state.look == .grid ? 0.55 : (state.look == .meteor ? 0.68 : 0.90)
+                bracketLayer.opacity = state.look == .grid ? 0.95 : 0
+                stopPulseBreath()
+            case .wallpaper, .glass: break
+            }
         } else {
             focusRimLayer.opacity = 0
             bracketLayer.opacity = 0
-        }
-
-        // 按风格配前景灯效
-        switch state.look {
-        case .cyber:
-            setEdgeColors(primary: p, secondary: s, alpha: 0.42)
-            layoutEdges(thickness: 16)
-            focusRimLayer.opacity = (winRect != nil && !dragging) ? 0.92 : 0
-            bracketLayer.opacity = (winRect != nil && !dragging) ? 0.88 : 0
-            meteorOverlayEmitter.birthRate = 0
-            startPulseBreath(minOpacity: 0.65, maxOpacity: 0.98, duration: 2.2)
-
-        case .meteor:
-            setEdgeColors(primary: p, secondary: NSColor(srgbRed: 0.38, green: 0.64, blue: 1.0, alpha: 1), alpha: 0.32)
-            layoutEdges(thickness: 14)
-            focusRimLayer.opacity = (winRect != nil && !dragging) ? 0.68 : 0
-            bracketLayer.opacity = 0
-            sparkEmitter.birthRate = 0
-            meteorOverlayEmitter.birthRate = 1.0
             stopPulseBreath()
-
-        case .aura, .auto:
-            setEdgeColors(primary: p, secondary: s, alpha: 0.46)
-            layoutEdges(thickness: 20)
-            focusRimLayer.opacity = (winRect != nil && !dragging) ? 0.86 : 0
-            bracketLayer.opacity = 0
-            sparkEmitter.birthRate = 0
-            meteorOverlayEmitter.birthRate = 0
-            startPulseBreath(minOpacity: 0.55, maxOpacity: 0.95, duration: 3.0)
-
-        case .grid:
-            setEdgeColors(primary: p, secondary: s, alpha: 0.26)
-            layoutEdges(thickness: 12)
-            focusRimLayer.opacity = (winRect != nil && !dragging) ? 0.55 : 0
-            bracketLayer.opacity = (winRect != nil && !dragging) ? 0.95 : 0
-            sparkEmitter.birthRate = 0
-            meteorOverlayEmitter.birthRate = 0
-            stopPulseBreath()
-
-        case .stage:
-            setEdgeColors(primary: p, secondary: s, alpha: 0.38)
-            layoutEdges(thickness: 18)
-            focusRimLayer.opacity = (winRect != nil && !dragging) ? 0.72 : 0
-            bracketLayer.opacity = 0
-            sparkEmitter.birthRate = 0
-            meteorOverlayEmitter.birthRate = 0
-            startPulseBreath(minOpacity: 0.50, maxOpacity: 0.85, duration: 3.6)
-
-        case .spotlight:
-            setEdgeColors(primary: p, secondary: s, alpha: 0.24)
-            layoutEdges(thickness: 12)
-            focusRimLayer.opacity = (winRect != nil && !dragging) ? 0.90 : 0
-            bracketLayer.opacity = 0
-            sparkEmitter.birthRate = 0
-            meteorOverlayEmitter.birthRate = 0
-            stopPulseBreath()
-
-        case .wallpaper, .glass:
-            break
         }
 
         CATransaction.commit()
@@ -917,8 +935,8 @@ final class AmbientOverlayNSView: NSView {
 
     /// 实时响应打字能量（0.0 = 静止，1.0 = 疾风骤雨敲代码）
     func setTypingEnergy(_ energy: CGFloat) {
+        guard let st = currentState, st.effectsEnabled else { return }
         typingEnergy = min(max(energy, 0), 1)
-        guard let st = currentState, st.look != .wallpaper, st.look != .glass else { return }
 
         let hot = AppColorExtractor.energized(st.primaryColor, secondary: st.secondaryColor, energy: typingEnergy)
         let e = typingEnergy
@@ -955,18 +973,14 @@ final class AmbientOverlayNSView: NSView {
         // 3. 粒子特效联动：
         // - 赛博脉冲：打字越快电火花越密集，停手立刻归零
         if st.look == .cyber && hasWin {
-            sparkEmitter.birthRate = e > 0.08 ? Float(e * 1.45) : 0
+            sparkEmitter.setEmission(e > 0.08 ? Float(e * 1.45) : 0)
             sparkEmitter.setValue(hot.withAlphaComponent(0.95).cgColor, forKeyPath: "emitterCells.spark.color")
         } else {
-            sparkEmitter.birthRate = 0
+            sparkEmitter.setEmission(0)
         }
 
         // - 流星雨：静止时悠闲飘过，打字或切场景时触发流星雨爆发！
-        if st.look == .meteor {
-            meteorOverlayEmitter.birthRate = Float(0.85 + e * 3.8)
-        } else {
-            meteorOverlayEmitter.birthRate = 0
-        }
+        meteorOverlayEmitter.setEmission(st.look == .meteor ? Float(0.85 + e * 3.8) : 0)
 
         CATransaction.commit()
     }
@@ -981,19 +995,20 @@ final class AmbientOverlayNSView: NSView {
     }
 
     private func startPulseBreath(minOpacity: Float, maxOpacity: Float, duration: CFTimeInterval) {
-        if focusRimLayer.animation(forKey: "rimBreath") == nil {
-            let anim = CABasicAnimation(keyPath: "shadowOpacity")
-            anim.fromValue = minOpacity
-            anim.toValue = maxOpacity
-            anim.duration = duration
-            anim.autoreverses = true
-            anim.repeatCount = .infinity
-            anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            focusRimLayer.add(anim, forKey: "rimBreath")
-        }
+        if let old = focusRimLayer.animation(forKey: "rimBreath") as? CABasicAnimation,
+           old.duration == duration, old.fromValue as? Float == minOpacity, old.toValue as? Float == maxOpacity { return }
+        let anim = CABasicAnimation(keyPath: "shadowOpacity")
+        anim.fromValue = minOpacity
+        anim.toValue = maxOpacity
+        anim.duration = duration
+        anim.autoreverses = true
+        anim.repeatCount = .infinity
+        anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        focusRimLayer.add(anim, forKey: "rimBreath")
     }
 
     private func stopPulseBreath() {
+        guard focusRimLayer.animation(forKey: "rimBreath") != nil else { return }
         focusRimLayer.removeAnimation(forKey: "rimBreath")
     }
 

@@ -134,6 +134,7 @@ final class SceneKeys {
             return true
         }
         if holding && code == 48 {   // ⌃Tab：换屏（卡片开着的时候才接管，平时 ⌃Tab 照常给浏览器之类）
+            if flags.contains(.maskAlternate) { cancelHolding(); return false } // ⌃⌥Tab 交给全局往返快捷键
             enqueue { $0.onTab() }
             return true
         }

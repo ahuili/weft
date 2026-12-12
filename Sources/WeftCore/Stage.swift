@@ -269,7 +269,10 @@ public final class StageManager {
     private var lastAway = Set<String>()
     /// 现在不在舞台那个桌面上的屏幕
     public func awayDisplays() -> Set<String> {
-        let cur = actions.displaySpaces()
+        awayDisplays(current: actions.displaySpaces())
+    }
+
+    package func awayDisplays(current cur: [String: Int]) -> Set<String> {
         return Set(spaceOf.compactMap { u, s in cur[u].map { $0 != s } == true ? u : nil })
     }
     /// 用户动过窗口后，等多久没有新动作才处理（磁吸归位）
@@ -425,10 +428,15 @@ public final class StageManager {
         Set(stages.filter { !displays.contains($0.key) }.values.flatMap(\.allWindows))
     }
 
-    /// 自动回退不借窗口。未接管屏上正在使用的普通窗口也算占用。
+    /// 自动回退不借窗口，也不能拿临时独享窗口本身充当原场景成员。
     public func canRestore(_ ids: Set<UInt32>, on u: String, live: [WindowInfo]) -> Bool {
-        guard let session = tempSoloSessions[u], !ids.contains(session.windowID),
-              ids.isDisjoint(with: occupiedOutside([u])) else { return false }
+        guard let session = tempSoloSessions[u], !ids.contains(session.windowID) else { return false }
+        return canPlaceLocally(ids, on: u, live: live)
+    }
+
+    /// 单屏往返和自动回退都要保护其他屏的栈底、台上窗口和未接管的可见窗口。
+    package func canPlaceLocally(_ ids: Set<UInt32>, on u: String, live: [WindowInfo]) -> Bool {
+        guard ids.isDisjoint(with: occupiedOutside([u])) else { return false }
         return !live.contains { w in
             ids.contains(w.id) && w.displayUUID != nil && w.displayUUID != u && !w.isMinimized
                 && !stash.isStashed(w.id) && !actions.isHidden(w)
@@ -477,6 +485,7 @@ public final class StageManager {
         public let until: Date
         public let switching: Bool
         public let restoringTemp: Bool
+        package let keepOthers: Bool
         let space: Int?
 
         public var bundles: Set<String> {
@@ -491,18 +500,18 @@ public final class StageManager {
     }
 
     public func waitForScene(_ id: String, on u: String, members: [WorkContext.Member],
-                             switching: Bool, restoringTemp: Bool = false, timeout: TimeInterval = 45,
+                             switching: Bool, restoringTemp: Bool = false, keepOthers: Bool = false, timeout: TimeInterval = 45,
                              expected: [Int: Set<AppInstance>] = [:]) {
         if !switching && pendingScenes[u]?.switching == true { return }
         pendingScenes[u] = PendingScene(sceneID: id, members: members, expected: expected,
                                         until: Date().addingTimeInterval(timeout), switching: switching,
-                                        restoringTemp: restoringTemp, space: actions.displaySpaces()[u])
+                                        restoringTemp: restoringTemp, keepOthers: keepOthers, space: actions.displaySpaces()[u])
     }
 
     /// 注册在前、唤醒在后。Qt 的 AX 列表可能为空，也可能还是隐藏前缓存的旧窗口。
     @discardableResult
     public func wakeHiddenMembers(_ id: String, on u: String, members: [WorkContext.Member], ids: [UInt32?],
-                                  live: [WindowInfo], included: Set<Int>? = nil, restoringTemp: Bool = false) -> Bool {
+                                  live: [WindowInfo], included: Set<Int>? = nil, restoringTemp: Bool = false, keepOthers: Bool = false) -> Bool {
         guard actions.canObserve, actions.profile().display(uuid: u) != nil, !awayDisplays().contains(u) else { return false }
         var expected: [Int: Set<AppInstance>] = [:]
         for (i, m) in members.enumerated() where !m.bundleID.isEmpty && !floatingApps.contains(m.bundleID) {
@@ -518,7 +527,8 @@ public final class StageManager {
             }
         }
         guard !expected.isEmpty else { return false }
-        waitForScene(id, on: u, members: members, switching: true, restoringTemp: restoringTemp, timeout: 20, expected: expected)
+        waitForScene(id, on: u, members: members, switching: true, restoringTemp: restoringTemp,
+                     keepOthers: keepOthers, timeout: 20, expected: expected)
         for app in Set(expected.values.joined()) {
             if actions.unhideApp(app) { hiddenInstances.remove(app) }
         }
@@ -542,6 +552,8 @@ public final class StageManager {
             guard let session = tempSoloSessions[u], stages[u]?.allWindows.isEmpty == true,
                   tempFloatingBundles.contains(session.bundleID) || restorableTemp(on: u, live: live) != nil,
                   canRestore(Set(ids.compactMap { $0 }), on: u, live: live) else { return false }
+        } else if task.keepOthers && !canPlaceLocally(Set(ids.compactMap { $0 }), on: u, live: live) {
+            return false
         }
         let others = occupiedOutside([u])
         func arrived(_ i: Int) -> Bool {

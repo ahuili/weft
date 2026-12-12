@@ -5,7 +5,7 @@ import WeftCore
 /// 被台上窗口挡住的小窗口提示。
 /// 对话框、报错弹窗、固定大小的窗口不进格子，浮在台上窗口之间；Weft 一摆台上的窗口（切场景、换焦点），
 /// 它们就被压到下面，看不见也点不到，连是谁弹的都不知道。
-/// 每 2 秒看一眼：某块屏上有这种窗口被台上窗口挡住大半，就在那块屏底部浮一条小提示，点一下把它们拿到最前面；
+/// 每 2 秒看一眼：某块屏上有这种窗口被台上窗口挡住至少 35%，就在那块屏底部浮一条小提示，点一下把它们拿到最前面；
 /// 点 × 这几个窗口就不再提示（它们关掉、或者又露出来过以后才会重新提示）
 @MainActor
 final class CoveredHint {
@@ -14,8 +14,6 @@ final class CoveredHint {
     private var shownIDs: [String: [UInt32]] = [:]
     /// 你点了 × 的
     private var ignored = Set<UInt32>()
-    /// 挡住多少算「挡住了」（35% 即提示，小弹窗露一角也常点不到）
-    static let coveredRatio: CGFloat = 0.35
 
     init(model: AppModel) { self.model = model }
 
@@ -29,34 +27,40 @@ final class CoveredHint {
     private func scanCovered(useFresh: Bool = false) -> (found: [String: [WindowInfo]], stillCovered: Set<UInt32>) {
         guard model.stageActive, model.system.canObserve else { return ([:], []) }
         let raw = useFresh ? model.system.windows() : model.system.cachedWindows()
-        let live = raw.filter { $0.pid != ProcessInfo.processInfo.processIdentifier }
+        let live = Dictionary(uniqueKeysWithValues: raw.filter { $0.pid != ProcessInfo.processInfo.processIdentifier }.map { ($0.id, $0) })
         let prof = model.profile
         let onStage = model.stage.onStage
-        // 真的画在屏幕上、而且不透明的窗口（过滤 Electron 透明层如 Tuo）
-        let drawn = Set(((CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? [])
-            .filter { ($0[kCGWindowAlpha as String] as? Double ?? 1) > 0.05 && ($0[kCGWindowLayer as String] as? Int) == 0 }
-            .compactMap { $0[kCGWindowNumber as String] as? UInt32 })
+        let away = model.stage.awayDisplays()
+        // 按窗口服务器本次返回的前后顺序积累遮挡物。缓存的 AX 快照只用来认窗口，避免刚置前仍报遮挡。
+        let drawn = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        var blockers: [CGRect] = []
         var found: [String: [WindowInfo]] = [:]
         var stillCovered = Set<UInt32>()
-        for w in live where drawn.contains(w.id) && w.axAvailable && !w.isMinimized && !onStage.contains(w.id) && !model.stash.isStashed(w.id) {
-            guard let u = w.displayUUID, model.stage.stage(for: u) != nil, let d = prof.display(uuid: u) else { continue }
-            let vis = d.frame.intersection(w.frame)
+        for (z, item) in drawn.enumerated() {
+            guard (item[kCGWindowAlpha as String] as? Double ?? 1) > 0.05, item[kCGWindowLayer as String] as? Int == 0,
+                  let id = item[kCGWindowNumber as String] as? UInt32,
+                  let bounds = item[kCGWindowBounds as String] as? NSDictionary,
+                  let frame = CGRect(dictionaryRepresentation: bounds) else { continue }
+            if onStage.contains(id) { blockers.append(frame); continue }
+            guard !blockers.isEmpty, var w = live[id], w.axAvailable, !w.isMinimized, !model.stash.isStashed(id),
+                  let d = prof.display(containing: frame.center), !away.contains(d.uuid), model.stage.stage(for: d.uuid) != nil else { continue }
+            let vis = d.frame.intersection(frame)
             guard !vis.isNull, vis.width > 60, vis.height > 40 else { continue }   // 藏在屏幕外的不算
             if w.pid > 0, NSRunningApplication(processIdentifier: w.pid)?.isHidden == true { continue }
-            // 在 hybridFocus / raiseOnly 模式下，只挑出真正容易被压死的小弹窗 / 对话框 / 固定尺寸窗 / 附属窗；
-            // 绝不把大尺寸主窗口（哪怕被标为随手浮窗，如全屏的 magpie / Chrome 多窗口）误报成「被挡住的小弹窗」反复刷屏
+            w.frame = frame
+            w.displayUUID = d.uuid
+            w.zIndex = z
+            // 随手浮窗即使不能进格子，也不能单凭这一点把它当成弹窗。
             let isFloating = model.stage.effectiveFloatingApps.contains(w.bundleID)
             let isCompanion = model.stage.companions.contains(w.id)
-            let isSmall = w.frame.width < 760 || w.frame.height < 560
+            let isSmall = WindowOcclusion.isSmall(frame, in: d.visible)
             let isSmallOrPopup = isCompanion || w.fixedSize == true || isSmall || (!isFloating && !model.stage.stageable(w))
-            if model.settings.hideStrategy != .offscreenPark && !isSmallOrPopup { continue }
-            let blockers = live.filter { $0.zIndex < w.zIndex && onStage.contains($0.id) }
-            let areas = blockers.map { $0.frame.intersection(vis) }.filter { !$0.isNull }
-            let covered = areas.map { $0.width * $0.height }.max() ?? 0
-            guard covered >= vis.width * vis.height * Self.coveredRatio else { continue }
+            guard isSmallOrPopup else { continue }
+            let covered = WindowOcclusion.coveredArea(in: vis, by: blockers)
+            guard covered >= vis.width * vis.height * WindowOcclusion.coveredRatio else { continue }
             stillCovered.insert(w.id)
             if !useFresh && ignored.contains(w.id) { continue }
-            found[u, default: []].append(w)
+            found[d.uuid, default: []].append(w)
         }
         return (found, stillCovered)
     }
