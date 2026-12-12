@@ -619,8 +619,13 @@ extension AppModel {
         guard stageActive, stage.stageable(w) else { return false }
         // 刚开的 App 冒出来的新窗口：窗口列表还是上一次刷新的，里面没有它，认不出它属于哪个场景
         if window(w.id) == nil { refresh(captureThumbs: false) }
-        let here = stage.currentDisplay() ?? profile.main?.uuid ?? ""
         let fromDock = clickedDock()
+        // 确定目标屏幕（告别跨屏乱跳）：
+        // - 非 Dock 点击（直接点了某屏上的窗口、或在某屏新弹出的窗口）：留在它当前所在的屏幕 w.displayUUID，绝不跨屏拽走
+        // - Dock 点击（双屏上下拼接时 Dock 固定在主屏）：送到你刚才正在用的活跃屏幕 stage.currentDisplay()
+        let validWinDisplay = w.displayUUID.flatMap { profile.display(uuid: $0) != nil ? $0 : nil }
+        let here = (fromDock ? (stage.currentDisplay() ?? validWinDisplay) : (validWinDisplay ?? stage.currentDisplay()))
+            ?? profile.main?.uuid ?? ""
         // 这块屏是一张空桌面：你就是来拉窗口的，直接放进来（不跳去它原来的场景）
         if let sid = showingScene[here], isBlank(sid), stage.stage(for: here)?.windows.isEmpty != false {
             if !clickedDock(within: 3), Date() < deskQuietUntil || deskSkip == w.id {
@@ -650,11 +655,12 @@ extension AppModel {
             }
             return true
         }
-        // v1 干净聚焦：不在任何场景里的窗口 → 临时独享当前屏幕（保持眼前干净），绝不建垃圾 autoSolo 场景、绝不弹 5 秒倒计时卡片！
+        // v1 干净聚焦：不在任何场景里的窗口 → 在确定屏幕以统一 .full（铺满留 10px 呼吸边）临时独享，
+        // 大小与落屏完全确定（不再在宽屏缩成 62% 窄条、也不再建垃圾 autoSolo 场景或弹 5 秒倒计时卡）
         if settings.hideStrategy != .offscreenPark {
             if let prev = showingScene[here], !isBlank(prev) { lastSceneBeforeTemp[here] = prev }
             showingScene[here] = nil
-            stage.applySlots([(here, StageSpec(.focus), [w.id], [:])])
+            stage.applySlots([(here, StageSpec(.full), [w.id], [:])])
             stageChanged()
             system.focus(w.id)
             return true

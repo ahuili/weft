@@ -41,9 +41,12 @@ final class CoveredHint {
             let vis = d.frame.intersection(w.frame)
             guard !vis.isNull, vis.width > 60, vis.height > 40 else { continue }   // 藏在屏幕外的不算
             if w.pid > 0, NSRunningApplication(processIdentifier: w.pid)?.isHidden == true { continue }
-            // 在 hybridFocus / raiseOnly 模式下，如果是同 App 的其他全屏大窗（比如 Chrome 5 个窗口叠在后面）不算「小弹窗」，
-            // 只挑出真正容易被压死的小弹窗 / 对话框 / 固定尺寸窗 / 附属窗 / 临时悬浮窗
-            let isSmallOrPopup = !model.stage.stageable(w) || w.fixedSize == true || w.frame.width < 760 || w.frame.height < 560
+            // 在 hybridFocus / raiseOnly 模式下，只挑出真正容易被压死的小弹窗 / 对话框 / 固定尺寸窗 / 附属窗；
+            // 绝不把大尺寸主窗口（哪怕被标为随手浮窗，如全屏的 magpie / Chrome 多窗口）误报成「被挡住的小弹窗」反复刷屏
+            let isFloating = model.stage.effectiveFloatingApps.contains(w.bundleID)
+            let isCompanion = model.stage.companions.contains(w.id)
+            let isSmall = w.frame.width < 760 || w.frame.height < 560
+            let isSmallOrPopup = isCompanion || w.fixedSize == true || isSmall || (!isFloating && !model.stage.stageable(w))
             if model.settings.hideStrategy != .offscreenPark && !isSmallOrPopup { continue }
             let blockers = live.filter { $0.zIndex < w.zIndex && onStage.contains($0.id) }
             let areas = blockers.map { $0.frame.intersection(vis) }.filter { !$0.isNull }
@@ -117,6 +120,7 @@ final class CoveredHint {
     private func bring(_ ws: [WindowInfo]) {
         for w in ws.sorted(by: { $0.zIndex > $1.zIndex }) { model.system.focus(w.id) }
         model.stageLog.append(AppModel.clock.string(from: Date()) + " 被挡住的小窗口拿到前面：" + ws.map { $0.title.isEmpty ? $0.appName : "\($0.appName)「\($0.title.prefix(20))」" }.joined(separator: "、"))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in self?.check() }
     }
 
     private func screenUUID(_ s: NSScreen) -> String? {
