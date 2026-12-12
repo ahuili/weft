@@ -1118,6 +1118,17 @@ do {
     let scData = try! JSONEncoder().encode(sc)
     let scBack = try! JSONDecoder().decode(WorkContext.self, from: scData)
     check(scBack.backdrop == .grid, "单场景专属背景风格读写一致")
+
+    // 10. hybridFocus 切换场景时，被替换下来的旧 App 必须在切换后被原生隐藏，不与新场景叠罗汉
+    let hfW = sampleWindows(both)
+    let hfFake = FakeWindows(hfW, both)
+    let hfStage = StageManager(actions: hfFake, stash: StashManager(actions: hfFake, store: Store(dir: tmp.appendingPathComponent("v1-hf-switch"))))
+    hfStage.hideStrategy = .hybridFocus; hfStage.verifyDelay = 0
+    hfStage.applySlots([(display: laptop.uuid, spec: StageSpec(.full), slots: [hfW[0].id], stacks: [:])])
+    let otherWin = hfW.first { $0.bundleID != hfW[0].bundleID && $0.displayUUID == laptop.uuid }!
+    hfStage.applySlots([(display: laptop.uuid, spec: StageSpec(.focus), slots: [otherWin.id], stacks: [:])])
+    check(hfFake.isAppHidden(bundleID: hfW[0].bundleID), "hybridFocus 切走后被替换下来的旧 App 必须原生隐藏")
+    check(!hfFake.isAppHidden(bundleID: otherWin.bundleID), "新切上的场景 App 保持可见")
 }
 
 print("\n离线测试：\(passes) 通过，\(failures) 失败")

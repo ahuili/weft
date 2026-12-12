@@ -709,6 +709,7 @@ final class AppModel: ObservableObject {
                     // 对账：真有窗口进出格子 / 藏起放回才通知界面（以前每 2 秒无条件刷新一遍，开着工作台时空闲也占 20% CPU）
                     let before = (self.stage.stages, self.stash.entries)
                     self.stage.reconcile(mru: self.habits.mru)
+                    self.restoreAfterTempEmpty()
                     // 顺手检查窗口关闭（复用本轮缓存，不再在 trackTick 里额外扫一遍全量窗口）
                     let live = self.system.cachedWindows().filter { $0.pid != self.me }
                     if !self.closeWatch.isEmpty && !live.isEmpty { self.noteClosedWindows(before: self.closeWatch, live: live) }

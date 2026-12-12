@@ -928,15 +928,59 @@ extension AppModel {
         return touched
     }
 
+    /// 临时独享的未归类窗口被关掉 / 最小化 / 隐藏后，这块屏不再留空：自动弹回离开前的上一个工作区场景
+    func restoreAfterTempEmpty() {
+        guard stageActive else { return }
+        for u in Array(stage.stages.keys) {
+            guard showingScene[u] == nil, stage.stage(for: u)?.windows.isEmpty == true else { continue }
+            // 优先回到打开临时窗口之前正在用的场景
+            if let prevID = lastSceneBeforeTemp.removeValue(forKey: u),
+               let prev = contexts.first(where: { $0.id == prevID }),
+               showingOn(prev.id) == nil,
+               !sceneSlots(prev).compactMap(\.window).isEmpty {
+                applyScene(prev, on: u, quiet: true)
+                stageLog.append(AppModel.clock.string(from: Date()) + " 临时窗口已关闭，自动回到「\(prev.name)」")
+                continue
+            }
+            // 上一个场景不在了：顺延回到这块屏最近用过且有活窗口的场景
+            let fallback = scenes
+                .filter { !isBlank($0.id) && belongs($0, to: u) && showingOn($0.id) == nil && !sceneSlots($0).compactMap(\.window).isEmpty }
+                .max { (sceneUsedAt[$0.id] ?? .distantPast) < (sceneUsedAt[$1.id] ?? .distantPast) }
+            if let fallback {
+                applyScene(fallback, on: u, quiet: true)
+                stageLog.append(AppModel.clock.string(from: Date()) + " 临时窗口已关闭，自动回到「\(fallback.name)」")
+            }
+        }
+    }
+
     /// 自动开的单独场景（你没存过、也没往里加别的窗口）：它的窗口没了（App 退了 / 窗口关了）→ 场景跟着收掉，
-    /// 正摆着它的那块屏回到之前的场景
+    /// 正摆着它的那块屏回到之前的场景；同时自动清理与正式场景重复的 autoSolo 副本
     func reapAutoSolos() {
         let autos = contexts.filter { $0.autoSolo == true }
         guard !autos.isEmpty else { return }
+        // 先清掉与正式场景（autoSolo != true）成员完全重复的遗留 autoSolo（如两个一模一样的 ChatGPT 场景）
+        let formalSets: [Set<String>] = contexts.filter { $0.autoSolo != true && !$0.members.isEmpty }
+            .map { Set($0.members.map(\.bundleID).filter { !$0.isEmpty }) }
+        var dupIDs: [String] = []
+        for c in autos where !c.members.isEmpty {
+            let s = Set(c.members.map(\.bundleID).filter { !$0.isEmpty })
+            if !s.isEmpty && formalSets.contains(s) { dupIDs.append(c.id) }
+        }
+        if !dupIDs.isEmpty {
+            contexts.removeAll { dupIDs.contains($0.id) }
+            for id in dupIDs {
+                sceneUsedAt[id] = nil
+                for (u, s) in showingScene where s == id { showingScene[u] = nil }
+            }
+            saveContexts()
+            stageChanged()
+        }
+        let remainAutos = contexts.filter { $0.autoSolo == true }
+        guard !remainAutos.isEmpty else { return }
         let live = system.windows().filter { $0.pid != ProcessInfo.processInfo.processIdentifier }
         guard !live.isEmpty else { return }
         var gone: [WorkContext] = []
-        for c in autos {
+        for c in remainAutos {
             if c.members.isEmpty { continue }   // 空桌面：切走时才收
             if let t = sceneUsedAt[c.id], Date().timeIntervalSince(t) < 4 { continue }   // 刚开的：窗口可能还没冒出来
             // 这次运行里它的窗口一次都没出现过（电脑刚重启、App 还没开）：不收，等 App 开了还认得回来

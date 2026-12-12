@@ -900,6 +900,7 @@ public final class StageManager {
         snapshot()
         let byID = Dictionary(live.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         var placed = Set<UInt32>()
+        var replaced: [UInt32] = []
         for s in scene {
             var slots: [UInt32?] = s.slots.map { id in
                 guard let id, byID[id] != nil, !placed.contains(id) else { return nil }
@@ -924,17 +925,15 @@ public final class StageManager {
                 bringBack(byID[id]!)
                 home[id] = s.display
             }
-            // 被替换下来的窗口（含压在下面的）
-            for id in stages[s.display]?.allWindows ?? [] where !all.contains(id) { hide(id) }
+            // 先记下被替换下来的窗口（含压在下面的），等新舞台落位并获焦后再统一收起，
+            // 避免旧窗口还留在 onStage 里导致 hybridFocus 误判为「仍在使用」而漏藏叠罗汉
+            for id in stages[s.display]?.allWindows ?? [] where !all.contains(id) { replaced.append(id) }
             stages[s.display] = DisplayStage(spec: s.spec, slots: slots, stacks: stacks)
             needsOrder.insert(s.display)
         }
         markSpaces()
-        let after = actions.windows()
-        hideBackground(after)
-        if hideStrategy == .offscreenPark { wakeCompanions(after) }
         layoutAll()
-        // 把各块屏台上窗口按顺序置前（让 Z-order 干净覆盖未隐藏的底层窗口）
+        // 先把新场景的窗口置前获焦，再隐藏旧窗口（macOS 对非前台 App 的 hide() 更可靠，绝不与新场景叠罗汉）
         for s in scene {
             guard let st = stages[s.display] else { continue }
             for id in st.windows.reversed() { actions.focus(id) }
@@ -944,9 +943,14 @@ public final class StageManager {
             focusedDisplay = first.display
             actions.focus(id)
         }
+        let after = actions.windows()
+        let stillOn = onStage
+        for id in replaced where !stillOn.contains(id) { hide(id) }
+        hideBackground(after)
+        if hideStrategy == .offscreenPark { wakeCompanions(after) }
         // 把台上 App 附带的小弹窗/对话框自动提在最前面，避免切场景后被主窗口压死
-        let activeBundles = Set(after.filter { onStage.contains($0.id) }.map(\.bundleID))
-        for w in after where w.axAvailable && !w.isMinimized && !onStage.contains(w.id) && !stageable(w)
+        let activeBundles = Set(after.filter { stillOn.contains($0.id) }.map(\.bundleID))
+        for w in after where w.axAvailable && !w.isMinimized && !stillOn.contains(w.id) && !stageable(w)
             && activeBundles.contains(w.bundleID) && !actions.isAppHidden(bundleID: w.bundleID) {
             actions.focus(w.id)
         }
