@@ -39,6 +39,21 @@ public struct WorkContext: Codable, Identifiable, Equatable {
     public init(id: String = UUID().uuidString, name: String, emoji: String, color: Int, members: [Member]) {
         self.id = id; self.name = name; self.emoji = emoji; self.color = color; self.members = members
     }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        emoji = try c.decode(String.self, forKey: .emoji)
+        color = try c.decode(Int.self, forKey: .color)
+        members = try c.decode([Member].self, forKey: .members)
+        layouts = try c.decode([String: [SavedWindow]].self, forKey: .layouts)
+        plan = try c.decodeIfPresent([ScenePlacement].self, forKey: .plan)
+        autoSolo = try c.decodeIfPresent(Bool.self, forKey: .autoSolo)
+        home = try c.decodeIfPresent(String.self, forKey: .home)
+        backdrop = c.decodeCurtainLook(forKey: .backdrop)
+        removedAt = try c.decodeIfPresent(Date.self, forKey: .removedAt)
+    }
 }
 
 public struct ScenePlacement: Codable, Equatable {
@@ -89,6 +104,37 @@ public struct SceneCombo: Codable, Identifiable, Equatable {
 
 /// 场景 = 一块屏上的一个版式 + 几个窗口，可以摆到任意一块屏上。
 public enum SceneBook {
+    /// 只有明确唤醒整张休眠场景才能绕过自动启动开关。多个格子、多个场景共用一份在途请求。
+    public static func launchCandidates(_ members: [WorkContext.Member], autoLaunchMissing: Bool, wakeRequested: Bool,
+                                        dormant: Bool, inFlight: Set<String>) -> Set<String> {
+        guard autoLaunchMissing || (wakeRequested && dormant) else { return [] }
+        return Set(members.map(\.bundleID).filter { !$0.isEmpty }).subtracting(inFlight)
+    }
+
+    /// 只回收本轮见过、现在确实没有活窗口的旧自动场景。同一个 App 的不同窗口各有自己的场景。
+    public static func expiredAutoSolos(_ contexts: [WorkContext], live: [WindowInfo], showing: Set<String>,
+                                        seen: inout Set<String>, usedAt: [String: Date], now: Date = Date(),
+                                        isHidden: (String) -> Bool, exists: (UInt32) -> Bool = { _ in false }) -> [String] {
+        guard !live.isEmpty else { return [] }   // 锁屏、AX 暂时不可用
+        let running = Set(live.map(\.bundleID))
+        var expired: [String] = []
+        for c in contexts where c.autoSolo == true && !c.members.isEmpty {
+            guard let pl = c.plan?.first else { continue }
+            let members = (pl.members + (pl.stacks ?? []).flatMap { $0 }).filter { !$0.bundleID.isEmpty }
+            guard !members.isEmpty else { continue }
+            // 同一 App、甚至标题也相同的另一个窗口，不能替从没打开过的场景登记为「本次见过」。
+            let observed = members.contains { m in
+                if let id = m.lastWindowID { return live.contains { $0.id == id && $0.bundleID == m.bundleID } }
+                return !ContextResolver.resolve([m], in: live).isEmpty
+            }
+            if observed { seen.insert(c.id) }
+            guard seen.contains(c.id), !showing.contains(c.id), now.timeIntervalSince(usedAt[c.id] ?? .distantPast) >= 4,
+                  members.allSatisfy({ !running.contains($0.bundleID) && !isHidden($0.bundleID) && $0.lastWindowID.map(exists) != true }) else { continue }
+            expired.append(c.id)
+        }
+        return expired
+    }
+
     /// 一个场景只管一块屏。旧的 / AI 给的「一个场景跨两块屏」拆成两个独立场景 + 一个组合
     public static func split(_ contexts: [WorkContext]) -> (contexts: [WorkContext], combos: [SceneCombo]) {
         var out: [WorkContext] = []

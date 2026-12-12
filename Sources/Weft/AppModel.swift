@@ -28,7 +28,14 @@ final class AppModel: ObservableObject {
     @Published var windows: [WindowInfo] = [] { didSet { sceneAssignCache = nil } }
     @Published var thumbs: [UInt32: NSImage] = [:]
     @Published var predictions: [UInt32: Double] = [:]
-    @Published var contexts: [WorkContext] = [] { didSet { sceneAssignCache = nil } }
+    @Published var contexts: [WorkContext] = [] {
+        didSet {
+            sceneAssignCache = nil
+            hasScenes = contexts.contains { $0.plan?.count == 1 }
+        }
+    }
+    /// HID 按键截取只读开关，不在回调里遍历场景。
+    private(set) var hasScenes = false
     /// 所有场景一起认出来的窗口（场景 id → 成员摊平后每个对应的窗口 / 是不是认得准）。窗口列表或场景一变就重算
     var sceneAssignCache: [String: (ids: [UInt32?], sure: [Bool])]?
     /// 这次运行里见过的窗口（判断「窗口没了」是你这次关掉的，还是重启后 / App 刚重开、只是还没认出来）
@@ -46,10 +53,17 @@ final class AppModel: ObservableObject {
     var stageWasOn = false
     /// 刚摆出来、还有窗口没到的场景（App 正在启动）：窗口一出现就补进格子，到时间就不等了
     var pendingFill: [String: Date] = [:]
+    /// 唤醒中的目标还没落位，不能把眼前的旧窗口同步到它的场景里。
+    var wakingScene: [String: String] = [:]
+    var launchingApps = Set<String>()
     /// 场景组合（几块屏同时摆）
     @Published var combos: [SceneCombo] = []
     /// 每块屏现在摆着哪个场景（屏幕 → 场景 id）。这块屏上的调整会自动存进这个场景
-    @Published var showingScene: [String: String] = [:]
+    @Published var showingScene: [String: String] = [:] {
+        didSet {
+            if oldValue != showingScene { stage.clearHistory() }
+        }
+    }
     /// 每个位置（笔记本 / 扩展屏1…）上次摆的属于它自己的场景：屏插回来 / 换了显示器时照这个摆回去
     var roleShowing: [String: String] = [:]
     /// 上次看到的「位置 → 显示器」
@@ -96,7 +110,7 @@ final class AppModel: ObservableObject {
 
     // 舞台
     @Published var stageActive = false
-    @Published var stageRevision = 0
+    @Published var stageRevision = 0 { didSet { onStageRevision() } }
 
     // AI 排布
     @Published var arranging = false
@@ -143,10 +157,21 @@ final class AppModel: ObservableObject {
     func color(_ i: Int) -> Color { Self.palette[((i % Self.palette.count) + Self.palette.count) % Self.palette.count] }
 
     init() {
-        let db = store.load(ContextDB.self, "contexts.json") ?? ContextDB()
+        let db: ContextDB
+        switch store.loadResult(ContextDB.self, "contexts.json", protectOnFailure: true) {
+        case .missing: db = ContextDB()
+        case .loaded(let value): db = value
+        case .failed(let error, let backup):
+            let status = backup.map { "已备份到 \($0.lastPathComponent)" } ?? "备份失败，原文件已保留"
+            let message = "场景库读取失败，已暂停保存场景。\(status)"
+            NSLog("[Weft] %@ (%@)", message, error.localizedDescription)
+            DispatchQueue.main.async { Toast.show(message, seconds: 8) }
+            return   // 不能从空库执行迁移、导入旧回收站或安排异步保存
+        }
         // 以前「一个场景跨两块屏」：拆成每块屏一个场景 + 一个组合（场景不绑屏幕，可以自由组合）
         let split = SceneBook.split(db.contexts)
         contexts = split.contexts
+        hasScenes = !scenes.isEmpty
         combos = (db.combos ?? []) + split.combos
         pinned = db.pinned
         trash = (db.trash ?? []).filter { ($0.removedAt ?? .distantPast) > Date().addingTimeInterval(-7 * 86400) }
@@ -203,6 +228,7 @@ final class AppModel: ObservableObject {
         let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!) > 600
         habits.observe(focused: system.focusedWindow(), away: idle)
         tick += 1
+        if !stageActive && !wakingScene.isEmpty { fillPending() }
         if tick % 10 == 5 { freshenThumbs() }
         // 每 4 秒看一眼有没有窗口被关掉（非舞台模式才额外枚举；舞台模式由 stageTimer 顺带对账，避免多定时器重复全量扫窗口）
         if tick % 4 == 0 && !stageActive && system.canObserve {
@@ -294,13 +320,11 @@ final class AppModel: ObservableObject {
         tempFloatingApps.append(bid)
         stage.tempFloatingBundles = Set(tempFloatingApps)
         // 如果这个窗口现在占着一个临时独享屏，放手并把刚才离开的工作区摆回它下面，让它真正浮在工作区之上
-        if let w, stageActive, let (u, _) = stage.locate(w.id) {
-            stage.letGo(w.id)
-            if showingScene[u] == nil, let prevID = lastSceneBeforeTemp[u], let prev = contexts.first(where: { $0.id == prevID }) {
+        if let w {
+            if let u = stage.releaseTempSolo(w.id, showingScene: showingScene),
+               let prevID = lastSceneBeforeTemp.removeValue(forKey: u), let prev = contexts.first(where: { $0.id == prevID }) {
                 applyScene(prev, on: u, quiet: true)
             }
-            system.focus(w.id)
-        } else if let w {
             if system.isAppHidden(bundleID: bid) { system.unhideApp(bundleID: bid) }
             system.focus(w.id)
         }
@@ -468,7 +492,7 @@ final class AppModel: ObservableObject {
                 // 记下「从哪来」：只认真实窗口（有的 App 报告的焦点窗口是隐藏小窗），取不到就用最近用过的
                 slotFrom = current.flatMap { system.isCached($0) && window($0) != nil ? $0 : nil }
                     ?? habits.mru.first { $0 != b.windowID && system.isCached($0) }
-                Toast.show("\(n) · \(b.appName)\(b.title.isEmpty || b.title == b.appName ? "" : " · " + String(b.title.prefix(24)))", seconds: 0.8)
+                Toast.show("\(n) · \(DemoMode.windowLabel(b.appName, title: b.title))", seconds: 0.8)
                 slotRevision += 1
                 return
             }
@@ -492,7 +516,7 @@ final class AppModel: ObservableObject {
             }
             slotFrom = current.flatMap { c in live.contains { $0.id == c } ? c : nil } ?? habits.mru.first { id in live.contains { $0.id == id } }
             focus(w)
-            Toast.show("\(n) · \(w.appName)\(w.title.isEmpty || w.title == w.appName ? "" : " · " + String(w.title.prefix(24)))", seconds: 0.8)
+            Toast.show("\(n) · \(DemoMode.windowLabel(w.appName, title: w.title))", seconds: 0.8)
         case .app(let bid, let name):
             slotFrom = current
             if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid) {
@@ -522,7 +546,7 @@ final class AppModel: ObservableObject {
     func pinSlot(_ n: Int, window: WindowInfo? = nil) {
         guard let w = window ?? system.focusedWindow() ?? currentWindow else { Toast.show("没有可以钉住的窗口"); return }
         let old = slots.assign(n, displayable(w))
-        let name = w.title.isEmpty || w.title == w.appName ? w.appName : "\(w.appName) · \(w.title.prefix(20))"
+        let name = DemoMode.windowLabel(w.appName, title: w.title, limit: 20)
         Toast.show("📌 \(name) → \(slotKey)\(n)" + (old.map { "（替换了 \($0.appName)）" } ?? ""), seconds: 1.8)
         slotRevision += 1
     }
@@ -559,7 +583,7 @@ final class AppModel: ObservableObject {
         if stageActive && stage.isOnStage(id) { stage.dismiss(id); stageChanged() }
         stash.stash(w)
         stashed = stash.entries
-        Toast.show("⏳ 稍后处理：\(w.title.isEmpty ? w.appName : w.title) · 在侧栏里等你", seconds: 1.8)
+        Toast.show("⏳ 稍后处理：\(w.shownTitle) · 在侧栏里等你", seconds: 1.8)
     }
 
     func togglePin(_ w: WindowInfo) {
@@ -597,7 +621,7 @@ final class AppModel: ObservableObject {
     }
 
     func short(_ w: WindowInfo) -> String {
-        let t = w.title.isEmpty ? w.appName : w.title
+        let t = w.shownTitle
         return t.count > 14 ? String(t.prefix(14)) + "…" : t
     }
 
@@ -636,7 +660,12 @@ final class AppModel: ObservableObject {
     /// 撤销上一步舞台操作（换了谁、换了版式、拖了位置……）
     func undoStage() {
         guard stageActive else { return }
-        if stage.undo() { stageChanged(); refocusStage(); syncScenes(); Toast.show("↶ 回到上一步", seconds: 1.0) } else { Toast.show("没有可以撤销的了", seconds: 1.0) }
+        let scenes = showingScene
+        guard stage.undo() else { Toast.show("没有可以撤销的了", seconds: 1.0); return }
+        stageChanged()
+        refocusStage()
+        if showingScene == scenes { syncScenes() }
+        Toast.show("↶ 回到上一步", seconds: 1.0)
     }
 
     /// 一键归位：乱了就按它
@@ -669,7 +698,7 @@ final class AppModel: ObservableObject {
         var n = 0
         // 焦点变化靠通知即时响应（⌘Tab、点 Dock）；定时器只做兜底和每 2 秒一次的对账
         // 焦点一变（关了窗口、切了 App）就顺手对一次账：关窗后格子能马上补位，平时的对账就可以放慢
-        system.onFocusChange = { [weak self] in MainActor.assumeIsolated { self?.checkStageFocus(); self?.reconcileSoon = true } }
+        system.onFocusChange = { [weak self] in MainActor.assumeIsolated { self?.stageFocusNotified() } }
         if launchObserver == nil {
             launchObserver = NSWorkspace.shared.notificationCenter.addObserver(
                 forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] note in
@@ -683,7 +712,7 @@ final class AppModel: ObservableObject {
                 guard let model = self else { return }
                 // App 激活后它的焦点窗口要过一小会儿才稳定
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak model] in
-                    MainActor.assumeIsolated { if model?.missionControlPause() == false { model?.checkStageFocus(); model?.reconcileSoon = true } }
+                    model?.stageFocusNotified()
                 }
             }
         }
@@ -715,8 +744,8 @@ final class AppModel: ObservableObject {
                     if !self.closeWatch.isEmpty && !live.isEmpty { self.noteClosedWindows(before: self.closeWatch, live: live) }
                     if !live.isEmpty { self.closeWatch = live }
                     if self.stage.stages != before.0 || self.stash.entries != before.1 { self.stageChanged() }
-                    if !self.settings.freeFloatUnassigned || self.contexts.contains(where: { $0.autoSolo == true }) { self.reapAutoSolos() }
-                    self.fillPending()
+                    self.reapAutoSolos(live: live)
+                    self.fillPending(live: live)
                 }
             }
         }
@@ -788,7 +817,7 @@ final class AppModel: ObservableObject {
                 guard let top, top != w.id, stage.canStack(display: d.uuid, slot: i), let t = window(top) else { continue }
                 let n = st.depth(i) + 1
                 let screen = multi ? "\(role(of: d.uuid).map(DisplayProfile.roleName) ?? "屏幕") · " : ""
-                out.append(("\(screen)\(t.appName)\(t.title.isEmpty ? "" : "「\(t.title.prefix(18))」")上面\(n > 1 ? "（已叠 \(n) 个）" : "")", d.uuid, i))
+                out.append(("\(screen)\(DemoMode.windowLabel(t.appName, title: t.title, limit: 18))上面\(n > 1 ? "（已叠 \(n) 个）" : "")", d.uuid, i))
             }
         }
         return out
@@ -954,6 +983,12 @@ final class AppModel: ObservableObject {
     private var reconcileSoon = false
     private var lastStuckCheck = Date.distantPast
 
+    private func stageFocusNotified() {
+        guard stageActive, !missionControlPause() else { return }
+        checkStageFocus()
+        reconcileSoon = true
+    }
+
     private func checkStageFocus() {
         guard stageActive, let id = system.focusedWindow()?.id else { return }
         // 键盘焦点停在后台（屏幕外）的窗口上 = 一定不对（你打的字进了看不见的窗口）：即使是同一个窗口，也每秒重新判断一次
@@ -963,9 +998,9 @@ final class AppModel: ObservableObject {
         lastStageFocus = id
         onBackdropUpdate()
         switch stage.focusChanged(id) {
-        case .promoted: stageChanged()
+        case .promoted: lastClick = nil; stageChanged()
         case .later: lastStageFocus = nil   // Weft 刚摆完窗口，等一下再判断，别把这次切换丢了
-        case .onStage, .ignored: break
+        case .onStage, .ignored: lastClick = nil
         }
     }
 
@@ -978,7 +1013,9 @@ final class AppModel: ObservableObject {
         if let o = launchObserver { NSWorkspace.shared.notificationCenter.removeObserver(o); launchObserver = nil }
         stageActive = false
         stageWasOn = false
+        lastClick = nil
         pendingFill.removeAll()
+        wakingScene.removeAll()
         for id in Set(showingScene.values) { dropIfBlank(id) }
         handMoved.removeAll(); pendingLeft.removeAll()
         showingScene.removeAll()
@@ -992,7 +1029,6 @@ final class AppModel: ObservableObject {
     func stageChanged() {
         if stashed != stash.entries { stashed = stash.entries }
         stageRevision += 1
-        onStageRevision()
     }
     var onStageRevision: () -> Void = {}
 
@@ -1161,6 +1197,7 @@ final class AppModel: ObservableObject {
     }
 
     func saveContexts() {
+        guard !store.isReadOnly("contexts.json") else { return }
         var db = ContextDB()
         db.contexts = contexts
         db.pinned = pinned

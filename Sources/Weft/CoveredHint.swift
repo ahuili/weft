@@ -23,6 +23,8 @@ final class CoveredHint {
         TickCoordinator.shared.register("coveredHint") { [weak self] in self?.check() }
     }
 
+    func dismissHints() { show([:]) }
+
     /// 扫描各块屏上被台上窗口挡住的小窗口 / 弹窗（所有舞台模式均生效，包含原生隐藏模式）
     private func scanCovered(useFresh: Bool = false) -> (found: [String: [WindowInfo]], stillCovered: Set<UInt32>) {
         guard model.stageActive, model.system.canObserve else { return ([:], []) }
@@ -79,7 +81,7 @@ final class CoveredHint {
         }
         ignored.subtract(target.map(\.id))
         bring(target)
-        let names = target.prefix(3).map { $0.title.isEmpty ? $0.appName : "\($0.appName)「\($0.title.prefix(16))」" }.joined(separator: "、")
+        let names = target.prefix(3).map { DemoMode.windowLabel($0.appName, title: $0.title, limit: 16) }.joined(separator: "、")
         Toast.show("🪟 已弹出 \(target.count) 个小窗口：\(names)", seconds: 1.8)
         check()
         return target.count
@@ -119,7 +121,8 @@ final class CoveredHint {
     /// 拿到最前面：一个个点过去，最后点的在最上面
     private func bring(_ ws: [WindowInfo]) {
         for w in ws.sorted(by: { $0.zIndex > $1.zIndex }) { model.system.focus(w.id) }
-        model.stageLog.append(AppModel.clock.string(from: Date()) + " 被挡住的小窗口拿到前面：" + ws.map { $0.title.isEmpty ? $0.appName : "\($0.appName)「\($0.title.prefix(20))」" }.joined(separator: "、"))
+        let names = ws.map { DemoMode.windowLabel($0.appName, title: $0.title, limit: 20) }.joined(separator: "、")
+        model.stageLog.append(AppModel.clock.string(from: Date()) + " 被挡住的小窗口拿到前面：" + names)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in self?.check() }
     }
 
@@ -156,7 +159,7 @@ private struct CoveredHintView: View {
     }
 
     private var label: String {
-        let names = windows.map { DemoMode.on || $0.title.isEmpty ? $0.appName : "\($0.appName)「\($0.title.prefix(16))」" }
+        let names = windows.map { DemoMode.windowLabel($0.appName, title: $0.title, limit: 16) }
         let head = names.prefix(2).joined(separator: "、")
         return "被挡住了：" + head + (names.count > 2 ? " 等 \(names.count) 个" : "")
     }

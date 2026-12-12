@@ -71,6 +71,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { self.deck.showPicker(display: u, slot: slot) }
         }
         model.onStageRevision = { [weak self] in
+            self?.deck.cancelStaleWheel()
             self?.deck.refreshPlaceholders()
             self?.curtain.refreshReactive(animated: true)
         }
@@ -138,6 +139,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         scenes.openStudio = { [weak self] id, new in self?.studio.show(select: id, new: new) }
         setupSceneGestures()
         covered.start()
+        demo.onChange = { [weak self] in
+            guard let self else { return }
+            Toast.dismiss()
+            self.covered.dismissHints()
+            self.model.thumbnails.invalidate()
+            self.model.thumbs = [:]
+            self.model.system.willSetFrame = DemoMode.on ? { [weak self] id, f in
+                guard Thread.isMainThread else { return }
+                MainActor.assumeIsolated { self?.demo.willMove(id, to: f) }
+            } : nil
+            self.model.refresh()
+        }
+        if DemoMode.on { demo.set(true) }
         // 上次开着舞台关机 / 退出的：等窗口出来，每块屏摆回上次的场景
         model.restoreSession()
         DockPresence.install()
@@ -181,7 +195,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func setupSceneGestures() {
         let on: () -> Bool = { [weak self] in
             guard let m = self?.model else { return false }
-            return m.settings.sceneSwipe && m.stageActive && !m.scenes.isEmpty
+            return m.settings.sceneSwipe && m.stageActive && m.hasScenes
         }
         sceneKeys.enabled = on
         sceneKeys.log = { [weak self] m in self?.model.stageLog.append(AppModel.clock.string(from: Date()) + " " + m) }
@@ -290,9 +304,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // 演示模式（录视频用）：demo on|off
         case "demo":
             demo.set(a.count < 2 || a[1] != "off")
-            model.system.willSetFrame = DemoMode.on ? { [weak self] id, f in guard Thread.isMainThread else { return }; MainActor.assumeIsolated { self?.demo.willMove(id, to: f) } } : nil
-            model.thumbnails.prune(keep: []); model.thumbs = [:]
-            model.refresh()
         // 场景切换器：scenes <屏幕序号> 打开；scenes-move <步数>；scenes-apply；scenes-hide
         case "scenes": if a.count > 1, let n = Int(a[1]), ds.indices.contains(n) { scenes.show(display: ds[n].uuid) } else { scenes.show() }
         case "scenes-move": if a.count > 1, let n = Int(a[1]) { scenes.move(n) }
@@ -575,7 +586,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 var out = "busy=\(model.organizing) msg=\(model.aiMessage ?? "-")\nsummary=\(model.deskSummary ?? "-")\nfloating=\(model.proposedFloating) \(model.floatingReason)\n"
                 for p in model.proposal ?? [] {
                     out += "\(p.emoji) \(p.name) — \(p.reason)\n"
-                    for sc in p.scenes { out += "   屏\(sc.displayIndex) \(sc.spec.layout) " + sc.windowIDs.map { id in model.window(id).map { "\($0.appName)[\(Int($0.frame.width))]:\($0.title.prefix(24))" } ?? "\(id)" }.joined(separator: " | ") + "\n" }
+                    for sc in p.scenes { out += "   屏\(sc.displayIndex) \(sc.spec.layout) " + sc.windowIDs.map { id in model.window(id).map { "\($0.appName)[\(Int($0.frame.width))]:\($0.shownTitle.prefix(24))" } ?? "\(id)" }.joined(separator: " | ") + "\n" }
                 }
                 out += "combos:\n" + model.combos.map { "  linked=\($0.isLinked) \($0.name)" }.joined(separator: "\n") + "\nfloatingApps=\(model.settings.floatingApps)\n"
                 try? out.write(toFile: a[1], atomically: true, encoding: .utf8)
@@ -629,7 +640,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     out += "  spec=\(s.spec.layout.rawValue) ratio=\(s.spec.ratio) mirrored=\(s.spec.mirrored) active=\(s.active) locked=\(s.locked.sorted())\n"
                     for (j, id) in s.slots.enumerated() {
                         let w = id.flatMap { model.window($0) }
-                        out += "  slot\(j) \(id.map(String.init) ?? "empty") \(w?.appName ?? "?") \(w?.title.prefix(30) ?? "") actual=\(w?.frame ?? .zero) target=\(j < fr.count ? fr[j] : .zero)\n"
+                        out += "  slot\(j) \(id.map(String.init) ?? "empty") \(w?.appName ?? "?") \(w?.shownTitle.prefix(30) ?? "") actual=\(w?.frame ?? .zero) target=\(j < fr.count ? fr[j] : .zero)\n"
                     }
                 }
             }
@@ -646,7 +657,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     out += "  \(w.id) \(w.appName) frame=\(w.frame) disp=\(w.displayUUID?.prefix(4) ?? "-") ax=\(w.axAvailable) min=\(w.isMinimized) fixed=\(w.fixedSize ?? false) stageable=\(model.stage.stageable(w)) stashed=\(model.stash.isStashed(w.id)) onStage=\(model.stage.isOnStage(w.id))\n"
                 }
             }
-            out += "--- stage log ---\n" + model.stageLog.suffix(80).joined(separator: "\n") + "\n"
+            if !DemoMode.on { out += "--- stage log ---\n" + model.stageLog.suffix(80).joined(separator: "\n") + "\n" }
             let path = a.count > 1 ? a[1] : NSTemporaryDirectory() + "weft-dump.txt"
             try? out.write(toFile: path, atomically: true, encoding: .utf8)
         case "prune-scenes":

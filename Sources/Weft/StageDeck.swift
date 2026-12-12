@@ -249,7 +249,7 @@ final class StageDeck {
     // MARK: 转轮（⌥ + 滚轮）
 
     private var tap: CFMachPort?
-    private var wheel: (display: String, slot: Int, ring: [WindowInfo], index: Int)?
+    private var wheel: (target: StageWheelTarget, ring: [WindowInfo], index: Int)?
     /// 这次转轮是在一摞里翻（不换窗口，只选哪个翻到最上面）
     private var fanMode = false
     private var fan: NSPanel?
@@ -323,30 +323,33 @@ final class StageDeck {
     }
 
     private func beginWheel(_ u: String, _ j: Int) -> Bool {
+        let target = StageWheelTarget(display: u, slot: j, revision: model.stageRevision)
+        guard model.stageActive, let st = target.stage(in: model.stage.stages, revision: model.stageRevision),
+              st.slots.indices.contains(j) else { return false }
         // 叠着的格子：在这一摞里翻
-        if let st = model.stage.stage(for: u), st.depth(j) > 0, let top = st.slots[j] {
+        if st.depth(j) > 0, let top = st.slots[j] {
             closePicker()
             let ids = [top] + (st.stacks[top] ?? []).reversed()
             let ring = ids.compactMap { model.window($0) }
             guard ring.count > 1 else { return false }
             fanMode = true
-            wheel = (u, j, ring, 0)
+            wheel = (target, ring, 0)
             accum = 0
             showFan()
             return true
         }
         fanMode = false
-        if model.stage.stage(for: u)?.locked.contains(j) == true { Toast.show("🔒 这个格子锁住了", seconds: 0.9); return false }
+        if st.locked.contains(j) { Toast.show("🔒 这个格子锁住了", seconds: 0.9); return false }
         closePicker()
         // 不在 CGEventTap 回调里同步枚举全部窗口（会阻塞事件流并导致 tap 超时禁用）；若列表为空才异步补刷
         if model.windows.isEmpty { DispatchQueue.main.async { [weak self] in self?.model.refresh(captureThumbs: false) } }
-        let cur = model.stage.stage(for: u)?.slots[j].flatMap { id in model.window(id) }
+        let cur = st.slots[j].flatMap { id in model.window(id) }
         // 已知放不下的宽窗口不进转轮（免得把旁边的窗口挤扁）
         let width = model.stage.slotFrames(u).dropFirst(j).first?.width ?? .greatestFiniteMagnitude
         let ring = ([cur].compactMap { $0 } + model.stageCandidates(for: u).filter { model.stage.fits($0.id, width: width) }).prefix(14)
         guard ring.count > 1 else { Toast.show("没有别的窗口可换", seconds: 0.9); return false }
         // 空格子：第一下就放第一个候选
-        wheel = (u, j, Array(ring), cur == nil ? -1 : 0)
+        wheel = (target, Array(ring), cur == nil ? -1 : 0)
         accum = 0
         showHUD()
         return true
@@ -380,12 +383,13 @@ final class StageDeck {
 
     private func slotAt(_ p: CGPoint, titleBarOnly: Bool = false) -> (String, Int)? {
         for d in model.system.profile().displays where d.frame.contains(p) {
-            guard model.stage.stage(for: d.uuid) != nil else { return nil }
+            guard let st = model.stage.stage(for: d.uuid) else { return nil }
             let tops = model.stage.slotFrames(d.uuid)
             for (j, f) in model.stage.baseSlotFrames(d.uuid).enumerated() where f.contains(p) {
                 // 叠放时：从整摞的顶边到最上面那个窗口的标题栏，都算（露出来的边在这里面）
                 // 空格子上没有 App，整格都算
-                let empty = model.stage.stage(for: d.uuid)?.slots.dropFirst(j).first.flatMap { $0 } == nil
+                guard st.slots.indices.contains(j) else { return nil }
+                let empty = st.slots[j] == nil
                 if titleBarOnly, !empty, j < tops.count, p.y > tops[j].minY + Self.titleBarZone { return nil }
                 return (d.uuid, j)
             }
@@ -406,6 +410,7 @@ final class StageDeck {
     }
 
     private func turn(to i: Int) {
+        cancelStaleWheel()
         guard var w = wheel, w.ring.indices.contains(i) else { return }
         w.index = i
         wheel = w
@@ -413,31 +418,49 @@ final class StageDeck {
             withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) { fanState.index = i }
             return
         }
-        let target = w.ring[w.index]
-        model.assignStageSlot(display: w.display, slot: w.slot, with: target)
+        // 自己换窗会同步产生一次舞台更新，只有这一次可以接着滚。
+        wheel?.target.revision += 1
+        model.assignStageSlot(display: w.target.display, slot: w.target.slot, with: w.ring[i])
+        guard wheel != nil else { return }
         hudState.ring = w.ring
         hudState.index = w.index
         refreshPlaceholders()
     }
 
+    func cancelStaleWheel() {
+        guard let w = wheel else { return }
+        if !model.stageActive || w.target.stage(in: model.stage.stages, revision: model.stageRevision) == nil { cancelWheel() }
+    }
+
+    private func cancelWheel() {
+        wheel = nil
+        fanMode = false
+        accum = 0
+        hud?.orderOut(nil)
+        fan?.orderOut(nil)
+    }
+
     private func endWheel() {
         guard let w = wheel else { return }
+        guard model.stageActive, let st = w.target.stage(in: model.stage.stages, revision: model.stageRevision),
+              st.slots.indices.contains(w.target.slot) else { cancelWheel(); return }
         wheel = nil
         if fanMode {
             fanMode = false
             hideFan()
-            let pick = w.ring[max(0, w.index)].id
+            guard w.ring.indices.contains(w.index) else { return }
+            let pick = w.ring[w.index].id
             if w.index > 0, model.stage.raiseInStack(pick) { model.stageChanged(); model.syncScenes() }
             else { model.system.focus(pick) }
             return
         }
         hud?.orderOut(nil)
-        if let id = model.stage.stage(for: w.display)?.slots[w.slot] { model.system.focus(id) }
+        if let id = st.slots[w.target.slot] { model.system.focus(id) }
     }
 
     /// 一摞窗口斜着展开（像翻唱片），盖在这一格上
     private func showFan() {
-        guard let w = wheel, let f = model.stage.baseSlotFrames(w.display).dropFirst(w.slot).first else { return }
+        guard let w = wheel, let f = model.stage.baseSlotFrames(w.target.display).dropFirst(w.target.slot).first else { return }
         fanState.ring = w.ring
         fanState.index = 0
         model.thumbnails.refresh(w.ring.map(\.id), maxWidth: 700) { [weak self] new in
@@ -466,7 +489,7 @@ final class StageDeck {
     }
 
     private func showHUD() {
-        guard let w = wheel, let f = model.stage.slotFrames(w.display).dropFirst(w.slot).first else { return }
+        guard let w = wheel, let f = model.stage.slotFrames(w.target.display).dropFirst(w.target.slot).first else { return }
         hudState.ring = w.ring
         hudState.index = max(0, w.index)
         let p = hud ?? {
@@ -537,7 +560,7 @@ final class StageDeck {
         hideDropPreview()
         hideLayoutPicker()
         closePicker()
-        endWheel()
+        cancelWheel()
         for p in holders.values { p.orderOut(nil) }
         holders.removeAll()
     }

@@ -23,7 +23,11 @@ final class FakeWindows: WindowActions {
     init(_ w: [WindowInfo], _ p: DisplayProfile) { wins = w; prof = p }
     /// 模拟锁屏：AX 看不到任何窗口，但窗口都还在
     var locked = false
-    func windows() -> [WindowInfo] { locked ? [] : wins }
+    var omitHidden = false
+    func windows() -> [WindowInfo] {
+        guard !locked else { return [] }
+        return omitHidden ? wins.filter { !hiddenBundles.contains($0.bundleID) } : wins
+    }
     func exists(_ id: UInt32) -> Bool { wins.contains { $0.id == id } }
     var canObserve: Bool { !locked }
     func profile() -> DisplayProfile { prof }
@@ -1129,6 +1133,180 @@ do {
     hfStage.applySlots([(display: laptop.uuid, spec: StageSpec(.focus), slots: [otherWin.id], stacks: [:])])
     check(hfFake.isAppHidden(bundleID: hfW[0].bundleID), "hybridFocus 切走后被替换下来的旧 App 必须原生隐藏")
     check(!hfFake.isAppHidden(bundleID: otherWin.bundleID), "新切上的场景 App 保持可见")
+}
+
+// MARK: - 场景数据保护
+
+do {
+    let dir = tmp.appendingPathComponent("context-protection")
+    let store = Store(dir: dir)
+    let name = "contexts.json", file = dir.appendingPathComponent(name)
+    if case .missing = store.loadResult(ContextDB.self, name, protectOnFailure: true) {
+        check(!store.isReadOnly(name), "首次运行没有场景库，允许创建")
+    } else { check(false, "缺失的场景库必须和读取失败区分") }
+
+    let json = #"{"contexts":[{"id":"a","name":"代码","emoji":"💻","color":1,"members":[],"layouts":{},"backdrop":"futureLook"},{"id":"b","name":"笔记","emoji":"📝","color":2,"members":[],"layouts":{},"backdrop":"grid"}],"pinned":[]}"#
+    try Data(json.utf8).write(to: file)
+    if case .loaded(let db) = store.loadResult(ContextDB.self, name, protectOnFailure: true) {
+        check(db.contexts.map(\.id) == ["a", "b"] && db.contexts.map(\.backdrop) == [nil, .grid], "未知背景只降级当前场景，其余场景照常读取")
+        check(!store.isReadOnly(name), "未知背景不会触发坏库保护")
+    } else { check(false, "单个未知背景不能导致整库读取失败") }
+    let settings = try JSONDecoder().decode(WeftSettings.self, from: Data(#"{"curtainLook":"futureLook","stageGap":17}"#.utf8))
+    check(settings.curtainLook == WeftSettings().curtainLook && settings.stageGap == 17, "全局背景未知时只回退该项设置")
+
+    let broken = Data(#"{"contexts":[{"id":"a","name":"不能丢"}"#.utf8)
+    try broken.write(to: file)
+    if case .failed(_, let backup) = store.loadResult(ContextDB.self, name, protectOnFailure: true) {
+        check(store.isReadOnly(name), "损坏的场景库立即禁写")
+        check(backup?.lastPathComponent.hasPrefix("contexts.corrupt-") == true && backup?.pathExtension == "json"
+              && backup.flatMap { try? Data(contentsOf: $0) } == broken, "坏库备份逐字节保留原件")
+    } else { check(false, "坏库不能当成首次运行") }
+    var empty = ContextDB()
+    empty.soloMigrated = true
+    store.save(empty, name)
+    check((try? Data(contentsOf: file)) == broken, "迁移保存不能覆盖损坏的原件")
+    settings.save(store)
+    check(WeftSettings.load(store).stageGap == 17, "场景库禁写不影响其他文件")
+} catch { check(false, "场景库保护测试异常：\(error)") }
+
+do {
+    func scene(_ w: WindowInfo, auto: Bool) -> WorkContext {
+        var c = WorkContext(id: String(w.id), name: w.appName, emoji: "🪟", color: 0, members: [ContextResolver.member(w)])
+        c.autoSolo = auto
+        c.plan = [ScenePlacement(displayUUID: external.uuid, displayIndex: 1, spec: StageSpec(.focus), members: c.members)]
+        return c
+    }
+    let formal = scene(ws[0], auto: false), auto = scene(ws[1], auto: true)
+    var seen = Set<String>()
+    func expired(_ live: [WindowInfo], showing: Set<String> = [], hidden: Bool = false, recent: Bool = false) -> [String] {
+        SceneBook.expiredAutoSolos([formal, auto], live: live, showing: showing, seen: &seen,
+                                  usedAt: recent ? [auto.id: Date()] : [:], isHidden: { _ in hidden })
+    }
+    let others = ws.filter { $0.bundleID != ws[0].bundleID }
+    check(expired(others).isEmpty, "重启后尚未见过的自动场景先保留")
+    var sameTitle = ws[0]
+    sameTitle.title = ws[1].title
+    check(expired(others + [sameTitle]).isEmpty && seen.isEmpty && expired(others).isEmpty, "同 App 同标题的另一扇窗口不能让旧场景误入回收队列")
+    check(expired(ws).isEmpty && seen == [auto.id], "正式和自动场景各有一个 Chrome 窗口，不按 App 去重")
+    check(expired(others, showing: [auto.id]).isEmpty && expired(others, hidden: true).isEmpty, "正在显示或原生隐藏时不回收")
+    check(expired([]).isEmpty && expired(others, recent: true).isEmpty, "窗口枚举失败或刚切过的自动场景不回收")
+    let stillExists = SceneBook.expiredAutoSolos([auto], live: others, showing: [], seen: &seen, usedAt: [:],
+                                                isHidden: { _ in false }, exists: { $0 == ws[1].id })
+    check(stillExists.isEmpty, "AX 漏掉窗口但窗口服务器仍能找到时不回收")
+    check(expired(others) == [auto.id], "退出后只将旧自动场景送往回收站")
+
+    let members = formal.members + auto.members + [ContextResolver.member(others[0]), .init(bundleID: "", title: "")]
+    func candidates(_ enabled: Bool, wake: Bool, dormant: Bool, inFlight: Set<String> = []) -> Set<String> {
+        SceneBook.launchCandidates(members, autoLaunchMissing: enabled, wakeRequested: wake, dormant: dormant, inFlight: inFlight)
+    }
+    check(candidates(false, wake: false, dormant: false).isEmpty, "关闭自动打开后，混合场景不启动缺失 App")
+    check(candidates(false, wake: true, dormant: false).isEmpty, "混合场景不允许借用休眠场景的唤醒权限")
+    check(candidates(false, wake: false, dormant: true).isEmpty, "被动恢复休眠场景不启动 App")
+    check(candidates(false, wake: true, dormant: true) == [ws[0].bundleID, others[0].bundleID], "明确唤醒休眠场景时，同一 App 只启动一次")
+    check(candidates(true, wake: false, dormant: false, inFlight: [ws[0].bundleID]) == [others[0].bundleID], "开启自动打开也跳过在途启动请求")
+}
+
+// MARK: - 工作区切换、快捷分屏与交互边界
+
+do {
+    let f = FakeWindows(sampleWindows(both), both)
+    let stash = StashManager(actions: f, store: Store(dir: tmp.appendingPathComponent("scene-boundaries")))
+    let st = StageManager(actions: f, stash: stash)
+    let u = laptop.uuid
+    st.verifyDelay = 0
+    func w(_ id: UInt32) -> WindowInfo { f.wins.first { $0.id == id }! }
+    st.applySlots([(u, StageSpec(.focus), [31], [:])], switchingScene: true)
+    st.present(w(21), on: u)
+    check(st.canUndo, "场景 A 内的编辑可以撤销")
+    st.applySlots([(u, StageSpec(.split), [13, 41], [:]), (external.uuid, StageSpec(.full), [11], [:])], switchingScene: true)
+    let b = st.stages
+    check(!st.canUndo && !st.undo() && st.stages == b && st.stages[u]?.windows == [13, 41], "A → B → 撤销不会把 A 的窗口同步到 B")
+    st.swap(display: u, 0, 1)
+    check(st.undo() && st.stages == b && !st.undo(), "场景 B 仍能撤销自己的编辑，不能跨过切换边界")
+    f.wins.removeAll { $0.id == 13 }
+    st.reconcile()
+    check(st.stages[u]?.windows == [41], "B 关窗不会从 A 的槽位历史补回窗口")
+    let applied = st.applySlots([(u, StageSpec(.focus), [999], [:])], switchingScene: true)
+    check(applied.isEmpty && st.stages[u]?.windows == [41], "落位前窗口消失时，不能将旧舞台认作新场景")
+    st.setSpec(StageSpec(.full), display: u)
+    check(st.canUndo && st.exit() && !st.canUndo, "退出舞台后清空历史")
+    st.enter(focused: 21)
+    check(!st.undo(), "重新进入舞台不会恢复上次会话的窗口")
+}
+
+do {
+    let f = FakeWindows(sampleWindows(both), both)
+    let st = StageManager(actions: f, stash: StashManager(actions: f, store: Store(dir: tmp.appendingPathComponent("safe-snap"))))
+    st.verifyDelay = 0
+    st.autoSnapBack = true
+    let u = external.uuid
+    func w(_ id: UInt32) -> WindowInfo { f.wins.first { $0.id == id }! }
+    st.applySlots([(u, StageSpec(.triple), [11, 21, 31], [11: [12]])], switchingScene: true)
+    st.toggleLock(display: u, slot: 2)
+    let saved = st.stages[u], others = f.frames(of: [12, 21, 31])
+    for zone: SnapZone in [.leftHalf, .rightHalf, .full, .focus, .centerThird] {
+        check(!st.snap(w(11), to: zone, on: external) && st.stages[u] == saved && f.frames(of: [12, 21, 31]) == others,
+              "三栏快捷贴合「\(zone.title)」只临时改变当前窗口，保留成员、堆叠和锁")
+        check(w(11).frame == SnapZones.frame(for: zone, in: external.visible, gap: st.gap), "三栏临时贴合「\(zone.title)」几何正确")
+        check(!st.settle(released: true, now: Date().addingTimeInterval(5)) && st.stages[u] == saved, "临时贴合「\(zone.title)」不会被点击误判为拖动换位")
+    }
+    check(!st.canUndo, "临时贴合不产生舞台编辑历史")
+    let target = StageWheelTarget(display: u, slot: 2, revision: 7)
+    check(target.stage(in: st.stages, revision: 7) == saved && target.stage(in: st.stages, revision: 8) == nil, "转轮只认开始时的舞台版本")
+    check(StageWheelTarget(display: u, slot: -1, revision: 7).stage(in: st.stages, revision: 7) == nil, "转轮拒绝负下标")
+    st.applySlots([(u, StageSpec(.quad), [11, 21, 31, 41], [11: [12]])], switchingScene: true)
+    let quad = st.stages[u]
+    check(!st.snap(w(41), to: .leftHalf, on: external) && st.stages[u] == quad, "四宫格没有锁也不能被半屏快捷键挤掉成员")
+    st.applySlots([(u, StageSpec(.triple), [11, nil, 31], [:])], switchingScene: true)
+    check(!st.snap(w(31), to: .rightHalf, on: external) && st.stages[u]?.slots == [11, nil, 31], "三栏只开了两窗也保留休眠成员的空位")
+    st.applySlots([(u, StageSpec(.focus), [11], [11: [12]])], switchingScene: true)
+    check(target.stage(in: st.stages, revision: 7) == nil && target.stage(in: [:], revision: 7) == nil, "转轮松键时格子已收缩或屏幕消失，安全取消")
+    check(!st.present(w(21), on: u, slot: 2) && !st.present(w(21), on: u, slot: -1), "过期槽位不会误换当前格子")
+    st.toggleLock(display: u, slot: 0)
+    check(st.snap(w(11), to: .full, on: external) && st.stages[u]?.locked == [0] && st.stages[u]?.stacks == [11: [12]], "单格铺满保留原锁与整摞窗口")
+    check(st.snap(w(21), to: .rightHalf, on: external) && st.stages[u]?.slots == [11, 21] && st.stages[u]?.locked == [0]
+          && st.stages[u]?.stacks == [11: [12]], "兼容的左右分屏保留锁和堆叠")
+    check(!st.snap(w(21), to: .leftHalf, on: external) && st.stages[u]?.slots == [11, 21], "快捷分屏不能挪走锁位里的窗口")
+    st.promoteDelay = 60
+    check(st.focusChanged(12) == .later && st.stages[u]?.slots.first == 11, "保护期点中栈底返回 later，留给下一轮判断")
+}
+
+do {
+    let f = FakeWindows(sampleWindows(both), both)
+    let stash = StashManager(actions: f, store: Store(dir: tmp.appendingPathComponent("hybrid-refill")))
+    let st = StageManager(actions: f, stash: stash)
+    st.verifyDelay = 0
+    let u = laptop.uuid, w = ws.first { $0.id == 21 }!
+    st.applySlots([(u, StageSpec(.focus), [21], [:])], switchingScene: true)
+    st.tempFloatingBundles.insert(w.bundleID)
+    check(st.releaseTempSolo(w.id, showingScene: [u: "正式场景"]) == nil && st.stages[u]?.windows == [21], "临时悬浮不移除正式场景里的单窗成员")
+    check(!st.stageable(w) && st.stageable(w, inSavedScene: true), "临时悬浮不阻止已保存场景认回原成员")
+    check(st.releaseTempSolo(w.id, showingScene: [:]) == u && st.stages[u]?.windows.isEmpty == true, "临时独享屏悬浮时释放格子，允许回退原场景")
+    st.tempFloatingBundles.removeAll()
+    st.applySlots([(u, StageSpec(.split), [21, 13], [21: [31]]), (external.uuid, StageSpec(.focus), [11], [:])], switchingScene: true)
+    st.clearAll(display: u)
+    check(f.isAppHidden(bundleID: w.bundleID) && f.isAppHidden(bundleID: "com.googlecode.iterm2") && stash.entries.isEmpty, "原生隐藏模式清空桌面后隐藏台前与栈底旧窗")
+    check(!f.isAppHidden(bundleID: ws[0].bundleID) && !st.undo(), "新桌面不隐藏另一屏仍在用的 App，也不能撤销到旧场景")
+    st.present(w, on: u)
+    st.present(ws.first { $0.id == 41 }!, on: u)
+    check(f.isAppHidden(bundleID: w.bundleID) && !stash.isStashed(w.id), "被换下的窗口只有原生隐藏记录")
+    f.wins.removeAll { $0.id == 41 }
+    st.reconcile()
+    check(st.stages[u]?.windows == [21] && !f.isAppHidden(bundleID: w.bundleID) && !st.hiddenApps.contains(w.bundleID), "关窗后按有效历史补回并取消原生隐藏")
+    var logs: [String] = []
+    st.log = { logs.append($0) }
+    let popup = win(121, w.appName, w.bundleID, "私密标题", w.frame, both)
+    check(st.adoptCompanion(popup, live: f.wins + [popup]) && !logs.isEmpty && !logs.joined().contains(popup.title), "附属弹窗日志不会记录原始标题")
+    f.omitHidden = true
+    st.present(ws.first { $0.id == 31 }!, on: u)
+    check(!f.windows().contains { $0.id == 21 } && f.exists(21), "原生隐藏后 AX 可能漏掉仍然存在的窗口")
+    f.wins.removeAll { $0.id == 31 }
+    st.reconcile()
+    check(st.stages[u]?.windows == [21] && !f.isAppHidden(bundleID: w.bundleID), "AX 没列出隐藏的窗口时也能按有效历史补回")
+    st.present(ws.first { $0.id == 12 }!, on: u)
+    f.wins.removeAll { $0.id == 12 || $0.id == 21 }
+    st.reconcile()
+    check(st.stages[u]?.windows.isEmpty == true, "隐藏后已关闭的旧窗口不补回")
 }
 
 print("\n离线测试：\(passes) 通过，\(failures) 失败")

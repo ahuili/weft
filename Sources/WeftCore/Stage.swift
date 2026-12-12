@@ -209,6 +209,22 @@ public struct DisplayStage: Equatable {
     public func index(of id: UInt32) -> Int? { slots.firstIndex(of: id) }
 }
 
+/// 转轮跨多次滚动事件。期间换了场景或格子已经消失，都不能再操作旧位置。
+public struct StageWheelTarget {
+    public let display: String
+    public let slot: Int
+    public var revision: Int
+
+    public init(display: String, slot: Int, revision: Int) {
+        self.display = display; self.slot = slot; self.revision = revision
+    }
+
+    public func stage(in stages: [String: DisplayStage], revision current: Int) -> DisplayStage? {
+        guard revision == current, let st = stages[display], st.slots.indices.contains(slot) else { return nil }
+        return st
+    }
+}
+
 // MARK: - 舞台
 //
 // 模型只有一条：每块屏幕 = 一个版式 + 几个格子，每个格子放一个窗口或空着。
@@ -324,7 +340,7 @@ public final class StageManager {
         guard let e = stash.release(id) else { return }
         actions.setFrame(id, originals[id] ?? e.originalFrame)
         companions.insert(id)
-        log("附属窗口回来了：\(e.title.isEmpty ? e.bundleID : e.title)")
+        log("附属窗口回来了：\(e.bundleID) #\(id)")
     }
 
     /// App 回到台上了：它收起来的附属窗口一起回来
@@ -365,12 +381,13 @@ public final class StageManager {
         if companions.contains(w.id) { return true }
         guard let parent = companionParent(of: w, live: live) else { return false }
         companions.insert(w.id)
-        log("附属窗口：\(w.appName)「\(w.title)」跟着 \(parent.title.isEmpty ? parent.appName : parent.title)，浮着不进格子")
+        log("附属窗口：\(w.appName) #\(w.id) 跟着 #\(parent.id)，浮着不进格子")
         return true
     }
 
-    public func stageable(_ w: WindowInfo) -> Bool {
-        w.axAvailable && w.fixedSize != true && !fixed.contains(w.id) && !effectiveFloatingApps.contains(w.bundleID)
+    public func stageable(_ w: WindowInfo, inSavedScene: Bool = false) -> Bool {
+        w.axAvailable && w.fixedSize != true && !fixed.contains(w.id) && !floatingApps.contains(w.bundleID)
+            && (inSavedScene || !tempFloatingBundles.contains(w.bundleID))
             && (everStaged.contains(w.id) || (w.frame.width >= minSize.width && w.frame.height >= minSize.height))
     }
 
@@ -519,6 +536,8 @@ public final class StageManager {
         home.removeAll()
         spaceOf.removeAll()
         parked.removeAll()
+        temporarySnaps.removeAll()
+        clearHistory()
         isActive = false
         log("退出舞台模式")
         return true
@@ -532,13 +551,16 @@ public final class StageManager {
     @discardableResult
     public func present(_ w: WindowInfo, on display: String? = nil, slot: Int? = nil, focus: Bool = true) -> Bool {
         guard isActive else { return false }
+        if let slot, let u = display ?? locate(w.id)?.display ?? targetDisplay(for: w) {
+            guard (0..<(stages[u]?.slots.count ?? defaultSpec.layout.slots)).contains(slot) else { return false }
+        }
         if stackLocate(w.id) != nil, display == nil, slot == nil { return raiseInStack(w.id, focus: focus) }
         if stackLocate(w.id) != nil { unstack(w.id) }
         touch()
         companions.remove(w.id)
         // 已经在台上
         if let (u, i) = locate(w.id), display == nil || display == u {
-            if let slot, slot != i, slot < stages[u]!.slots.count {
+            if let slot, slot != i, stages[u]!.slots.indices.contains(slot) {
                 snapshot()
                 stages[u]!.slots.swapAt(i, slot)
                 stages[u]!.active = slot
@@ -553,7 +575,7 @@ public final class StageManager {
         guard let target = display ?? targetDisplay(for: w) else { return false }
         var st = stages[target] ?? DisplayStage(spec: defaultSpec, slots: [])
         let idx: Int
-        if let slot, slot < st.slots.count { idx = slot }
+        if let slot, st.slots.indices.contains(slot) { idx = slot }
         else if let e = st.emptySlots.first { idx = e }
         else if !st.locked.contains(st.active) { idx = st.active }
         else if let f = st.slots.indices.first(where: { !st.locked.contains($0) }) { idx = f }
@@ -577,7 +599,7 @@ public final class StageManager {
         home[w.id] = target
         layout(target)
         if focus { actions.focus(w.id) }
-        if let o = displaced { hide(o); pushHistory(target, idx, o) }
+        if let o = displaced { hide(o, rememberIn: (target, idx)) }
         return true
     }
 
@@ -642,9 +664,7 @@ public final class StageManager {
         }
         pile.removeAll { $0 == w.id }
         while pile.count > DisplayStage.maxStack - 1 {
-            let out = pile.removeFirst()
-            hide(out)
-            pushHistory(u, i, out)
+            hide(pile.removeFirst(), rememberIn: (u, i))
         }
         st.slots[i] = w.id
         if !pile.isEmpty { st.stacks[w.id] = pile }
@@ -792,7 +812,7 @@ public final class StageManager {
         focusedDisplay = pl.display
         layout(pl.display)
         actions.focus(w.id)
-        if let o = pl.replaces { hide(o); pushHistory(pl.display, st.active, o) }
+        if let o = pl.replaces { hide(o, rememberIn: (pl.display, st.active)) }
         log("拖进来插入：\(w.appName) → \(pl.spec.layout) 第 \(st.active) 格")
         onRelayout(pl.display)
         return true
@@ -819,6 +839,14 @@ public final class StageManager {
         stages[u] = st
     }
 
+    /// 临时悬浮只释放未绑定场景的独享屏，正式场景仍保留原来的格子和堆叠。
+    public func releaseTempSolo(_ id: UInt32, showingScene: [String: String]) -> String? {
+        guard isActive, let u = locate(id)?.display, showingScene[u] == nil,
+              stages[u]?.allWindows == [id] else { return nil }
+        letGo(id)
+        return u
+    }
+
     /// 把台上的窗口请下去（格子空出来）
     public func dismiss(_ id: UInt32) {
         if stackLocate(id) != nil { unstack(id); hide(id); return }
@@ -830,6 +858,50 @@ public final class StageManager {
     public func toggleLock(display u: String, slot: Int) {
         guard stages[u]?.slots.indices.contains(slot) == true else { return }
         if stages[u]!.locked.contains(slot) { stages[u]!.locked.remove(slot) } else { stages[u]!.locked.insert(slot) }
+    }
+
+    /// 快捷贴合不能缩掉场景的空位（可能在等 App 启动），也不能挤走窗口、移动锁位或拆散一摞。
+    private func snappedStage(_ w: WindowInfo, to zone: SnapZone, on u: String) -> DisplayStage? {
+        let old = stages[u] ?? DisplayStage(spec: StageSpec(.focus), slots: [])
+        guard let hint = zone.stageHint, stageable(w), stackLocate(w.id) == nil,
+              old.slots.count <= hint.layout.slots,
+              !isOnStage(w.id) || old.windows.contains(w.id) else { return nil }
+        let others = old.windows.filter { $0 != w.id }
+        var slots: [UInt32?]
+        switch hint.layout {
+        case .full, .focus:
+            guard others.isEmpty else { return nil }
+            slots = [w.id]
+        case .split:
+            guard others.count == 1 else { return nil }
+            slots = [w.id, others[0]]
+            if hint.slot == 1 { slots.swapAt(0, 1) }
+        default: return nil
+        }
+        guard old.locked.allSatisfy({ old.slots.indices.contains($0) && old.slots[$0] == slots[$0] }) else { return nil }
+        let spec = hint.layout == .split ? StageSpec(.split, ratio: hint.ratio) : StageSpec(hint.layout)
+        return DisplayStage(spec: spec, slots: slots, active: hint.slot, locked: old.locked, stacks: old.stacks)
+    }
+
+    /// 返回 true 才需要同步场景。临时几何保持到下次重新排版或用户亲手拖动。
+    public func snap(_ w: WindowInfo, to zone: SnapZone, on display: DisplayInfo) -> Bool {
+        let u = display.uuid
+        touch()
+        bringBack(w)
+        guard let next = snappedStage(w, to: zone, on: u) else {
+            let frame = SnapZones.frame(for: zone, in: display.visible, gap: gap)
+            if isOnStage(w.id) { temporarySnaps[w.id] = frame }
+            actions.setFrame(w.id, frame)
+            actions.focus(w.id)
+            return false
+        }
+        snapshot()
+        stages[u] = next
+        home[w.id] = u
+        focusedDisplay = u
+        layout(u)
+        actions.focus(w.id)
+        return true
     }
 
     /// 换版式：已有的窗口按顺序留在前面的格子，多出来的退到后台，不够的格子空着（界面在空格子里弹候选）。
@@ -888,8 +960,12 @@ public final class StageManager {
     }
 
     /// 同上，带叠放（key = 那一格最上面的窗口，value = 压在下面的，从最底下开始）
-    public func applySlots(_ scene: [(display: String, spec: StageSpec, slots: [UInt32?], stacks: [UInt32: [UInt32]])], compact: Bool = false) {
+    @discardableResult
+    public func applySlots(_ scene: [(display: String, spec: StageSpec, slots: [UInt32?], stacks: [UInt32: [UInt32]])],
+                           compact: Bool = false, switchingScene: Bool = false) -> Set<String> {
         let live = actions.windows()
+        let byID = Dictionary(live.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        guard scene.contains(where: { $0.slots.compactMap { $0 }.contains { byID[$0] != nil } }) else { return [] }
         floatUntilSwitch.removeAll()
         if !isActive {
             remember(live, actions.profile())
@@ -897,8 +973,8 @@ public final class StageManager {
             isActive = true
         }
         touch()
-        snapshot()
-        let byID = Dictionary(live.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        if switchingScene { clearHistory() } else { snapshot() }
+        var applied = Set<String>()
         var placed = Set<UInt32>()
         var replaced: [UInt32] = []
         for s in scene {
@@ -929,17 +1005,18 @@ public final class StageManager {
             // 避免旧窗口还留在 onStage 里导致 hybridFocus 误判为「仍在使用」而漏藏叠罗汉
             for id in stages[s.display]?.allWindows ?? [] where !all.contains(id) { replaced.append(id) }
             stages[s.display] = DisplayStage(spec: s.spec, slots: slots, stacks: stacks)
+            applied.insert(s.display)
             needsOrder.insert(s.display)
         }
         markSpaces()
         layoutAll()
         // 先把新场景的窗口置前获焦，再隐藏旧窗口（macOS 对非前台 App 的 hide() 更可靠，绝不与新场景叠罗汉）
-        for s in scene {
+        for s in scene where applied.contains(s.display) {
             guard let st = stages[s.display] else { continue }
             for id in st.windows.reversed() { actions.focus(id) }
         }
         orderStacks()
-        if let first = scene.first, let id = stages[first.display]?.windows.first {
+        if let first = scene.first(where: { applied.contains($0.display) }), let id = stages[first.display]?.windows.first {
             focusedDisplay = first.display
             actions.focus(id)
         }
@@ -954,6 +1031,7 @@ public final class StageManager {
             && activeBundles.contains(w.bundleID) && !actions.isAppHidden(bundleID: w.bundleID) {
             actions.focus(w.id)
         }
+        return applied
     }
 
     // MARK: 跟随用户
@@ -987,9 +1065,10 @@ public final class StageManager {
     /// 把一块屏清空（空桌面）：台上的窗口都退到后台，留一个空的专注格
     public func clearAll(display u: String) {
         guard isActive, actions.profile().display(uuid: u) != nil else { return }
-        touch(); snapshot()
-        for id in stages[u]?.allWindows ?? [] { hide(id) }
+        touch(); clearHistory()
+        let removed = stages[u]?.allWindows ?? []
         stages[u] = DisplayStage(spec: StageSpec(.focus), slots: [])
+        for id in removed { hide(id) }
         focusedDisplay = u
         layout(u)
         onRelayout(u)
@@ -1009,7 +1088,7 @@ public final class StageManager {
         }
         // 点了一摞里露出来的那条边：它翻到最上面（Weft 自己刚摆完不算；鼠标还按着可能在拖，松开再说）
         if stackLocate(id) != nil {
-            guard Date().timeIntervalSince(lastOwnAction) >= promoteDelay else { return .ignored }
+            guard Date().timeIntervalSince(lastOwnAction) >= promoteDelay else { return .later }
             if CGEventSource.buttonState(.combinedSessionState, button: .left) { return .later }
             return raiseInStack(id, focus: false) ? .promoted : .ignored
         }
@@ -1027,7 +1106,7 @@ public final class StageManager {
         // 界面层接管（场景模式：切到这个窗口所在的场景，或单独开一个新场景）
         if let h = activationHandler, h(w) { touch(); return .promoted }
         guard present(w, focus: false) else { return .ignored }
-        log("自动上台：\(w.appName) \(w.title)")
+        log("自动上台：\(w.appName) #\(w.id)")
         return .promoted
     }
 
@@ -1075,6 +1154,10 @@ public final class StageManager {
             }
             if changed { layout(u); onRelayout(u) }
         }
+        if !temporarySnaps.isEmpty {
+            let active = onStage
+            temporarySnaps = temporarySnaps.filter { active.contains($0.key) }
+        }
         guard settled, hideStrategy == .offscreenPark else { return }
         let hidden = sweep(live)
         wakeCompanions(live)
@@ -1087,8 +1170,22 @@ public final class StageManager {
 
     /// 关掉 / 最小化后：刚才在这个格子里的窗口回来（像关掉一个标签页，回到上一个）
     private func refill(_ u: String, _ i: Int, _ byID: [UInt32: WindowInfo]) -> UInt32? {
-        while let id = slotHistory[u]?[i]?.popLast() {
-            guard let w = byID[id], stash.isStashed(id), !isOnStage(id), stageable(w), !w.isMinimized else { continue }
+        while let previous = slotHistory[u]?[i]?.popLast() {
+            let id = previous.id
+            guard !isOnStage(id) else { continue }
+            let hiddenByStage = hideStrategy == .hybridFocus && hiddenApps.contains(previous.bundleID)
+                && actions.isAppHidden(bundleID: previous.bundleID)
+            guard stash.isStashed(id) || hiddenByStage else { continue }
+            // 有的 App 被原生隐藏后 AX 不再列出窗口。窗口服务器仍能确认它存在时，才沿用隐藏前的记录。
+            let w: WindowInfo
+            if let current = byID[id], current.axAvailable {
+                guard current.pid == previous.pid, current.bundleID == previous.bundleID else { continue }
+                w = current
+            } else {
+                guard hiddenByStage, actions.exists(id) else { continue }
+                w = previous
+            }
+            guard stageable(w), !w.isMinimized else { continue }
             bringBack(w)
             stages[u]!.slots[i] = id
             home[id] = u
@@ -1097,17 +1194,18 @@ public final class StageManager {
         return nil
     }
 
-    private var slotHistory: [String: [Int: [UInt32]]] = [:]
-    private func pushHistory(_ u: String, _ i: Int, _ id: UInt32) {
+    private var slotHistory: [String: [Int: [WindowInfo]]] = [:]
+    private func pushHistory(_ u: String, _ i: Int, _ w: WindowInfo) {
         var a = slotHistory[u]?[i] ?? []
-        a.removeAll { $0 == id }
-        a.append(id)
+        a.removeAll { $0.id == w.id }
+        a.append(w)
         slotHistory[u, default: [:]][i] = Array(a.suffix(6))
     }
 
     // MARK: 磁吸：窗口被手动挪了、拉了、App 自己跑偏了
 
     private var mouseWasDown = false
+    private var temporarySnaps: [UInt32: CGRect] = [:]
     private var driftSince: [UInt32: Date] = [:]
     private var snapTries: [UInt32: Int] = [:]
     /// 临时铺满的窗口（双击标题栏、绿色按钮全屏、系统平铺的「填充」）：尊重它，等它自己缩回来再归位
@@ -1137,6 +1235,12 @@ public final class StageManager {
         guard now.timeIntervalSince(lastOwnAction) >= settleDelay else { offBeforePress = []; return false }
         let prof = actions.profile()
         let actual = actions.frames(of: Array(onStage))
+        // 一次普通点击也会松开鼠标，窗口确实离开临时落点后才恢复拖动判断。
+        if released {
+            for (id, target) in temporarySnaps where force || dragged.contains(id) {
+                if let f = actual[id], !Self.near(f, target, 6) { temporarySnaps[id] = nil }
+            }
+        }
         let away = awayDisplays()
         var off = Set<UInt32>()
         defer { offBeforePress = off }
@@ -1144,7 +1248,7 @@ public final class StageManager {
             guard let d = prof.display(uuid: u), let st = stages[u] else { continue }
             let fr = frames(st, in: d.visible)
             for (i, id) in st.slots.enumerated() where i < fr.count {
-                guard let id, let f = actual[id], !stash.isStashed(id) else { continue }
+                guard let id, temporarySnaps[id] == nil, let f = actual[id], !stash.isStashed(id) else { continue }
                 let t = fr[i]
                 if Self.near(f, t, 6) { driftSince[id] = nil; snapTries[id] = nil; zoomed.remove(id); continue }
                 off.insert(id)
@@ -1164,7 +1268,7 @@ public final class StageManager {
             }
             // 压在下面的窗口跑偏了：你拖到别的格子 = 叠到那一格上；别的情况吸回去
             for (id, t) in stackTargets(st, in: d.visible) {
-                guard let f = actual[id], !stash.isStashed(id) else { continue }
+                guard temporarySnaps[id] == nil, let f = actual[id], !stash.isStashed(id) else { continue }
                 if Self.near(f, t, 6) { driftSince[id] = nil; snapTries[id] = nil; continue }
                 off.insert(id)
                 let byUser = force || (released && dragged.contains(id))
@@ -1241,7 +1345,7 @@ public final class StageManager {
     /// byUser：刚松开鼠标（是你拖的）。不是你拖的（App 自己变宽、自己跑偏）只学最小宽度或吸回，绝不换位、不改比例
     private func handleDrift(_ u: String, _ i: Int, _ id: UInt32, _ f: CGRect, _ t: CGRect, _ d: DisplayInfo, _ prof: DisplayProfile, byUser: Bool) -> Bool {
         // 名字只在写日志时才查（以前每次都把所有 App 的窗口读一遍，窗口吸不回去时每 0.35 秒读一遍，界面跟着卡）
-        var name: String { actions.windows().first { $0.id == id }.map { "\($0.appName) \($0.title.prefix(20))" } ?? "\(id)" }
+        var name: String { actions.windows().first { $0.id == id }.map { "\($0.appName) #\(id)" } ?? "\(id)" }
         // 1. 拖进了另一个格子（同屏或别的屏）：换位
         if byUser, !t.insetBy(dx: -40, dy: -40).contains(f.center) {
             var hit: (String, Int)?
@@ -1361,6 +1465,12 @@ public final class StageManager {
     // MARK: 撤销 / 归位
 
     private var history: [[String: DisplayStage]] = []
+    /// 撤销和关窗补位都只属于当前这组场景，不能把上一个场景的窗口写回新场景。
+    public func clearHistory() {
+        history.removeAll()
+        slotHistory.removeAll()
+    }
+
     private func snapshot() {
         if history.last != stages { history.append(stages) }
         if history.count > 30 { history.removeFirst(history.count - 30) }
@@ -1448,10 +1558,11 @@ public final class StageManager {
         if w.isMinimized { actions.setMinimized(w.id, false) }
     }
 
-    private func hide(_ id: UInt32) {
+    private func hide(_ id: UInt32, rememberIn slot: (display: String, index: Int)? = nil) {
         guard hideStrategy != .raiseOnly else { return }
         let live = actions.windows()
-        guard let w = live.first(where: { $0.id == id }) else { return }
+        guard let w = live.first(where: { $0.id == id }), !tempFloatingBundles.contains(w.bundleID) else { return }
+        if let slot { pushHistory(slot.display, slot.index, w) }
         if hideStrategy == .hybridFocus {
             // 多屏安全：只有当该 App 在所有屏幕的当前工作区里都不需要、且不是随手/临时悬浮 App 时，才原生隐藏它
             let on = onStage
@@ -1579,6 +1690,7 @@ public final class StageManager {
         tidyStacks(u)
         recordSlots(u)
         guard let st = stages[u], let d = actions.profile().display(uuid: u) else { return }
+        for id in st.allWindows { temporarySnaps[id] = nil }
         for (id, f) in stackTargets(st, in: d.visible) { actions.setFrame(id, f); everStaged.insert(id) }
         if spaceOf[u] == nil, let sp = actions.displaySpaces()[u] { spaceOf[u] = sp }
         let fr = frames(st, in: d.visible)
@@ -1604,7 +1716,7 @@ public final class StageManager {
             let actual = self.actions.frames(of: st.windows)
             var off: [(Int, UInt32)] = []
             for (i, id) in st.slots.enumerated() where i < fr.count {
-                guard let id, let f = actual[id] else { continue }
+                guard let id, self.temporarySnaps[id] == nil, let f = actual[id] else { continue }
                 let t = fr[i]
                 if abs(f.minX - t.minX) > 4 || abs(f.minY - t.minY) > 4 || abs(f.width - t.width) > 4 || abs(f.height - t.height) > 4 {
                     off.append((i, id))
@@ -1632,7 +1744,9 @@ public final class StageManager {
             if relayout {
                 let st2 = self.stages[u]!
                 let fr2 = self.frames(st2, in: d.visible)
-                for (i, id) in st2.slots.enumerated() where i < fr2.count { if let id { self.actions.setFrame(id, fr2[i]) } }
+                for (i, id) in st2.slots.enumerated() where i < fr2.count {
+                    if let id, self.temporarySnaps[id] == nil { self.actions.setFrame(id, fr2[i]) }
+                }
                 self.verify(u, before: before, attempt: 2)
                 self.onRelayout(u)
             }

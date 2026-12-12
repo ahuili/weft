@@ -22,6 +22,13 @@ final class ThumbnailService {
 
     var available: Bool { Permissions.screenCapture }
 
+    /// 演示模式切换时丢弃旧预览和排队的回调，正在截图的批次由代次检查作废。
+    func invalidate() {
+        cache.removeAll()
+        shotAt.removeAll()
+        pending = nil
+    }
+
     /// 关掉的窗口的缩略图扔掉（以前一直留着，开开关关一天能攒几百 MB）
     func prune(keep: Set<UInt32>) {
         for k in Array(cache.keys) where !keep.contains(k) { cache[k] = nil; shotAt[k] = nil }
@@ -46,6 +53,8 @@ final class ThumbnailService {
 
     private func runBatch(want: Set<UInt32>, maxWidth: CGFloat, callbacks: [([UInt32: NSImage]) -> Void]) {
         inflight = true
+        let generation = DemoMode.generation
+        let blur = DemoMode.on
         Task { @MainActor in
             defer {
                 self.inflight = false
@@ -54,7 +63,8 @@ final class ThumbnailService {
                     self.runBatch(want: next.ids, maxWidth: next.maxWidth, callbacks: next.callbacks)
                 }
             }
-            guard let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false) else { return }
+            guard let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false),
+                  generation == DemoMode.generation else { return }
             let targets = content.windows.filter { want.contains($0.windowID) && $0.frame.width > 60 }
             var results: [UInt32: NSImage] = [:]
             await withTaskGroup(of: (UInt32, CGImage?).self) { group in
@@ -67,18 +77,22 @@ final class ThumbnailService {
                         cfg.height = Int(w.frame.height * scale * 2)
                         cfg.showsCursor = false
                         cfg.ignoreShadowsSingleWindow = true
-                        let img = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
-                        return (w.windowID, img)
+                        guard let img = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg) else {
+                            return (w.windowID, nil)
+                        }
+                        return (w.windowID, blur ? DemoMode.blur(img) : img)
                     }
                 }
-                for await (id, img0) in group {
-                    if let img0 { let img = await MainActor.run { DemoMode.on } ? DemoMode.blur(img0) : img0; results[id] = NSImage(cgImage: img, size: NSSize(width: img.width / 2, height: img.height / 2)) }
+                for await (id, img) in group {
+                    guard generation == DemoMode.generation else { group.cancelAll(); break }
+                    if let img { results[id] = NSImage(cgImage: img, size: NSSize(width: img.width / 2, height: img.height / 2)) }
                 }
             }
+            guard generation == DemoMode.generation else { return }
             // 截不到的（最小化、在别的系统桌面）也记一下时间：不然它永远排最旧，别的窗口轮不到
             for k in want { self.shotAt[k] = Date() }
             for (k, v) in results { self.cache[k] = v }
-            for cb in callbacks { cb(results) }
+            for cb in callbacks where generation == DemoMode.generation { cb(results) }
         }
     }
 }

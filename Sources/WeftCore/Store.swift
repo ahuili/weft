@@ -5,7 +5,15 @@ import Foundation
 public final class Store {
     public static let shared = Store()
 
+    public enum LoadResult<T> {
+        case missing
+        case loaded(T)
+        case failed(Error, backup: URL?)
+    }
+
     public let dir: URL
+    private var readOnly = Set<String>()
+    private let lock = NSLock()
     private let encoder: JSONEncoder = {
         let e = JSONEncoder()
         e.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -25,13 +33,37 @@ public final class Store {
     }
 
     public func load<T: Decodable>(_ type: T.Type, _ name: String) -> T? {
-        guard let data = try? Data(contentsOf: dir.appendingPathComponent(name)) else { return nil }
-        return try? decoder.decode(T.self, from: data)
+        guard case .loaded(let value) = loadResult(type, name) else { return nil }
+        return value
+    }
+
+    /// 重要数据读坏时，先禁写再备份。即使备份失败，本次运行也不能用默认值覆盖原件。
+    public func loadResult<T: Decodable>(_ type: T.Type, _ name: String, protectOnFailure: Bool = false) -> LoadResult<T> {
+        let url = dir.appendingPathComponent(name)
+        do {
+            let data = try Data(contentsOf: url)
+            return .loaded(try decoder.decode(type, from: data))
+        } catch CocoaError.fileReadNoSuchFile {
+            return .missing
+        } catch {
+            guard protectOnFailure, lock.withLock({ readOnly.insert(name).inserted }) else { return .failed(error, backup: nil) }
+            let stamp = Int64(Date().timeIntervalSince1970 * 1000)
+            let backup = url.deletingPathExtension().appendingPathExtension("corrupt-\(stamp)").appendingPathExtension(url.pathExtension)
+            guard (try? FileManager.default.copyItem(at: url, to: backup)) != nil else { return .failed(error, backup: nil) }
+            return .failed(error, backup: backup)
+        }
+    }
+
+    public func isReadOnly(_ name: String) -> Bool {
+        lock.withLock { readOnly.contains(name) }
     }
 
     public func save<T: Encodable>(_ value: T, _ name: String) {
         guard let data = try? encoder.encode(value) else { return }
-        try? data.write(to: dir.appendingPathComponent(name), options: .atomic)
+        lock.withLock {
+            guard !readOnly.contains(name) else { return }
+            try? data.write(to: dir.appendingPathComponent(name), options: .atomic)
+        }
     }
 }
 

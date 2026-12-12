@@ -720,7 +720,7 @@ struct MemoryPane: View {
                 ForEach(Array(ps.prefix(6).enumerated()), id: \.offset) { _, p in
                     HStack(spacing: 8) {
                         Text("\(p.count) 次 · \(p.typicalHour) 点左右").font(.system(size: 11)).foregroundStyle(.secondary).frame(width: 110, alignment: .leading)
-                        Text(p.sample.parts.flatMap(\.members).map { m in m.title.isEmpty ? m.bundleID : String(m.title.prefix(18)) }.joined(separator: " + "))
+                        Text(p.sample.parts.flatMap(\.members).map { m in DemoMode.on || m.title.isEmpty ? m.bundleID : String(m.title.prefix(18)) }.joined(separator: " + "))
                             .font(.system(size: 12)).lineLimit(1)
                         Spacer()
                         if p.sceneID == nil { Button("存成场景") { model.savePattern(p) }.controlSize(.small) }

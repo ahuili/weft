@@ -59,7 +59,7 @@ struct SlotBar: View {
             .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Color.white.opacity(0.10), style: StrokeStyle(lineWidth: 1, dash: isEmpty(target) ? [3, 2] : [])))
         }
         .buttonStyle(.plain)
-        .help(ghost.map { g in "\(model.slotKey)\(n) 还空着 · 推荐「\(g.appName) · \(g.title)」（你最常用的之一），点一下钉上" } ?? help(n, target))
+        .help(ghost.map { g in "\(model.slotKey)\(n) 还空着 · 推荐「\(DemoMode.windowLabel(g.appName, title: g.title))」（你最常用的之一），点一下钉上" } ?? help(n, target))
         .contextMenu {
             if case .window(let w) = target { Text("\(n) 号：\(w.appName) · \(w.shownTitle)") }
             if let cur = model.currentWindow { Button("把「\(cur.appName)」钉到 \(n) 号") { model.pinSlot(n, window: cur) } }

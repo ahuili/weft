@@ -394,15 +394,16 @@ struct StudioView: View {
                     }
                     Spacer()
                     // 摆到它自己的屏；所属的屏没接时可以临时摆到别的屏（不改归属，插回来自动回去）
+                    let wake = model.sceneDormant(c)
                     if let u = model.homeDisplay(c) {
-                        Button { model.switchScene(c, on: u) } label: {
-                            Label("摆到\(model.role(of: u).map(DisplayProfile.roleName) ?? "")", systemImage: model.role(of: u) == DisplayProfile.laptopRole ? "laptopcomputer" : "display")
+                        Button { model.switchScene(c, on: u, wakeDormant: wake) } label: {
+                            Label("\(wake ? "唤醒并" : "")摆到\(model.role(of: u).map(DisplayProfile.roleName) ?? "")", systemImage: model.role(of: u) == DisplayProfile.laptopRole ? "laptopcomputer" : "display")
                         }
                         .buttonStyle(.borderedProminent).tint(.purple)
                     } else {
                         ForEach(model.profile.displays, id: \.uuid) { d in
-                            Button { model.switchScene(c, on: d.uuid) } label: {
-                                Label("\(c.home == nil ? "" : "临时")摆到\(model.role(of: d.uuid).map(DisplayProfile.roleName) ?? d.name)", systemImage: d.isBuiltin ? "laptopcomputer" : "display")
+                            Button { model.switchScene(c, on: d.uuid, wakeDormant: wake) } label: {
+                                Label("\(wake ? "唤醒并" : "")\(c.home == nil ? "" : "临时")摆到\(model.role(of: d.uuid).map(DisplayProfile.roleName) ?? d.name)", systemImage: d.isBuiltin ? "laptopcomputer" : "display")
                             }
                             .buttonStyle(.borderedProminent).tint(.purple)
                         }
@@ -611,7 +612,8 @@ struct SlotCell: View {
                             .padding(.horizontal, 6).padding(.vertical, 2)
                             .background(Capsule().fill(Color.purple.opacity(0.6)))
                     } else {
-                        Text("摆这个场景时自动打开").font(.system(size: 10)).foregroundStyle(.secondary)
+                        Text(model.settings.autoLaunchMissing ? "摆这个场景时自动打开" : "手动打开后自动补位")
+                            .font(.system(size: 10)).foregroundStyle(.secondary)
                     }
                 } else {
                     Image(systemName: "plus.rectangle.on.rectangle").font(.system(size: 22, weight: .light))
@@ -690,7 +692,7 @@ struct SlotCell: View {
 struct WindowPickList: View {
     @ObservedObject var model: AppModel
     var pick: (WindowInfo) -> Void
-    /// 没开着的 App 也能挑（放进场景，摆的时候自动打开）
+    /// 没开着的 App 也能挑，启动后补位。
     var pickApp: ((AppEntry) -> Void)? = nil
     @State private var q = ""
     var apps: [AppEntry] { pickApp == nil || q.isEmpty ? [] : AppCatalog.shared.search(q, windows: model.windows, limit: 6) }
@@ -711,7 +713,9 @@ struct WindowPickList: View {
                                 Image(nsImage: a.icon).resizable().frame(width: 18, height: 18)
                                 VStack(alignment: .leading, spacing: 0) {
                                     Text(a.name).font(.system(size: 12)).lineLimit(1)
-                                    Text(a.running ? "开着，但现在没有窗口 · 放进来，有窗口了自动补上" : "没开 · 放进来，摆这个场景时自动打开").font(.system(size: 10)).foregroundStyle(.secondary)
+                                    let hint = model.settings.autoLaunchMissing ? "摆这个场景时自动打开" : "手动打开后自动补位"
+                                    Text(a.running ? "开着，但现在没有窗口 · 放进来，有窗口了自动补上" : "没开 · \(hint)")
+                                        .font(.system(size: 10)).foregroundStyle(.secondary)
                                 }
                                 Spacer()
                                 Text("App").font(.system(size: 9, weight: .bold)).padding(.horizontal, 5).padding(.vertical, 1).background(Capsule().fill(Color.purple.opacity(0.3)))

@@ -210,6 +210,13 @@ public enum SlotModifier: String, Codable, CaseIterable {
     }
 }
 
+extension KeyedDecodingContainer {
+    /// 新版本增加的幕布样式，在旧版本按未指定处理。
+    func decodeCurtainLook(forKey key: Key) -> CurtainLook? {
+        (try? decode(String.self, forKey: key)).flatMap(CurtainLook.init(rawValue:))
+    }
+}
+
 public struct WeftSettings: Codable, Equatable {
     public var setupDone = false
     /// 总控（命令栏）。默认不单独占键：舞台开着时，舞台的键就是它；想要单独的键可以在设置里给一个
@@ -277,7 +284,7 @@ public struct WeftSettings: Codable, Equatable {
         shelfHandleY = (try? c.decode(Double.self, forKey: .shelfHandleY)) ?? d.shelfHandleY
         stageGap = (try? c.decode(Double.self, forKey: .stageGap)) ?? d.stageGap
         stageCurtain = (try? c.decode(Bool.self, forKey: .stageCurtain)) ?? d.stageCurtain
-        curtainLook = (try? c.decode(CurtainLook.self, forKey: .curtainLook)) ?? d.curtainLook
+        curtainLook = c.decodeCurtainLook(forKey: .curtainLook) ?? d.curtainLook
         stageAutoPromote = (try? c.decode(Bool.self, forKey: .stageAutoPromote)) ?? d.stageAutoPromote
         hideStrategy = (try? c.decode(HideStrategy.self, forKey: .hideStrategy)) ?? d.hideStrategy
         freeFloatUnassigned = (try? c.decode(Bool.self, forKey: .freeFloatUnassigned)) ?? d.freeFloatUnassigned

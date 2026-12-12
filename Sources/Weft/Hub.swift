@@ -459,8 +459,8 @@ final class HubController: NSObject, NSWindowDelegate {
         case .scene(let c, _):
             let u = state.display
             hide()
-            model.switchScene(c, on: model.showingOn(c.id) ?? (model.belongs(c, to: u) ? u : nil))
-            model.launchMissing(c.id)
+            model.switchScene(c, on: model.showingOn(c.id) ?? (model.belongs(c, to: u) ? u : nil),
+                              wakeDormant: model.sceneDormant(c))
         case .action(let a):
             if a.closes { hide() }
             a.run()

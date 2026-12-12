@@ -8,15 +8,24 @@ import WeftCore
 /// - Weft 自己的面板里，窗口标题换成 App 名字，缩略图打上模糊
 /// Weft 自己的界面照常清楚。`weft ctl demo on|off`，或启动时带 WEFT_DEMO=1
 enum DemoMode {
-    @MainActor static var on = ProcessInfo.processInfo.environment["WEFT_DEMO"] == "1"
+    @MainActor private(set) static var generation = 0
+    @MainActor fileprivate(set) static var on = ProcessInfo.processInfo.environment["WEFT_DEMO"] == "1" {
+        didSet { generation &+= 1 }
+    }
+
+    @MainActor static func windowLabel(_ app: String, title: String, limit: Int = 24) -> String {
+        on || title.isEmpty || title == app ? app : "\(app) · \(title.prefix(limit))"
+    }
+
+    private static let blurContext = CIContext()
 
     /// 缩略图打模糊（演示模式下才动）
-    static func blur(_ img: CGImage, radius: Double? = nil) -> CGImage {
+    static func blur(_ img: CGImage, radius: Double? = nil) -> CGImage? {
         let ci = CIImage(cgImage: img).clampedToExtent()
         let r = radius ?? max(8, Double(img.width) / 28)
         guard let out = CIFilter(name: "CIGaussianBlur", parameters: [kCIInputImageKey: ci, kCIInputRadiusKey: r])?.outputImage?
             .cropped(to: CGRect(x: 0, y: 0, width: img.width, height: img.height)),
-              let cg = CIContext().createCGImage(out, from: out.extent) else { return img }
+              let cg = blurContext.createCGImage(out, from: out.extent) else { return nil }
         return cg
     }
 }
@@ -32,6 +41,7 @@ extension WindowInfo {
 /// 忘了关的话 10 分钟后自己关
 @MainActor
 final class DemoVeil {
+    var onChange: () -> Void = {}
     private struct Cover { let panel: NSPanel; let image: NSImageView }
     private var covers: [UInt32: Cover] = [:]
     private var timer: Timer?
@@ -48,6 +58,7 @@ final class DemoVeil {
 
     func set(_ on: Bool) {
         DemoMode.on = on
+        onChange()
         timer?.invalidate(); timer = nil
         shotTimer?.invalidate(); shotTimer = nil
         autoOff?.invalidate(); autoOff = nil
@@ -130,6 +141,7 @@ final class DemoVeil {
         guard !shooting else { shootAgain = true; return }
         shooting = true
         let want = Set(covers.keys)
+        let generation = DemoMode.generation
         Task { @MainActor in
             defer {
                 self.shooting = false
@@ -137,12 +149,13 @@ final class DemoVeil {
             }
             guard let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true) else { return }
             for w in content.windows where want.contains(w.windowID) && w.frame.width > 60 {
+                guard generation == DemoMode.generation else { return }
                 let f = SCContentFilter(desktopIndependentWindow: w)
                 let cfg = SCStreamConfiguration()
                 cfg.width = max(8, Int(w.frame.width / Self.shrink)); cfg.height = max(8, Int(w.frame.height / Self.shrink))
                 cfg.showsCursor = false
-                guard let img = try? await SCScreenshotManager.captureImage(contentFilter: f, configuration: cfg), DemoMode.on else { continue }
-                let blurred = DemoMode.blur(img, radius: 3)
+                guard let img = try? await SCScreenshotManager.captureImage(contentFilter: f, configuration: cfg),
+                      generation == DemoMode.generation, let blurred = DemoMode.blur(img, radius: 3) else { continue }
                 self.covers[w.windowID]?.image.image = NSImage(cgImage: blurred, size: NSSize(width: blurred.width, height: blurred.height))
             }
         }

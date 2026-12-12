@@ -322,9 +322,9 @@ final class SceneSwitcher {
         let u = state.display
         switch state.items[i] {
         case .scene(let c):
+            let wake = !state.hud && state.showDormant && model.sceneDormant(c)
             hide()
-            model.switchScene(c, on: u)
-            model.launchMissing(c.id)
+            model.switchScene(c, on: u, wakeDormant: wake)
         case .combo(let c):
             hide()
             model.applyCombo(c)
@@ -583,7 +583,9 @@ struct SceneCardView: View {
 
     var title: String {
         switch item {
-        case .scene(let c): return "\(c.emoji) \(c.name)" + (model.linkGroup(of: c.id) != nil ? " 🔗" : "")
+        case .scene(let c):
+            let wake = !state.hud && state.showDormant && model.sceneDormant(c)
+            return (wake ? "唤醒 " : "") + "\(c.emoji) \(c.name)" + (model.linkGroup(of: c.id) != nil ? " 🔗" : "")
         case .combo(let c): return "\(c.emoji) \(c.name)"
         case .blank: return "🫙 空桌面"
         case .add: return "＋ 新场景"

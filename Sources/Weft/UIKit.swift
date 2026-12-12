@@ -113,6 +113,11 @@ enum Toast {
     private static var panel: NSPanel?
     private static var work: DispatchWorkItem?
 
+    static func dismiss() {
+        work?.cancel()
+        panel?.orderOut(nil)
+    }
+
     static func show(_ text: String, seconds: Double = 2.6) {
         let label = NSTextField(labelWithString: text)
         label.font = .systemFont(ofSize: 13, weight: .medium)

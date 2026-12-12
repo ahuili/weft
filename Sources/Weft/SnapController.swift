@@ -166,51 +166,20 @@ final class SnapController {
     func snap(_ w: WindowInfo, to zone: SnapZone, on displayUUID: String) {
         let prof = model.system.profile()
         guard let d = prof.display(uuid: displayUUID) ?? prof.main else { return }
-        let gap = CGFloat(model.settings.stageGap)
-        let targetFrame = SnapZones.frame(for: zone, in: d.visible, gap: gap)
-
-        // 若处于工作区模式且窗口可上台（非临时悬浮），尝试与当前屏的工作区格子顺滑融合：
-        // 例如：当前屏是单窗，把另一个窗口贴到右半屏 → 自动升为左右双栏，两边窗口齐整并排！
-        if model.stageActive, model.stage.stageable(w), let hint = zone.stageHint {
-            let st = model.stage.stage(for: d.uuid)
-            switch hint.layout {
-            case .full, .focus:
-                if st?.slots == [w.id] || st == nil || st!.windows.count <= 1 {
-                    let spec = StageSpec(hint.layout)
-                    model.stage.applySlots([(d.uuid, spec, [w.id], [:])])
-                    model.stageChanged()
-                    model.syncScenes()
-                    Toast.show("\(zone.title) · \(model.short(w))", seconds: 1.1)
-                    return
-                }
-            case .split:
-                // 目标左右双栏：把当前窗口放到指定那一半，另一半保留原台上的另一个窗口（如果有）
-                let other = st?.windows.first { $0 != w.id }
-                let spec = StageSpec(.split, ratio: hint.ratio, mirrored: false)
-                var slots: [UInt32?] = [nil, nil]
-                slots[hint.slot] = w.id
-                slots[1 - hint.slot] = other
-                if other != nil {
-                    model.stage.applySlots([(d.uuid, spec, slots, st?.stacks ?? [:])])
-                    model.stageChanged()
-                    model.syncScenes()
-                    model.system.focus(w.id)
-                    Toast.show("\(zone.title) · \(model.short(w))", seconds: 1.1)
-                    return
-                }
-            case .quad, .triple, .mainStack:
-                break
+        if model.stageActive {
+            if model.stage.snap(w, to: zone, on: d) {
+                model.stageChanged()
+                model.syncScenes()
+            } else if model.stashed != model.stash.entries {
+                model.stashed = model.stash.entries
             }
-        }
-
-        // 通用路径（单窗贴半屏/四分之一/三分屏，或非舞台模式、或临时悬浮窗口）：直接精准定位，不抢其他窗口
-        if !model.stageActive {
+        } else {
             model.engine.undo.push(zone.title, windows: model.windows)
+            if model.stash.isStashed(w.id) { model.stash.release(w.id); model.stashed = model.stash.entries }
+            model.system.setMinimized(w.id, false)
+            model.system.setFrame(w.id, SnapZones.frame(for: zone, in: d.visible, gap: CGFloat(model.settings.stageGap)))
+            model.system.focus(w.id)
         }
-        if model.stash.isStashed(w.id) { model.stash.release(w.id); model.stashed = model.stash.entries }
-        model.system.setMinimized(w.id, false)
-        model.system.setFrame(w.id, targetFrame)
-        model.system.focus(w.id)
         Toast.show("\(zone.title) · \(model.short(w))", seconds: 1.1)
     }
 }

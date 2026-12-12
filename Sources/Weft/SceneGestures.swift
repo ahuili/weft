@@ -82,7 +82,7 @@ final class SceneKeys {
         if type == .flagsChanged {
             if holding && !flags.contains(.maskControl) {
                 holding = false
-                MainActor.assumeIsolated { onCommit() }
+                DispatchQueue.main.async { [weak self] in self?.onCommit() }
             } else if !holding && flags.contains(.maskControl) {
                 // 刚按下 ⌃：可能马上要按方向键，先在下一轮把窗口列表准备好（不在截取回调里做，免得拖慢按键）
                 DispatchQueue.main.async { [weak self] in MainActor.assumeIsolated { if self?.enabled() == true { self?.onPress() } } }
@@ -100,27 +100,24 @@ final class SceneKeys {
         let code = e.getIntegerValueField(.keyboardEventKeycode)
         if holding && code == 53 {   // Esc：不换了
             holding = false
-            MainActor.assumeIsolated { onCancel() }
+            DispatchQueue.main.async { [weak self] in self?.onCancel() }
             return true
         }
         if holding && code == 48 {   // ⌃Tab：换屏（卡片开着的时候才接管，平时 ⌃Tab 照常给浏览器之类）
-            MainActor.assumeIsolated { onTab() }
+            DispatchQueue.main.async { [weak self] in self?.onTab() }
             return true
         }
         guard code == 123 || code == 124 else { return false }
         // 只认「只按了 ⌃」：普通方向键和 ⌃⌥← 等直接放行，绝不在 HID 回调里打日志写盘
         guard flags.contains(.maskControl), flags.intersection([.maskCommand, .maskAlternate, .maskShift]).isEmpty else { return false }
-        let isHolding = holding
+        guard holding || MainActor.assumeIsolated({ enabled() }) else { return false }
         let step = code == 124 ? 1 : -1
-        DispatchQueue.main.async { [weak self] in self?.log("⌃方向键 code=\(code) flags=\(flags.rawValue) holding=\(isHolding)") }
-        if holding {
-            MainActor.assumeIsolated { onStep(step) }
-            return true
-        }
-        guard MainActor.assumeIsolated({ enabled() }) else { return false }
         holding = true
-        // 还原系统原生 ⌃← / ⌃→ 手感：第一下直接选中左/右相邻场景，松开 ⌃ 立刻切换；按住 ⌃ 连按可继续挑
-        MainActor.assumeIsolated { onStep(step) }
+        // 首步、连按、换屏和松键提交都排到同一主队列，按事件顺序执行。
+        DispatchQueue.main.async { [weak self] in
+            self?.log("⌃方向键 code=\(code)")
+            self?.onStep(step)
+        }
         return true
     }
 }
