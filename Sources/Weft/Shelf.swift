@@ -475,11 +475,7 @@ struct WindowMenu: View {
         Button(model.isPinned(window) ? "取消固定" : "📌 固定") { model.togglePin(window) }
         Button(model.isManuallyStashed(window.id) ? "不用稍后处理了" : "⏳ 稍后处理") { model.toggleStash(window) }
         Button(model.isFloating(window.bundleID) ? "🪶 \(window.appName) 不再随手" : "🪶 \(window.appName) 设成随手窗口") { model.setFloating(window.bundleID, !model.isFloating(window.bundleID)) }
-        if !model.contexts.isEmpty {
-            Menu("加入事情") {
-                ForEach(model.contexts) { c in Button("\(c.emoji) \(c.name)") { model.add(window, to: c) } }
-            }
-        }
+        Button("加入当前工作区") { model.addWindowToCurrentWorkspace(window) }
     }
 }
 

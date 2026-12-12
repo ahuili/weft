@@ -197,6 +197,10 @@ public final class SystemWindows: WindowActions {
         var axFrame: CGRect
     }
     private let lock = NSRecursiveLock()
+    // 窗口列表还会过滤无标题、隐藏及特殊窗口，不能用过滤后的空集推断进程可退出。
+    private var axEmpty = Set<Int32>()
+    private var windowless = Set<Int32>()
+    package var confirmedWindowless: Set<Int32> { lock.withLock { windowless } }
     private var appEntries: [pid_t: [AXEntry]] = [:]
     private var appReadAt: [pid_t: Date] = [:]
     private var policyCache: [pid_t: NSApplication.ActivationPolicy] = [:]
@@ -216,6 +220,8 @@ public final class SystemWindows: WindowActions {
 
     private func forgetProcess(_ pid: pid_t) {
         lock.lock(); defer { lock.unlock() }
+        axEmpty.remove(pid)
+        windowless.remove(pid)
         appEntries[pid] = nil; appReadAt[pid] = nil; policyCache[pid] = nil
         dirty.remove(pid)
         axCache = axCache.filter { $0.value.pid != pid }
@@ -272,7 +278,8 @@ public final class SystemWindows: WindowActions {
         let prof = profile()
         // 1) CG：所有桌面的普通窗口（layer 0），按 z 序从前到后
         let opts: CGWindowListOption = [.optionAll, .excludeDesktopElements]
-        let cgList = (CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]]) ?? []
+        let inventoryCG = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]]
+        let cgList = inventoryCG ?? []
         var cgByID: [UInt32: (pid: Int32, bounds: CGRect, name: String, onScreen: Bool, z: Int)] = [:]
         for (z, item) in cgList.enumerated() {
             guard (item[kCGWindowLayer as String] as? Int) == 0,
@@ -389,6 +396,10 @@ public final class SystemWindows: WindowActions {
                 title: c.name, frame: c.bounds, displayUUID: prof.display(containing: c.bounds.center)?.uuid,
                 isMinimized: false, axAvailable: false, zIndex: c.z + 20_000)
         }
+        windowless = []
+        if inventoryCG != nil, Permissions.accessibility, canObserve {
+            windowless = axEmpty.intersection(active).subtracting(cgByID.values.map(\.pid))
+        }
         last = result
         return result.values.sorted { $0.zIndex < $1.zIndex }
     }
@@ -413,6 +424,7 @@ public final class SystemWindows: WindowActions {
 
     /// 读一个 App 的全部窗口（慢路径）
     private func readApp(_ pid: pid_t) -> [AXEntry]? {
+        axEmpty.remove(pid)
         let axApp = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(axApp, 0.3)
         let obs = observe(pid, axApp)
@@ -431,6 +443,7 @@ public final class SystemWindows: WindowActions {
             return nil
         }
         // 锁屏 / 屏保时 AX 会回一堆「没有窗口号」的假窗口：当成读失败，保留上一次的结果
+        if axWins.isEmpty { axEmpty.insert(pid) }
         var out: [AXEntry] = []
         var zero = 0
         for w in axWins {

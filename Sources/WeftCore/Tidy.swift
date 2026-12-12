@@ -4,7 +4,7 @@ import Foundation
 //
 // 一键体检：空窗口、重复窗口、好几天没碰的窗口、开着却没窗口的 App。
 // 规则即时给出（不需要 AI）；配了 AI 还能做更深的判断（「这几个搜索页已经查完了」）。
-// 所有建议都先列出来、能勾选，确认后才执行；聊天类 App 永远不默认退出（会收不到消息）。
+// 所有关闭窗口、退出 App 的建议都必须手动勾选。
 
 public enum TidyAction: String, Codable, CaseIterable {
     case close      // 关闭窗口
@@ -47,14 +47,18 @@ public struct TidyItem: Identifiable, Equatable {
     public var appName: String
     public var title: String
     public var reason: String
-    /// 默认勾选（只给「几乎不可能误伤」的）
+    /// 退出建议绑定进程启动时刻，避免在 PID 复用后退出新实例。
+    public var launchedAt: Date?
+    /// 当前是否勾选
     public var checked: Bool
 
     public init(kind: TidyKind, action: TidyAction, windowID: UInt32?, pid: Int32, bundleID: String,
-                appName: String, title: String, reason: String, checked: Bool) {
+                appName: String, title: String, reason: String, checked: Bool, launchedAt: Date? = nil) {
         self.id = windowID.map { "w\($0)" } ?? "a\(pid)"
         self.kind = kind; self.action = action; self.windowID = windowID; self.pid = pid
-        self.bundleID = bundleID; self.appName = appName; self.title = title; self.reason = reason; self.checked = checked
+        self.bundleID = bundleID; self.appName = appName; self.title = title; self.reason = reason
+        self.launchedAt = launchedAt
+        self.checked = checked && action != .close && action != .quit
     }
 }
 
@@ -63,7 +67,9 @@ public struct RunningApp: Equatable {
     public var bundleID: String
     public var name: String
     public var isActive: Bool
-    public init(pid: Int32, bundleID: String, name: String, isActive: Bool) {
+    public var launchedAt: Date?
+    public init(pid: Int32, bundleID: String, name: String, isActive: Bool, launchedAt: Date? = nil) {
+        self.launchedAt = launchedAt
         self.pid = pid; self.bundleID = bundleID; self.name = name; self.isActive = isActive
     }
 }
@@ -87,11 +93,6 @@ public enum TidyRules {
         "com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty", "org.tabby", "net.kovidgoyal.kitty",
         "io.alacritty", "dev.warp.Warp-Stable", "com.microsoft.VSCode", "com.todesktop.230313mzl4w4u92", "com.trae.app",
         "com.exafunction.windsurf", "com.navicat.NavicatPremium", "com.tinyapp.TablePlus",
-    ]
-    /// 同名窗口基本就是重复的：可以默认勾选
-    static let safeDuplicates: Set<String> = [
-        "com.google.Chrome", "com.apple.Safari", "com.brave.Browser", "org.mozilla.firefox", "com.microsoft.edgemac",
-        "com.apple.finder", "com.apple.Preview",
     ]
     static let browsers: Set<String> = [
         "com.google.Chrome", "com.apple.Safari", "com.brave.Browser", "org.mozilla.firefox", "com.microsoft.edgemac",
@@ -119,25 +120,26 @@ public enum TidyRules {
         return false
     }
 
-    /// staleDays：多久没碰算「好几天」
-    public static func scan(windows: [WindowInfo], apps: [RunningApp], focusedID: UInt32?,
+    /// windows 始终是全量快照。舞台和停靠只影响窗口建议，不能作为「无窗」证据。
+    public static func scan(windows: [WindowInfo], excluding excluded: Set<UInt32> = [], apps: [RunningApp], focusedID: UInt32?,
                             lastFocused: (WindowInfo) -> Date?, now: Date = Date(), staleDays: Double = 3) -> [TidyItem] {
         var out: [TidyItem] = []
         var used = Set<UInt32>()
-        let wins = windows.filter { $0.id != focusedID }
+        let candidates = windows.filter { $0.axAvailable && !excluded.contains($0.id) }
+        let wins = candidates.filter { $0.id != focusedID }
 
         // 1) 空窗口
         // 终端 / 编辑器里只认「欢迎页」，未命名的可能正在写
         for w in wins where isEmptyTitle(w.title, bundleID: w.bundleID)
             && (!sessions.contains(w.bundleID) || w.title.lowercased().hasPrefix("welcome") || w.title.hasPrefix("欢迎")) {
             out.append(TidyItem(kind: .empty, action: .close, windowID: w.id, pid: w.pid, bundleID: w.bundleID,
-                                appName: w.appName, title: w.title.isEmpty ? "（无标题）" : w.title,
-                                reason: "空白页 / 未命名，没有内容", checked: true))
+                                appName: w.appName, title: w.title,
+                                reason: "标题像空白页或未命名窗口，请先检查内容", checked: false))
             used.insert(w.id)
         }
 
         // 2) 重复：同一个 App、同一个标题，留最近用过的那个
-        let groups = Dictionary(grouping: windows.filter { !used.contains($0.id) && !$0.title.isEmpty && !sessions.contains($0.bundleID) }) { "\($0.bundleID)|\($0.title)" }
+        let groups = Dictionary(grouping: candidates.filter { !used.contains($0.id) && !$0.title.isEmpty && !sessions.contains($0.bundleID) }) { "\($0.bundleID)|\($0.title)" }
         for (_, ws) in groups where ws.count > 1 {
             let keep = ws.min { a, b in
                 if a.id == focusedID { return true }
@@ -146,12 +148,9 @@ public enum TidyRules {
                 return la != lb ? la > lb : a.zIndex < b.zIndex
             }!
             for w in ws where w.id != keep.id {
-                // 聊天软件的多个同名窗口可能是不同会话，只建议不勾选
-                let safe = safeDuplicates.contains(w.bundleID)
                 out.append(TidyItem(kind: .duplicate, action: .close, windowID: w.id, pid: w.pid, bundleID: w.bundleID,
                                     appName: w.appName, title: w.title,
-                                    reason: safe ? "和另一个窗口内容一样，保留最近用的那个" : "和另一个「\(w.appName)」窗口同名，可能是同一个界面（先看一眼再决定）",
-                                    checked: safe))
+                                    reason: "与另一扇窗口同名，内容或标签页可能不同", checked: false))
                 used.insert(w.id)
             }
         }
@@ -168,14 +167,29 @@ public enum TidyRules {
         }
 
         // 4) 开着却没有窗口的 App
+        guard excluded.isSubset(of: windows.map(\.id)) else { return out }
         let withWindows = Set(windows.map(\.pid))
-        for a in apps where !a.isActive && !withWindows.contains(a.pid) && !neverQuit.contains(a.bundleID) {
+        for a in apps where !a.isActive && !a.bundleID.isEmpty && !withWindows.contains(a.pid) && !neverQuit.contains(a.bundleID) {
             let chat = messaging.contains(a.bundleID)
             out.append(TidyItem(kind: .idleApp, action: .quit, windowID: nil, pid: a.pid, bundleID: a.bundleID,
                                 appName: a.name, title: a.name,
                                 reason: chat ? "没有打开的窗口（退出后收不到消息）" : "没有打开的窗口，还在占内存",
-                                checked: !chat))
+                                checked: false, launchedAt: a.launchedAt))
         }
         return out
+    }
+
+    /// 点击清理后按新快照复核，模型建议永远没有退出进程的权限。
+    public static func canExecute(_ item: TidyItem, windows: [WindowInfo], excluded: Set<UInt32>,
+                                  focused: Set<UInt32>, app: RunningApp) -> Bool {
+        guard item.checked, item.pid == app.pid, item.bundleID == app.bundleID, !app.bundleID.isEmpty else { return false }
+        if item.action == .quit {
+            return item.kind == .idleApp && item.windowID == nil && !app.isActive
+                && app.launchedAt == item.launchedAt && !neverQuit.contains(app.bundleID)
+                && excluded.isSubset(of: windows.map(\.id)) && !windows.contains { $0.pid == app.pid }
+        }
+        guard let id = item.windowID, !excluded.contains(id), !focused.contains(id),
+              let w = windows.first(where: { $0.id == id }) else { return false }
+        return w.axAvailable && w.pid == item.pid && w.bundleID == item.bundleID && w.title == item.title
     }
 }

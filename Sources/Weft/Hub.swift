@@ -154,13 +154,13 @@ struct HubView: View {
                 .scaleEffect(appeared ? 1 : 0.97, anchor: .top)
                 .opacity(appeared ? 1 : 0)
             }
+            .disabled(model.hubOverlay != nil)
             if model.arrangeVisible {
-                Color.black.opacity(0.3).contentShape(Rectangle()).onTapGesture { model.arrangeVisible = false }
+                Color.black.opacity(0.3).contentShape(Rectangle()).onTapGesture { model.hubOverlay = nil }
                 ArrangeSheet(model: model, close: close).frame(maxWidth: 1200).padding(60)
                     .transition(.scale(scale: 0.96).combined(with: .opacity))
-            }
-            if model.tidyVisible {
-                Color.black.opacity(0.3).contentShape(Rectangle()).onTapGesture { model.tidyVisible = false }
+            } else if model.tidyVisible {
+                Color.black.opacity(0.3).contentShape(Rectangle()).onTapGesture { model.hubOverlay = nil }
                 TidySheet(model: model).padding(60)
                     .transition(.scale(scale: 0.96).combined(with: .opacity))
             }
@@ -173,6 +173,7 @@ struct HubView: View {
         }
         .onChange(of: state.query) { _, _ in state.rebuild(model) }
         .onChange(of: model.contexts) { _, _ in state.rebuild(model) }
+        .onChange(of: model.hubOverlay) { _, overlay in searchFocused = overlay == nil }
     }
 
     var bar: some View {
@@ -424,8 +425,7 @@ final class HubController: NSObject, NSWindowDelegate {
     func show(arrange: Bool = false) {
         guard let screen = mouseScreen() else { return }
         if isVisible { if arrange { model.arrange() }; return }
-        model.arrangeVisible = false
-        model.tidyVisible = false
+        model.hubOverlay = nil
         model.refresh()
         model.pinStageDisplay(screen)
         state.display = model.stage.currentDisplay() ?? model.profile.main?.uuid ?? ""
@@ -442,7 +442,10 @@ final class HubController: NSObject, NSWindowDelegate {
         p.makeKeyAndOrderFront(nil)
         NSAnimationContext.runAnimationGroup { $0.duration = 0.14; p.animator().alphaValue = 1 }
         panel = p
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in self?.handle(e) ?? e }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
+            guard let self else { return e }
+            return self.handle(e)
+        }
         if arrange { model.arrange() }
     }
 
@@ -450,6 +453,8 @@ final class HubController: NSObject, NSWindowDelegate {
         if let m = monitor { NSEvent.removeMonitor(m); monitor = nil }
         guard let p = panel else { return }
         panel = nil
+        p.delegate = nil
+        model.hubOverlay = nil
         model.pinStageDisplay(nil)
         NSAnimationContext.runAnimationGroup({ $0.duration = 0.12; p.animator().alphaValue = 0 }) { p.orderOut(nil) }
     }
@@ -479,12 +484,14 @@ final class HubController: NSObject, NSWindowDelegate {
     }
 
     private func handle(_ e: NSEvent) -> NSEvent? {
+        guard let panel, e.window == panel else { return e }
+        let input = panel.firstResponder as? NSTextInputClient
+        if input?.hasMarkedText() == true { return e }
         let cmd = e.modifierFlags.contains(.command)
-        let overlay = model.tidyVisible || model.arrangeVisible
+        let overlay = model.hubOverlay != nil
         switch Int(e.keyCode) {
         case kVK_Escape:
-            if model.tidyVisible { model.tidyVisible = false }
-            else if model.arrangeVisible { model.arrangeVisible = false }
+            if overlay { model.hubOverlay = nil }
             else if !state.query.isEmpty { state.query = "" }
             else { hide() }
             return nil
@@ -493,8 +500,8 @@ final class HubController: NSObject, NSWindowDelegate {
             NotificationCenter.default.post(name: .init("WeftOpenCheatSheet"), object: nil)
             return nil
         case kVK_Return, kVK_ANSI_KeypadEnter:
-            if model.tidyVisible { model.runTidy(); state.rebuild(model); return nil }
-            if overlay { return e }
+            // 整理页回车只允许输入框提交，不触发按钮或底层搜索结果。
+            if overlay { return input == nil ? nil : e }
             if let it = state.selectedItem { run(it) }
             return nil
         case kVK_LeftArrow, kVK_RightArrow:
@@ -511,6 +518,7 @@ final class HubController: NSObject, NSWindowDelegate {
         default: break
         }
         if cmd, let ch = e.charactersIgnoringModifiers?.lowercased() {
+            if overlay { return ["i", "j", "k"].contains(ch) ? nil : e }
             switch ch {
             case "i": model.tidy(); model.organize(); return nil
             case "j": model.arrange(); return nil

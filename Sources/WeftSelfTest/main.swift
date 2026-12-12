@@ -201,6 +201,31 @@ check(agent.execute(name: "bogus", arguments: "{}").hasPrefix("error"), "未知�
 check(agent.snapshotJSON().contains("(已隐藏)"), "微信标题被脱敏")
 check(!agent.snapshotJSON().contains("产品周会"), "飞书标题被脱敏")
 
+// 模拟外部 JSON 的 NSNumber 类型，特别是桥接后看起来像 0/1 的布尔值和 1.0。
+do {
+    let invalid = try! JSONSerialization.jsonObject(with: Data(#"[-1,4294967296,true,false,1.0,1.25,1e0,"1",null,99]"#.utf8)) as! [Any]
+    check(invalid.allSatisfy { AIJSON.windowID($0, valid: [0, 1, .max]) == nil }, "只允许快照内的 JSON UInt32 整数")
+    check(AIJSON.windowID(4294967295, valid: [.max]) == .max, "UInt32 上界可精确解析")
+    let f = FakeWindows(sampleWindows(both), both)
+    let agent = WindowAgent(config: .unconfigured, actions: f)
+    _ = agent.snapshotJSON()
+    for raw in ["-1", "4294967296", "true", "11.0", "11.2", "\"11\"", "999"] {
+        check(agent.execute(name: "focus_window", arguments: "{\"id\":\(raw)}").hasPrefix("error"),
+              "无效单窗编号不能执行 \(raw)")
+        check(agent.execute(name: "tile_windows", arguments: "{\"ids\":[12,\(raw)]}").hasPrefix("error"),
+              "批量工具遇到无效编号不能部分执行 \(raw)")
+    }
+    f.wins[0].pid = 888
+    f.wins.append(win(77, "X", "test", "新窗口", laptop.visible, both))
+    check(agent.execute(name: "minimize_windows", arguments: #"{"ids":[11],"minimized":true}"#).hasPrefix("error")
+          && agent.execute(name: "focus_window", arguments: #"{"id":77}"#).hasPrefix("error"), "重用 ID 和快照外新窗口不能执行")
+    check(agent.execute(name: "minimize_windows", arguments: #"{"ids":[12]}"#).hasPrefix("error")
+          && agent.execute(name: "place_window", arguments: #"{"id":12,"display":"9","region":"full"}"#).hasPrefix("error")
+          && f.log.isEmpty, "缺少必要参数或屏幕不存在时没有操作")
+    _ = agent.execute(name: "list_windows", arguments: "{}")
+    check(agent.execute(name: "focus_window", arguments: #"{"id":77}"#) == "ok", "显式列出窗口后允许新快照内的窗口")
+}
+
 // MARK: - 习惯学习
 
 let habitStore = Store(dir: tmp.appendingPathComponent("h"))
@@ -637,6 +662,24 @@ do {
     let arr = (st["frequent_arrangements"] as? [[String: Any]]) ?? []
     let wins = arr.flatMap { (($0["screens"] as? [[String: Any]]) ?? []).flatMap { ($0["windows"] as? [String]) ?? [] } }
     check(!wins.contains { $0.contains("微信 (") }, "发给 AI 复盘的统计里没有聊天窗口标题 \(wins)")
+    let original = ms.notes, timestamp = ms.db.lastDigest
+    check((try? MemoryAdvisor.clean([" ", "\n", 10, NSNull()])) == nil && (try? MemoryAdvisor.clean([])) == nil,
+          "AI 空回复在解析阶段被拒绝")
+    check(!ms.replaceAINotes([]) && !ms.replaceAINotes([" ", "微信永远放笔记本右边"]) &&
+          ms.notes == original && ms.db.lastDigest == timestamp, "空笔记和只重复手写内容的回复不覆盖旧笔记和时间戳")
+    ms.enabled = false
+    check(ms.promptLines.isEmpty && !ms.replaceAINotes(["迟到的笔记"]), "关闭记忆后不再向模型提供笔记、拒绝迟到的复盘")
+    ms.clearAll()
+    let cleared = MemoryStore(store: Store(dir: tmp.appendingPathComponent("memory")))
+    check(!ms.enabled && !cleared.enabled && cleared.notes.isEmpty && cleared.combos.isEmpty &&
+          cleared.db.lastDigest == nil, "关闭后清空记忆，重读仍保持关闭")
+    var db = habits.db
+    for key in db.windows.keys { db.windows[key]?.hours = Array(repeating: 0, count: 24) }
+    if let key = db.windows.keys.first { db.windows[key]?.hours[9] = 17 }
+    let stats = MemoryStats.build(habits: db, combos: [], scenes: [:])
+    let morning = (stats["by_time_of_day"] as? [String: [[String: Any]]])?["早上 6-11"]?.first
+    check(morning?["focus_count"] as? Int == 17 && morning?["seconds"] == nil, "分时聚焦次数使用 focus_count")
+
 }
 
 // 舞台开着时锁屏：什么都不能丢
@@ -688,12 +731,12 @@ do {
     for i in ws2.indices { ws2[i].pid = ws2[i].bundleID == "com.google.Chrome" ? 1 : ws2[i].bundleID == "com.apple.finder" ? 902 : 50 + Int32(i) }
     let items = TidyRules.scan(windows: ws2, apps: apps, focusedID: nil, lastFocused: { last[$0.id] }, now: now)
     let byID = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-    check(byID["w1"]?.kind == .empty && byID["w1"]?.checked == true, "新标签页 → 空窗口，默认勾选")
+    check(byID["w1"]?.kind == .empty && byID["w1"]?.checked == false, "新标签页 → 空窗口，不默认关闭")
     check(byID["w5"]?.kind == .empty, "VS Code 欢迎页 → 空窗口")
-    check(byID["w2"]?.kind == .duplicate && byID["w3"] == nil, "两个 GitHub：关掉旧的，留最近用的 \(items.map(\.id))")
+    check(byID["w2"]?.kind == .duplicate && byID["w2"]?.checked == false && byID["w3"] == nil, "两个 GitHub：同名窗口只建议，不默认关闭 \(items.map(\.id))")
     check(byID["w7"]?.kind == .duplicate && byID["w7"]?.checked == false, "两个同名微信窗口：只建议、不默认勾选")
     check(byID["w4"]?.kind == .stale && byID["w4"]?.action == .stash, "5 天没碰的访达窗口 → 收进后台")
-    check(byID["a900"]?.action == .quit && byID["a900"]?.checked == true, "没窗口的预览 → 建议退出")
+    check(byID["a900"]?.action == .quit && byID["a900"]?.checked == false, "没窗口的预览 → 建议退出但不默认勾选")
     check(byID["a901"]?.checked == false, "没窗口的 QQ：建议但不勾选（会收不到消息）")
     check(byID["a902"] == nil && byID["a1"] == nil, "访达、正在用的 App 不建议退出")
     check(!TidyRules.isEmptyTitle("新标签页设计讨论", bundleID: "com.google.Chrome") && TidyRules.isEmptyTitle("", bundleID: "com.google.Chrome")
@@ -705,6 +748,55 @@ do {
                  win(82, "Ghostty", "com.mitchellh.ghostty", "~", CGRect(x: 0, y: 33, width: 900, height: 600), p, z: 1),
                  win(83, "Navicat Premium", "com.navicat.NavicatPremium", "Untitled", CGRect(x: 0, y: 33, width: 900, height: 600), p, z: 2)]
     check(TidyRules.scan(windows: terms, apps: [], focusedID: nil, lastFocused: { _ in nil }).isEmpty, "两个同名终端是不同会话、编辑器里的未命名可能在写：都不动")
+    let terminal = RunningApp(pid: 81, bundleID: terms[0].bundleID, name: "Ghostty", isActive: false)
+    let otherTab = win(88, "Chrome", "com.google.Chrome", "新标签页", laptop.visible, p)
+    let filtered = TidyRules.scan(windows: ws2 + [terms[0], otherTab], excluding: [81, 4], apps: apps + [terminal],
+                                  focusedID: nil, lastFocused: { last[$0.id] }, now: now)
+    check(!filtered.contains { $0.pid == 81 || $0.windowID == 4 }, "唯一窗口在台上的终端不建议退出，已停靠的访达也不参与清理")
+    check(!TidyRules.scan(windows: ws2, excluding: [81], apps: apps, focusedID: nil, lastFocused: { _ in nil })
+        .contains { $0.action == .quit }, "有受保护的窗口未被枚举到时，不能推断应用无窗")
+    check(filtered.filter { $0.kind == .empty && $0.bundleID == "com.google.Chrome" }.count == 2 &&
+          filtered.filter { $0.action == .close || $0.action == .quit }.allSatisfy { !$0.checked },
+          "两个新标签页和同名 GitHub 窗口都不预选关闭，退出一律手动勾选")
+    let invalidActions: [[String: Any]] = [["window_id": 1, "action": "quit"], ["window_id": -1, "action": "close"],
+                                          ["window_id": 4294967296, "action": "stash"], ["window_id": true, "action": "close"],
+                                          ["window_id": 2.0, "action": "minimize"], ["window_id": 2, "action": "unknown"]]
+    check(TidyAdvisor.parse(invalidActions, windows: ws2, protected: []).isEmpty, "TidyAdvisor 拒绝 quit、未知动作和非法窗口编号")
+    if var quit = byID["a900"], var close = byID["w2"] {
+        quit.checked = true
+        check(TidyRules.canExecute(quit, windows: ws2, excluded: [], focused: [], app: apps[0]), "仅本地手选的无窗应用可请求退出")
+        quit.kind = .ai
+        check(!TidyRules.canExecute(quit, windows: ws2, excluded: [], focused: [], app: apps[0]), "执行端再次拒绝 AI 退出")
+        quit.kind = .idleApp
+        var restarted = apps[0]; restarted.launchedAt = now
+        check(!TidyRules.canExecute(quit, windows: ws2, excluded: [], focused: [], app: restarted),
+              "同一 PID 已由重启后的进程使用，旧退出建议失效")
+        let newWindow = win(900, "预览", apps[0].bundleID, "刚打开", laptop.visible, p)
+        var active = apps[0]; active.isActive = true
+        check(!TidyRules.canExecute(quit, windows: [newWindow], excluded: [900], focused: [], app: apps[0])
+              && !TidyRules.canExecute(quit, windows: [], excluded: [], focused: [], app: active), "退出前复核新开的窗口与活跃进程")
+        close.checked = true
+        func allowed(_ w: WindowInfo, excluded: Set<UInt32> = [], focused: Set<UInt32> = []) -> Bool {
+            TidyRules.canExecute(close, windows: [w], excluded: excluded, focused: focused, app: apps[3])
+        }
+        let w = ws2[1]
+        var pid = w, bundle = w, title = w, inaccessible = w
+        pid.pid += 1; bundle.bundleID = "new"; title.title = "新内容"; inaccessible.axAvailable = false
+        check(allowed(w) && !allowed(ws2[2]) && !allowed(pid) && !allowed(bundle) && !allowed(title) && !allowed(inaccessible)
+              && !allowed(w, excluded: [2]) && !allowed(w, focused: [2]), "清理前复核编号、进程、应用、标题、权限、舞台和焦点")
+    }
+    let chrome = Array(ws2[1...2])
+    var pins = [ContextResolver.member(chrome[0])]
+    check(ContextResolver.pinnedIDs(pins, in: chrome) == [2] && !ContextResolver.pinnedIDs(pins, in: chrome).contains(3),
+          "固定 Chrome A 后，Chrome B 即使同名也没有被固定")
+    pins.append(ContextResolver.member(chrome[1]))
+    let resolved = ContextResolver.pinnedIDs(pins, in: Array(chrome.reversed()))
+    check(resolved == [2, 3] && resolved.firstIndex(of: 3) == 1, "第二次固定不移除第一扇同名 Chrome，顺序变化仍精确定位")
+    check(ContextResolver.pinnedIDs([pins[0]], in: [chrome[1]]) == [nil]
+          && ContextResolver.pinnedIDs([pins[0]], in: [ws2[0]]) == [nil], "原窗消失后，同标题或仅同 App 的弱匹配均不能取消固定")
+    var legacyPin = pins[0]; legacyPin.lastWindowID = nil
+    check(ContextResolver.pinnedIDs([legacyPin], in: chrome) == [nil] &&
+          ContextResolver.pinnedIDs([legacyPin], in: [chrome[0]]) == [2], "无编号的旧固定记录只认唯一同名窗口")
     let ai = TidyAdvisor.parse([["window_id": 5, "action": "close", "reason": "欢迎页"], ["window_id": 2, "action": "close", "reason": "查完了"],
                                 ["window_id": 3, "action": "keep", "reason": ""], ["window_id": 99, "action": "close", "reason": "x"],
                                 ["window_id": 6, "action": "stash", "reason": "x"]],
@@ -764,6 +856,150 @@ let parsed = Arranger.parse([
 check(parsed.count == 1 && parsed[0].scenes.count == 2, "AI 方案：丢掉重复屏幕 / 不存在的屏幕")
 check(parsed[0].scenes[0].windowIDs == [31, 11, 12], "AI 方案：丢掉不存在的窗口、截断到版式容量")
 check(parsed[0].scenes[1].spec.layout == .focus, "AI 方案：只有一个窗口的一主两辅退化成专注")
+
+do {
+    let displays: [[String: Any]] = [
+        ["display": 1, "layout": "focus", "window_ids": [11, 12]],
+        ["display": 0, "layout": "focus", "window_ids": [12]],
+    ]
+    let options = Arranger.parse([["name": "开发", "scenes": displays]], valid: [11, 12], displayCount: 2)
+    check(options.first?.scenes.map(\.windowIDs) == [[11], [12]], "上屏 focus 只占用 11，溢出的 12 仍可放在下屏")
+    let bad: [[String: Any]] = [
+        ["display": true, "layout": "focus", "window_ids": [11]],
+        ["layout": "focus", "window_ids": [12]],
+        ["display": 0, "layout": "unknown", "window_ids": [12]],
+        ["display": 2, "layout": "split", "window_ids": [12]],
+        ["display": 0, "layout": "quad", "window_ids": [-1, 4294967296, 11.0, true, 99] as [Any]],
+    ]
+    check(Arranger.parse([["name": "无效", "scenes": bad]], valid: [1, 11, 12], displayCount: 2).isEmpty &&
+          Organizer.parse([["name": "无效", "displays": bad]], valid: [1, 11, 12], displayCount: 2).isEmpty,
+          "排布与场景共用严格校验，不会默认回落到首屏或专注版式")
+    let proposals = Organizer.parse([["name": "开发", "displays": displays]], valid: [11, 12], displayCount: 2)
+    let partial = displays + [["display": 2, "layout": "focus", "window_ids": [21]]]
+    check(Organizer.parse([["name": "部分屏幕无效", "displays": partial]], valid: [11, 12, 21], displayCount: 2).isEmpty,
+          "提案含无效屏幕时禁止只保存剩余部分")
+    let windows = sampleWindows(both)
+    let snapshot = AIWindowSnapshot(profile: both, windows: windows)
+    var old = WorkContext(name: "开发", emoji: "🧵", color: 3, members: [ContextResolver.member(windows[0])])
+    old.members[0].setRule(keyword: "GitHub", appOnly: false)
+    old.plan = [ScenePlacement(displayUUID: laptop.uuid, displayIndex: 0, spec: StageSpec(.focus), members: old.members)]
+    old.plan?[0].stacks = [[ContextResolver.member(windows[1])]]
+    var blank = WorkContext(name: "模板", emoji: "📄", color: 4, members: [])
+    blank.plan = [ScenePlacement(displayUUID: laptop.uuid, displayIndex: 0, spec: StageSpec(.split), members: [])]
+    let combo = SceneCombo(name: "开发", emoji: "🗂", parts: [.init(sceneID: old.id, displayUUID: laptop.uuid, displayIndex: 0),
+                                                          .init(sceneID: blank.id, displayUUID: external.uuid, displayIndex: 1)])
+    let delta = snapshot.additions(proposals, live: snapshot, contexts: [old, blank], combos: [combo])
+    check(delta?.contexts.count == 2 && delta?.combos.count == 1 &&
+          delta?.contexts.allSatisfy { $0.id != old.id && $0.id != blank.id && $0.name != old.name && !$0.members.isEmpty } == true &&
+          delta?.combos.first?.name != combo.name && delta?.combos.first?.id != combo.id, "跨屏同名提案只生成新的场景及组合")
+    var db = ContextDB()
+    db.contexts = [old, blank] + (delta?.contexts ?? [])
+    db.combos = [combo] + (delta?.combos ?? [])
+    let library = Store(dir: tmp.appendingPathComponent("ai-scenes"))
+    check(library.save(db, "contexts.json") && library.load(ContextDB.self, "contexts.json")?.contexts.prefix(2) == [old, blank]
+          && library.load(ContextDB.self, "contexts.json")?.combos?.first == combo, "保存重读后手工规则、叠层、空模板和旧组合均原样保留")
+    func rejected(_ profile: DisplayProfile, _ live: [WindowInfo]) -> Bool {
+        snapshot.additions(proposals, live: AIWindowSnapshot(profile: profile, windows: live), contexts: [], combos: []) == nil
+    }
+    var replacement = windows
+    replacement[0].pid += 1
+    check(rejected(solo, windows) && rejected(DisplayProfile(displays: [external, laptop]), windows)
+          && rejected(both, replacement) && rejected(both, []) &&
+          snapshot.additions([], live: snapshot, contexts: [], combos: []) == nil, "屏幕拔插、顺序变化、ID 复用、成员丢失或空提案均拒绝保存")
+
+    let f = FakeWindows(windows, both)
+    let stash = StashManager(actions: f, store: Store(dir: tmp.appendingPathComponent("ai-stage")))
+    let stage = StageManager(actions: f, stash: stash)
+    let applied = stage.applySlots([(external.uuid, StageSpec(.focus), [11], [:]),
+                                    (laptop.uuid, StageSpec(.focus), [999], [:])], requireAll: true)
+    check(applied.isEmpty && f.log.isEmpty && !stage.isActive, "试摆前一扇窗口消失时不提交另一半")
+    f.failFrame.insert(11)
+    check(!stash.stash(windows[0]) && !stash.isStashed(11), "停靠写入失败时不产生虚假成功记录")
+}
+
+do {
+    let chatIDs: Set<String> = ["com.alibaba.DingTalkMac", "com.tencent.WeWorkMac", "com.bytedance.lark.Feishu",
+                                "com.electron.lark", "com.tencent.xinWeChat", "ru.keepcoder.Telegram",
+                                "com.tinyspeck.slackmacgap", "com.hnc.Discord"]
+    let oldConfig = Data(#"{"provider":"custom","baseURL":"https://example.org/v1","model":"m","redactTitlesFor":["local.added"]}"#.utf8)
+    let original = try! JSONDecoder().decode(AIConfig.self, from: oldConfig)
+    var draft = original.draft(for: .custom)
+    draft.baseURL = "https://EXAMPLE.org:443/v1///"
+    draft.model = "new-model"
+    draft.apiKey = "offline-fake-key"
+    let data = try! JSONEncoder().encode(draft)
+    let reloaded = try! JSONDecoder().decode(AIConfig.self, from: data)
+    check(chatIDs.isSubset(of: Set(AIConfig.defaultRedact)) && chatIDs.isSubset(of: Set(original.redactTitlesFor)),
+          "默认名单及旧配置补齐钉钉、企业微信、飞书、微信、Telegram、Slack 和 Discord")
+    check(reloaded.redactTitlesFor == original.redactTitlesFor && reloaded.redactTitlesFor.contains("local.added")
+          && !String(decoding: data, as: UTF8.self).contains("offline-fake-key"), "端点草稿保存后保留用户增补的脱敏名单，JSON 不存密钥")
+    let privateWindows = chatIDs.enumerated().map { i, bundle in
+        win(UInt32(i + 1), "Chat", bundle, "private-message", laptop.visible, solo)
+    }
+    check(!WindowAgent(config: draft, actions: FakeWindows(privateWindows, solo)).snapshotJSON().contains("private-message"),
+          "实际发送的窗口快照不包含沟通软件标题")
+    let account = draft.keyAccount
+    check(account != nil && original.keyAccount == account && draft.normalizedBaseURL == "https://example.org/v1",
+          "协议、主机、默认端口和尾斜杠归一化")
+    let fakeRead: (String) -> String? = { $0 == account || $0 == "custom" ? "old-key" : nil }
+    check(draft.savedKey(read: fakeRead) == "old-key", "旧端点可以读取本端点密钥")
+    draft.baseURL = "https://example.org/V1"
+    check(draft.apiKey == nil && draft.keyAccount != account && draft.savedKey(read: fakeRead) == nil && !draft.isConfigured,
+          "换路径清除草稿密钥，不能读取其他端点或未关联地址的旧 custom 密钥")
+    draft.apiKey = "other-key"
+    draft.baseURL = "https://elsewhere.invalid/v1"
+    check(draft.apiKey == nil && draft.savedKey(read: fakeRead) == nil, "更换主机不串用密钥")
+    draft.apiKey = "another-key"
+    draft.provider = "magpie"
+    check(draft.apiKey == nil, "更换服务商清空旧密钥")
+    draft.baseURL = "http://example.org/v1"
+    check(!draft.isConfigured && AIConfig(provider: "magpie", baseURL: AIConfig.magpieBaseURL, model: "m").isConfigured,
+          "远程明文地址不可用，本机回环预设可用")
+    let missing = Data(#"{"choices":[{"message":{"tool_calls":[{"id":"c","function":{"name":"list_windows"}}]}}]}"#.utf8)
+    let valid = Data(#"{"choices":[{"message":{"tool_calls":[{"id":"c","function":{"name":"list_windows","arguments":"{}"}}]}}]}"#.utf8)
+    check((try? ChatClient.parseReply(missing)) == nil && (try? ChatClient.parseReply(valid))?.toolCalls.count == 1,
+          "缺失 arguments 报错，显式空对象仍可用于无参数工具")
+    do {
+        _ = try ChatClient.parseReply(Data(#"{"error":"private-response"}"#.utf8))
+        check(false, "畸形消息不能成功解析")
+    } catch {
+        check(!AIError.message(error).contains("private-response") && AIError.http(401).description.contains("401"),
+              "界面错误不显示原始响应，HTTP 保留状态码")
+    }
+}
+
+// 手控请求完成顺序。模拟服务端不理会取消，仍将上一代回复送回来。
+MainActor.assumeIsolated {
+    let request = AIRequest()
+    var pending: CheckedContinuation<Int, Never>?
+    var replies: [Int] = []
+    var finished = 0
+    func pump(until ready: () -> Bool) {
+        let limit = Date().addingTimeInterval(2)
+        while !ready() && Date() < limit { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+    }
+    @MainActor func startDelayed() {
+        request.run({
+            let value = await withCheckedContinuation { pending = $0 }
+            finished += 1
+            return value
+        }) { if let value = try? $0.get() { replies.append(value) } }
+        pump { pending != nil }
+    }
+    startDelayed()
+    request.run({ 2 }) { if let value = try? $0.get() { replies.append(value) } }
+    pump { !replies.isEmpty }
+    pending?.resume(returning: 1)
+    pending = nil
+    pump { finished == 1 }
+    check(finished == 1 && replies == [2], "重发后即使旧请求更晚完成也只能展示最新一轮")
+    startDelayed()
+    request.cancel()
+    pending?.resume(returning: 3)
+    pending = nil
+    pump { finished == 2 }
+    check(finished == 2 && replies == [2], "关闭面板或更换配置后，已取消请求不再更新界面")
+}
 
 let legacyAI = try! JSONDecoder().decode(AIConfig.self, from: Data(#"{"source":"magpie","baseURL":"http://127.0.0.1:3425/v1","model":"x"}"#.utf8))
 check(!legacyAI.isConfigured, "旧版自动导入的 Magpie 配置视为未配置，让用户自己选")
@@ -995,6 +1231,9 @@ do {
     st8.applySlots([(display: u, spec: StageSpec(.split), slots: [11, 21], stacks: [11: [12]])])
     s8 = st8.stages[u]!
     check(s8.slots == [11, 21] && s8.stacks[11] == [12] && !sm8.isStashed(12), "场景记住的叠放摆出来 \(s8)")
+    st8.letGo(11)
+    check(st8.stages[u]?.slots == [12, 21] && st8.stages[u]?.stacks.isEmpty == true && !sm8.isStashed(11),
+          "手动释放随手窗口后，栈底成员接替原格，另一格不变")
     // 太小的格子不让叠
     st8.setSpec(StageSpec(.quad), display: u, fill: [w(31), w(41)])
     check(!st8.canStack(display: u, slot: 0) || st8.slotFrames(u)[0].width >= 640, "格子太小不让叠")

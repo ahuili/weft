@@ -58,11 +58,15 @@ public final class Store {
         lock.withLock { readOnly.contains(name) }
     }
 
-    public func save<T: Encodable>(_ value: T, _ name: String) {
-        guard let data = try? encoder.encode(value) else { return }
-        lock.withLock {
-            guard !readOnly.contains(name) else { return }
-            try? data.write(to: dir.appendingPathComponent(name), options: .atomic)
+    @discardableResult
+    public func save<T: Encodable>(_ value: T, _ name: String) -> Bool {
+        guard let data = try? encoder.encode(value) else { return false }
+        return lock.withLock {
+            guard !readOnly.contains(name) else { return false }
+            do {
+                try data.write(to: dir.appendingPathComponent(name), options: .atomic)
+                return true
+            } catch { return false }
         }
     }
 }

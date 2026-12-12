@@ -62,6 +62,7 @@ final class AppModel: ObservableObject {
         didSet {
             if oldValue != showingScene {
                 sceneAssignCache = nil
+                pausedSceneWrites = pausedSceneWrites.filter { showingScene[$0] == oldValue[$0] }
                 stage.clearHistory()
                 for (u, id) in showingScene where oldValue[u] != id {
                     sceneHistory.record(contexts.first { $0.id == id }, on: u)
@@ -104,13 +105,30 @@ final class AppModel: ObservableObject {
     @Published var stashed: [StashEntry] = []
     @Published var proposal: [ContextProposal]?
     @Published var organizing = false
-    /// AI 整理时你写给它的要求（可以空着）
-    @Published var organizeRequest = ""
+    enum OrganizerSource { case tidy, studio, control }
+    private var organizerSource: OrganizerSource?
+    private let organizerRequest = AIRequest()
+    private let arrangerRequest = AIRequest()
+    private let tidyRequest = AIRequest()
+    private let digestRequest = AIRequest()
+    private var proposalSnapshot: AIWindowSnapshot?
+    private var arrangementSnapshot: AIWindowSnapshot?
+    /// 试摆或释放随手窗口后，只暂停涉及屏幕的回写，直到正式场景重新落位或退出舞台。
+    var pausedSceneWrites = Set<String>()
     /// AI 建议设成随手窗口的 App（bundleID）
     @Published var proposedFloating: [String] = []
     @Published var floatingReason = ""
     @Published var aiMessage: String?
-    @Published var profile = DisplayProfile(displays: [])
+    @Published var profile = DisplayProfile(displays: []) {
+        didSet {
+            guard !oldValue.displays.isEmpty, oldValue != profile else { return }
+            // 不让插拔屏之前的请求在屏幕恢复原序后重新生效。
+            if organizing || proposal != nil { discardProposal(); aiMessage = "屏幕已变化，请重新整理" }
+            if arranging || arrangeOptions != nil { cancelArrangement(); arrangeMessage = "屏幕已变化，请重新生成" }
+            cancelTidyAdvice()
+            tidyItems.removeAll { $0.kind == .ai }
+        }
+    }
     /// 同一个 App 有多个窗口时的区分说明
     @Published var labels: [UInt32: String] = [:]
 
@@ -122,11 +140,27 @@ final class AppModel: ObservableObject {
     @Published var arranging = false
     @Published var arrangeOptions: [ArrangementOption]?
     @Published var arrangeMessage: String?
-    @Published var arrangeVisible = false
+    enum HubOverlay { case tidy, arrange }
+    @Published var hubOverlay: HubOverlay? {
+        didSet {
+            guard oldValue != hubOverlay else { return }
+            switch oldValue {
+            case .tidy:
+                cancelTidyCheck()
+                cancelTidyAdvice()
+                cancelOrganizer(from: .tidy)
+            case .arrange: cancelArrangement()
+            case nil: break
+            }
+        }
+    }
+    var tidyVisible: Bool { hubOverlay == .tidy }
+    var arrangeVisible: Bool { hubOverlay == .arrange }
 
     @Published var settings = WeftSettings.load()
-    @Published var aiConfig = AIConfig.load()
-    @Published var models: [ModelEntry] = []
+    @Published var aiConfig = AIConfig.load() {
+        didSet { if aiConfig != oldValue { invalidateAI() } }
+    }
 
     /// 设置变了（快捷键、侧边栏位置），由 AppDelegate 重新绑定
     var onSettingsChanged: () -> Void = {}
@@ -224,7 +258,6 @@ final class AppModel: ObservableObject {
         trackTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.trackTick() }
         }
-        refreshModels()
     }
 
     private func trackTick() {
@@ -248,8 +281,6 @@ final class AppModel: ObservableObject {
             if stageActive { onBackdropUpdate() }
         }
         if stageActive { comboTick() }
-        // 每天让 AI 复盘一次（配了 AI、开着记忆、攒够了数据）
-        if tick % 600 == 30 { autoDigest() }
         // 舞台留下的后台记录（锁屏 / 别的桌面上当时放不回去的）：窗口能操作了就放回原位
         if tick % 5 == 0 && !stageActive && stash.entries.contains(where: { $0.byStage == true }) && system.canObserve {
             let live = system.windows()
@@ -415,8 +446,11 @@ final class AppModel: ObservableObject {
 
     func resolved(_ c: WorkContext) -> [WindowInfo] { ContextResolver.resolve(c.members, in: windows) }
     func context(of w: WindowInfo) -> WorkContext? { contexts.first { resolved($0).contains { $0.id == w.id } } }
-    func isPinned(_ w: WindowInfo) -> Bool { ContextResolver.resolve(pinned, in: windows).contains { $0.id == w.id } }
-    func pinnedWindows() -> [WindowInfo] { ContextResolver.resolve(pinned, in: windows) }
+    func isPinned(_ w: WindowInfo) -> Bool { ContextResolver.pinnedIDs(pinned, in: windows).contains(w.id) }
+    func pinnedWindows() -> [WindowInfo] {
+        ContextResolver.pinnedIDs(pinned, in: windows).compactMap { $0.flatMap(window) }
+    }
+
     func isManuallyStashed(_ id: UInt32) -> Bool { stash.entry(id)?.isManual ?? false }
     var currentWindow: WindowInfo? { (habits.currentWindowID ?? system.focusedWindowID()).flatMap { window($0) } }
 
@@ -459,7 +493,10 @@ final class AppModel: ObservableObject {
     func addWindowToCurrentWorkspace(_ targetWindow: WindowInfo? = nil) -> Bool {
         guard Permissions.accessibility else { Toast.show("需要先授予辅助功能权限"); return false }
         refresh(captureThumbs: false)
-        guard let w = targetWindow ?? system.focusedWindow() ?? currentWindow else { Toast.show("没有可加入的窗口"); return false }
+        let candidate = targetWindow ?? system.focusedWindow() ?? currentWindow
+        guard let candidate, let w = window(candidate.id), w.pid == candidate.pid, w.bundleID == candidate.bundleID else {
+            Toast.show("没有可加入的窗口"); return false
+        }
         if !stageActive { enterStage() }
         guard stageActive else { return false }
         let u = w.displayUUID ?? stage.currentDisplay() ?? profile.main?.uuid ?? ""
@@ -604,10 +641,11 @@ final class AppModel: ObservableObject {
     }
 
     func togglePin(_ w: WindowInfo) {
-        if let i = pinned.firstIndex(where: { ContextResolver.resolve([$0], in: [w]).count == 1 }) {
+        guard let live = window(w.id), live.pid == w.pid, live.bundleID == w.bundleID else { return }
+        if let i = ContextResolver.pinnedIDs(pinned, in: windows).firstIndex(of: w.id) {
             pinned.remove(at: i)
         } else {
-            pinned.append(ContextResolver.member(w))
+            pinned.append(ContextResolver.member(live))
         }
         saveContexts()
     }
@@ -649,22 +687,32 @@ final class AppModel: ObservableObject {
     }
 
     /// 不进舞台，直接按版式摆好这些窗口（其余窗口不动）
-    func arrangeNow(_ scenes: [(DisplayInfo?, StageSpec, [UInt32])]) {
-        refresh(captureThumbs: false)
-        engine.undo.push("AI 排布", windows: windows)
-        var front: [UInt32] = []
+    @discardableResult
+    func arrangeNow(_ scenes: [(DisplayInfo?, StageSpec, [UInt32])], using live: AIWindowSnapshot? = nil) -> Bool {
+        let snapshot = live ?? AIWindowSnapshot(profile: system.profile(), windows: system.windows())
+        guard system.canObserve, system.profile() == snapshot.profile else { return false }
+        var moves: [(WindowInfo, CGRect)] = []
         for (d, spec, ids) in scenes {
-            guard let d else { continue }
+            guard let d, snapshot.profile.display(uuid: d.uuid) == d else { return false }
             let frames = StageGeometry.frames(StageGeometry.effective(spec, filled: ids.count), in: d.visible, gap: CGFloat(settings.stageGap))
-            for (i, id) in ids.enumerated() where i < frames.count {
-                if stash.isStashed(id) { stash.release(id) }
-                system.setMinimized(id, false)
-                system.setFrame(id, frames[i])
-                front.append(id)
+            guard ids.count <= frames.count else { return false }
+            for (id, frame) in zip(ids, frames) {
+                guard let w = snapshot.windows[id], w.axAvailable else { return false }
+                moves.append((w, frame))
             }
         }
+        guard !moves.isEmpty else { return false }
+        engine.undo.push("AI 排布", windows: moves.map(\.0))
+        for (w, frame) in moves {
+            guard !w.isMinimized || system.setMinimized(w.id, false), system.setFrame(w.id, frame) else {
+                _ = engine.undoLast()
+                return false
+            }
+        }
+        for (w, _) in moves { stash.release(w.id) }
         stashed = stash.entries
-        for id in front.reversed() { system.focus(id) }
+        for (w, _) in moves.reversed() { system.focus(w.id) }
+        return true
     }
 
     // MARK: 舞台
@@ -1100,6 +1148,7 @@ final class AppModel: ObservableObject {
         for id in Set(showingScene.values) { dropIfBlank(id) }
         handMoved.removeAll(); pendingLeft.removeAll()
         showingScene.removeAll()
+        pausedSceneWrites.removeAll()
         sceneHistory = SceneHistory()
         saveContexts()
         stashed = stash.entries
@@ -1261,18 +1310,6 @@ final class AppModel: ObservableObject {
         Toast.show("📐 已记住「\(c.name)」在当前屏幕组合下的摆放")
     }
 
-    func add(_ w: WindowInfo, to c: WorkContext) {
-        for j in contexts.indices { contexts[j].members.removeAll { ContextResolver.resolve([$0], in: [w]).count == 1 } }
-        if let i = contexts.firstIndex(where: { $0.id == c.id }) { contexts[i].members.append(ContextResolver.member(w)) }
-        saveContexts()
-    }
-
-    func remove(_ w: WindowInfo, from c: WorkContext) {
-        guard let i = contexts.firstIndex(where: { $0.id == c.id }) else { return }
-        contexts[i].members.removeAll { ContextResolver.resolve([$0], in: [w]).count == 1 }
-        saveContexts()
-    }
-
     func delete(_ c: WorkContext) {
         trashScenes([c.id])
         saveContexts()
@@ -1280,9 +1317,6 @@ final class AppModel: ObservableObject {
 
     func saveContexts() {
         guard !store.isReadOnly("contexts.json") else { return }
-        var db = ContextDB()
-        db.contexts = contexts
-        db.pinned = pinned
         // 组合里引用的场景被删了：那一块去掉，剩不到两块的组合也去掉
         let ids = Set(contexts.map(\.id))
         sceneHistory.prune(keeping: ids)
@@ -1293,13 +1327,20 @@ final class AppModel: ObservableObject {
             c.parts.removeAll { !ids.contains($0.sceneID) }
             return c.parts.count >= 2 ? c : nil
         }
+        store.save(contextDB(), "contexts.json")
+        objectWillChange.send()
+    }
+
+    private func contextDB() -> ContextDB {
+        var db = ContextDB()
+        db.contexts = contexts
+        db.pinned = pinned
         db.combos = combos
         db.soloMigrated = true
         db.trash = Array(trash.suffix(60))
         db.stageWasOn = stageWasOn
         db.lastShowing = roleShowing
-        store.save(db, "contexts.json")
-        objectWillChange.send()
+        return db
     }
 
     // MARK: AI
@@ -1314,24 +1355,76 @@ final class AppModel: ObservableObject {
 
     @Published var deskSummary: String?
 
-    /// AI 整理桌面：看所有桌面上的窗口，整理成几个能一键摆出来的场景
-    func organize() {
-        guard !organizing, requireAI() else { return }
-        organizing = true
-        aiMessage = nil
-        refresh(captureThumbs: false)
-        let cands = windows.filter { ($0.axAvailable || !$0.title.isEmpty) && $0.frame.width >= 300 && $0.frame.height >= 200 && !isFloating($0.bundleID) }
+    private func invalidateAI() {
+        discardProposal()
+        cancelArrangement()
+        cancelTidyAdvice()
+        tidyItems.removeAll { $0.kind == .ai }
+        digestRequest.cancel()
+        digesting = false
+    }
+
+    func cancelOrganizer(from source: OrganizerSource) {
+        guard organizerSource == source else { return }
+        organizerRequest.cancel()
+        organizerSource = nil
+        organizing = false
+    }
+
+    /// 检查屏幕 UUID 及顺序、进程、应用、标题。不得按新的屏幕下标或相似标题补位。
+    private func liveSnapshot(for snapshot: AIWindowSnapshot, ids: [UInt32], forLibrary: Bool = false) -> AIWindowSnapshot? {
+        guard system.canObserve, Permissions.accessibility, !ids.isEmpty, system.profile() == snapshot.profile else { return nil }
+        let bundles = Set(ids.compactMap { snapshot.windows[$0]?.bundleID })
+        let windows = system.windows(refreshing: bundles)
+        let live = AIWindowSnapshot(profile: system.profile(), windows: windows)
+        guard live.profile == snapshot.profile, ids.allSatisfy({ id in
+            guard let w = live.windows[id], snapshot.matches(w) else { return false }
+            // 其他桌面上的窗口可作计划成员，不能试摆。原本可操作的窗口失去 AX 时拒绝降级。
+            if forLibrary, snapshot.windows[id]?.axAvailable == false, !w.axAvailable {
+                return !isFloating(w.bundleID) && !isTempFloating(w.bundleID) && w.displayUUID == snapshot.windows[id]?.displayUUID
+            }
+            return stage.stageable(w)
+        }) else { return nil }
+        return live
+    }
+
+    private func usageStats(_ candidates: [WindowInfo]) -> (days: [UInt32: Double], minutes: [UInt32: Double]) {
+        guard memory.enabled else { return ([:], [:]) }
         let now = Date()
-        var days: [UInt32: Double] = [:], mins: [UInt32: Double] = [:]
-        for w in cands {
-            if let l = habits.lastFocused(w), l > .distantPast { days[w.id] = now.timeIntervalSince(l) / 86400 }
-            mins[w.id] = habits.focusMinutes(w)
+        var days: [UInt32: Double] = [:], minutes: [UInt32: Double] = [:]
+        for w in candidates {
+            if let last = habits.lastFocused(w), last > .distantPast { days[w.id] = now.timeIntervalSince(last) / 86400 }
+            minutes[w.id] = habits.focusMinutes(w)
         }
-        let map = DeskMap.read(profile: profile)
-        var input = Organizer.Input(windows: cands, profile: profile, coUsage: habits.coUsage(cands), minutes: mins,
-                                    lastUsedDays: days, desktops: DeskMap.locations(map), redact: Set(aiConfig.redactTitlesFor),
-                                    memory: memory.promptLines)
-        input.request = organizeRequest
+        return (days, minutes)
+    }
+
+    /// 仅发送本次入口里的要求。重新生成先撤销旧提案，失败时也不能保存上一轮。
+    func organize(request: String = "", from source: OrganizerSource = .tidy) {
+        discardProposal()
+        guard requireAI() else { return }
+        refresh(captureThumbs: false)
+        var desktops: [UInt32: (display: Int, desktop: Int)] = [:]
+        if windows.contains(where: { !$0.axAvailable }) {
+            for desk in DeskMap.read(profile: profile) {
+                guard let index = profile.displays.firstIndex(where: { $0.uuid == desk.uuid }) else { continue }
+                for space in desk.spaces where !space.isCurrent && !space.isFullscreen {
+                    for w in space.windows { desktops[w.id] = (index, space.index) }
+                }
+            }
+        }
+        let cands = windows.filter { w in
+            if w.axAvailable { return stage.stageable(w) }
+            return desktops[w.id] != nil && !w.title.isEmpty && w.frame.width >= 300 && w.frame.height >= 200
+                && !isFloating(w.bundleID) && !isTempFloating(w.bundleID)
+        }
+        guard !cands.isEmpty else { aiMessage = "当前没有能加入场景的窗口"; return }
+        let snapshot = AIWindowSnapshot(profile: profile, windows: cands)
+        let stats = usageStats(cands)
+        var input = Organizer.Input(windows: cands, profile: profile, coUsage: memory.enabled ? habits.coUsage(cands) : [],
+                                    minutes: stats.minutes, lastUsedDays: stats.days, desktops: desktops,
+                                    redact: Set(aiConfig.redactTitlesFor), memory: memory.promptLines)
+        input.request = request
         input.floating = settings.floatingApps.map { appName(bundleID: $0) }
         input.existing = scenes.map { c in
             ["name": c.name, "display": c.home.map(DisplayProfile.roleName) ?? "没归屏",
@@ -1339,62 +1432,48 @@ final class AppModel: ObservableObject {
         }
         for w in cands { if let m = stage.learnedMin[w.id] { input.minWidth[w.id] = Double(m) } }
         let organizer = Organizer(config: aiConfig)
-        Task { @MainActor in
-            defer { self.organizing = false }
+        organizing = true
+        organizerSource = source
+        organizerRequest.run({ try await organizer.propose(input) }) { [weak self] result in
+            guard let self else { return }
+            self.organizing = false
+            self.organizerSource = nil
             do {
-                let advice = try await organizer.propose(input)
-                withAnimation(.spring(response: 0.45, dampingFraction: 0.8)) { self.proposal = advice.proposals }
-                // App 名换回 bundleID
-                self.proposedFloating = advice.floatingApps.compactMap { n in cands.first { $0.appName == n }?.bundleID }
-                    .reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
+                let advice = try result.get()
+                guard !advice.proposals.isEmpty else { self.aiMessage = "AI 没整理出合适的场景"; return }
+                guard self.liveSnapshot(for: snapshot, ids: advice.proposals.flatMap(\.windowIDs), forLibrary: true) != nil else {
+                    self.aiMessage = "屏幕或窗口已变化，请重新整理"; return
+                }
+                self.proposalSnapshot = snapshot
+                self.proposal = advice.proposals
+                self.proposedFloating = Array(Set(cands.filter { advice.floatingApps.contains($0.appName) }.map(\.bundleID))).sorted()
                 self.floatingReason = advice.floatingReason
                 self.deskSummary = advice.summary.isEmpty ? nil : advice.summary
-                if advice.proposals.isEmpty { self.aiMessage = "AI 没整理出合适的场景" }
             } catch {
-                self.aiMessage = "AI 整理失败：\(error)"
+                self.aiMessage = "AI 整理失败 · \(AIError.message(error))"
             }
         }
     }
 
-    /// 保存场景（替换以前的「事情」）
-    func acceptProposal() {
-        guard let p = proposal else { return }
-        var next: [WorkContext] = []
-        for (i, prop) in p.enumerated() {
-            let members = prop.windowIDs.compactMap { window($0) }.map(ContextResolver.member)
-            let plan: [ScenePlacement] = prop.scenes.compactMap { sc in
-                guard profile.displays.indices.contains(sc.displayIndex) else { return nil }
-                let ms = sc.windowIDs.compactMap { window($0) }.map(ContextResolver.member)
-                return ms.isEmpty ? nil : ScenePlacement(displayUUID: profile.displays[sc.displayIndex].uuid, displayIndex: sc.displayIndex, spec: sc.spec, members: ms, name: sc.name)
-            }
-            var c = contexts.first(where: { $0.name == prop.name }) ?? WorkContext(name: prop.name, emoji: prop.emoji, color: i, members: members)
-            c.members = members
-            c.emoji = prop.emoji
-            c.plan = plan.isEmpty ? nil : plan
-            next.append(c)
+    /// 生成增量后先落盘，成功才发布到界面。旧场景及组合保持原序和内容。
+    @discardableResult
+    func acceptProposal() -> String? {
+        guard !store.isReadOnly("contexts.json") else { aiMessage = "场景库只读，已暂停保存"; return nil }
+        guard !organizing, let proposals = proposal, let snapshot = proposalSnapshot,
+              let live = liveSnapshot(for: snapshot, ids: proposals.flatMap(\.windowIDs), forLibrary: true),
+              let additions = snapshot.additions(proposals, live: live, contexts: contexts, combos: combos) else {
+            aiMessage = "场景为空或屏幕、窗口已变化，请重新整理"; return nil
         }
-        var split = SceneBook.split(next)
-        // AI 给的跨屏场景 = 这几块要一起看：拆开后绑在一起（切一块，另一块跟着切）
-        for i in split.combos.indices { split.combos[i].linked = true; split.combos[i].emoji = "🔗" }
-        let newIDs = Set(split.contexts.map(\.id))
-        let linkedIDs = Set(split.combos.flatMap { $0.parts.map(\.sceneID) })
-        withAnimation(.spring(response: 0.45, dampingFraction: 0.8)) {
-            // 合并：同名的覆盖，别的已有场景都留着（以前整个替换，你手建的场景会被冲掉）
-            contexts = contexts.filter { !newIDs.contains($0.id) } + split.contexts
-            for j in combos.indices where combos[j].isLinked { combos[j].parts.removeAll { linkedIDs.contains($0.sceneID) } }
-            combos = combos.filter { old in !split.combos.contains { $0.name == old.name } } + split.combos
-            proposal = nil
-        }
-        // 新场景归屏：按 AI 摆的那块屏
-        for i in contexts.indices where newIDs.contains(contexts[i].id) {
-            if let u = contexts[i].plan?.first?.displayUUID, let r = profile.role(of: u) { contexts[i].home = r }
-        }
-        saveContexts()
-        let floats = proposedFloating
-        proposedFloating = []
-        for b in floats { setFloating(b, true, quiet: true) }
-        let fl = floats.isEmpty ? "" : " · 🪶 " + floats.map { appName(bundleID: $0) }.joined(separator: "、") + " 设成随手窗口"
-        Toast.show("✨ 加了 \(split.contexts.count) 个场景" + (split.combos.isEmpty ? "" : "，\(split.combos.count) 组绑定") + fl, seconds: 3)
+        var db = contextDB()
+        db.contexts += additions.contexts
+        db.combos = combos + additions.combos
+        guard store.save(db, "contexts.json") else { aiMessage = "场景写入失败，请检查文件权限和可用空间"; return nil }
+        contexts = db.contexts
+        combos = db.combos ?? []
+        discardProposal()
+        let linked = additions.combos.isEmpty ? "" : "，\(additions.combos.count) 组新绑定"
+        Toast.show("✨ 新建了 \(additions.contexts.count) 个场景" + linked, seconds: 3)
+        return additions.contexts.first?.id
     }
 
     /// 按场景的版式摆上舞台
@@ -1430,20 +1509,40 @@ final class AppModel: ObservableObject {
         if proposal?.isEmpty == true { discardProposal() }
     }
 
-    func discardProposal() { withAnimation { proposal = nil }; proposedFloating = [] }
+    func discardProposal() {
+        organizerRequest.cancel()
+        organizing = false
+        organizerSource = nil
+        proposal = nil
+        proposalSnapshot = nil
+        proposedFloating = []
+        floatingReason = ""
+        deskSummary = nil
+        aiMessage = nil
+    }
 
-    /// 先摆出来看看（不保存）
-    func tryProposal(_ p: ContextProposal) {
-        refresh(captureThumbs: false)
-        let scene = p.scenes.compactMap { sc -> (display: String, spec: StageSpec, windows: [UInt32])? in
-            guard profile.displays.indices.contains(sc.displayIndex) else { return nil }
-            let ids = sc.windowIDs.filter { window($0)?.axAvailable == true }
-            return ids.isEmpty ? nil : (profile.displays[sc.displayIndex].uuid, StageGeometry.effective(sc.spec, filled: ids.count), ids)
+    /// 在第一笔窗口操作前暂停这些屏的自动保存。若试摆失败，恢复之前的保护范围。
+    private func preview(_ scenes: [ArrangedScene], snapshot: AIWindowSnapshot) -> Bool {
+        guard let live = liveSnapshot(for: snapshot, ids: scenes.flatMap(\.windowIDs)),
+              snapshot.validates(scenes, live: live) else { return false }
+        let plan = scenes.map { scene in
+            (snapshot.profile.displays[scene.displayIndex].uuid, scene.spec, scene.windowIDs.map(Optional.some), [UInt32: [UInt32]]())
         }
-        guard !scene.isEmpty else { Toast.show("这个场景的窗口在别的桌面上，先「合并成每屏 1 个」再摆"); return }
-        stage.apply(scene: scene)
+        let previous = pausedSceneWrites
+        pausedSceneWrites.formUnion(plan.map(\.0))
+        guard !stage.applySlots(plan, requireAll: true).isEmpty else {
+            pausedSceneWrites = previous
+            return false
+        }
         if !stageActive { beginStage() } else { stageChanged() }
-        Toast.show("\(p.emoji) 试摆：\(p.name) · ⌘K 回到整理")
+        return true
+    }
+
+    func tryProposal(_ p: ContextProposal) {
+        guard proposal?.contains(p) == true, let snapshot = proposalSnapshot, preview(p.scenes, snapshot: snapshot) else {
+            Toast.show("无法完整试摆，请检查屏幕和窗口后重新整理"); return
+        }
+        Toast.show("\(p.emoji) 试摆：\(p.name) · 重新切换工作区可恢复自动保存")
     }
 
     // MARK: 记忆
@@ -1482,31 +1581,39 @@ final class AppModel: ObservableObject {
         memoryRevision += 1
     }
 
-    private func autoDigest() {
-        guard aiConfig.isConfigured, memory.enabled, !digesting,
-              Date().timeIntervalSince(memory.db.lastDigest ?? .distantPast) > 20 * 3600,
-              habits.db.windows.values.reduce(0, { $0 + $1.focusSeconds }) > 3600 else { return }
-        digestMemory(silent: true)
+    func setMemoryEnabled(_ enabled: Bool) {
+        guard memory.enabled != enabled else { return }
+        invalidateAI()
+        memory.enabled = enabled
+        memoryRevision += 1
     }
 
-    /// 让 AI 复盘：把本机统计写成几句记忆笔记
-    func digestMemory(silent: Bool = false) {
-        guard !digesting else { return }
-        guard aiConfig.isConfigured else { if !silent { _ = requireAI() }; return }
+    func clearMemory() {
+        invalidateAI()
+        memory.clearAll()
+        memoryRevision += 1
+    }
+
+    /// 仅由记忆页的手动复盘按钮触发。
+    func digestMemory() {
+        guard memory.enabled, !digesting, requireAI() else { return }
         digesting = true
         let stats = MemoryStats.build(habits: habits.db, combos: memory.patterns(minCount: 2),
                                       scenes: Dictionary(contexts.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a }),
                                       redact: Set(aiConfig.redactTitlesFor))
         let mine = memory.notes.filter { $0.source == .user }.map(\.text)
         let advisor = MemoryAdvisor(config: aiConfig)
-        Task { @MainActor in
-            defer { self.digesting = false; self.memoryRevision += 1 }
+        digestRequest.run({ try await advisor.digest(stats: stats, userNotes: mine) }) { [weak self] result in
+            guard let self else { return }
+            self.digesting = false
+            guard self.memory.enabled else { return }
             do {
-                let notes = try await advisor.digest(stats: stats, userNotes: mine)
-                self.memory.replaceAINotes(notes)
-                if !silent { Toast.show("🧠 记住了 \(notes.count) 条习惯") }
+                let notes = try result.get()
+                guard self.memory.replaceAINotes(notes) else { Toast.show("没有可用的新笔记，保留原笔记"); return }
+                self.memoryRevision += 1
+                Toast.show("🧠 记住了 \(notes.count) 条习惯")
             } catch {
-                if !silent { Toast.show("AI 复盘失败：\(error)") }
+                Toast.show("AI 复盘失败 · \(AIError.message(error))")
             }
         }
     }
@@ -1623,7 +1730,7 @@ final class AppModel: ObservableObject {
         let total = plan.reduce(0) { $0 + $1.count }
         guard total > 0, !deskBusy else { return }
         deskBusy = true
-        tidyVisible = false
+        hubOverlay = nil
         onHideHub()
         MissionControl.removeDesktops(plan) { [weak self] n in
             guard let self else { return }
@@ -1636,136 +1743,230 @@ final class AppModel: ObservableObject {
 
     var onHideHub: () -> Void = {}
 
-    /// AI 排布：给出 1~3 套舞台方案
     // MARK: 整理
 
-    @Published var tidyVisible = false
     @Published var tidyItems: [TidyItem] = []
     @Published var tidyThinking = false
+    @Published private(set) var tidyChecking = false
+    private var tidyCheck: Task<Void, Never>?
     @Published var tidySummary: String?
 
+    private var tidyExcluded: Set<UInt32> { stage.onStage.union(stash.entries.map(\.windowID)) }
+
+    private func runningApp(_ app: NSRunningApplication) -> RunningApp? {
+        guard app.activationPolicy == .regular, app.processIdentifier != me, !app.isTerminated, !app.isHidden,
+              let bundle = app.bundleIdentifier, !bundle.isEmpty else { return nil }
+        return RunningApp(pid: app.processIdentifier, bundleID: bundle, name: app.localizedName ?? "",
+                          isActive: app.isActive, launchedAt: app.launchDate)
+    }
+
     func tidy() {
+        cancelTidyCheck()
+        cancelTidyAdvice()
+        cancelOrganizer(from: .tidy)
+        hubOverlay = .tidy
         refreshDeskMap()
-        arrangeVisible = false
-        tidyVisible = true
         refresh(captureThumbs: false)
-        let apps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular && $0.processIdentifier != me }
-            .map { RunningApp(pid: $0.processIdentifier, bundleID: $0.bundleIdentifier ?? "", name: $0.localizedName ?? "", isActive: $0.isActive) }
-        let wins = windows.filter { !stash.isStashed($0.id) && !stage.isOnStage($0.id) }
-        tidyItems = TidyRules.scan(windows: wins, apps: apps, focusedID: currentWindow?.id,
+        let empty = system.confirmedWindowless
+        let apps = NSWorkspace.shared.runningApplications.compactMap(runningApp)
+            .filter { empty.contains($0.pid) && $0.launchedAt != nil }
+        tidyItems = TidyRules.scan(windows: windows, excluding: tidyExcluded, apps: apps, focusedID: currentWindow?.id,
                                    lastFocused: { [habits] in habits.lastFocused($0) })
+    }
+
+    private func cancelTidyAdvice() {
+        tidyRequest.cancel()
+        tidyThinking = false
         tidySummary = nil
-        tidyWithAI()
     }
 
+    /// 仅由「请 AI 补充建议」触发。模型不能覆盖本地建议、用户已改的动作或勾选状态。
     func tidyWithAI() {
-        guard aiConfig.isConfigured, !tidyThinking else { return }
-        tidyThinking = true
-        let wins = windows.filter { !stash.isStashed($0.id) && !stage.isOnStage($0.id) && $0.axAvailable }
-        let now = Date()
-        var days: [UInt32: Double] = [:], mins: [UInt32: Double] = [:]
-        for w in wins {
-            if let l = habits.lastFocused(w), l > .distantPast { days[w.id] = now.timeIntervalSince(l) / 86400 }
-            mins[w.id] = habits.focusMinutes(w)
-        }
+        guard tidyVisible, !tidyChecking, requireAI() else { return }
+        cancelTidyAdvice()
+        tidyItems.removeAll { $0.kind == .ai }
+        refresh(captureThumbs: false)
+        let excluded = tidyExcluded
+        let wins = windows.filter { !excluded.contains($0.id) && $0.axAvailable }
+        guard !wins.isEmpty else { tidySummary = "没有可补充建议的窗口"; return }
+        let snapshot = AIWindowSnapshot(profile: profile, windows: wins)
+        let stats = usageStats(wins)
         let advisor = TidyAdvisor(config: aiConfig)
-        let focused = currentWindow?.id, recent = habits.mru
-        Task { @MainActor in
-            defer { self.tidyThinking = false }
+        let focused = currentWindow?.id, recent = memory.enabled ? habits.mru : []
+        let redact = Set(aiConfig.redactTitlesFor), notes = memory.promptLines
+        tidyThinking = true
+        tidyRequest.run({
+            try await advisor.advise(windows: wins, focused: focused, recent: recent, lastUsedDays: stats.days,
+                                     minutes: stats.minutes, redact: redact, memory: notes)
+        }) { [weak self] result in
+            guard let self, self.tidyVisible else { return }
+            self.tidyThinking = false
             do {
-                let a = try await advisor.advise(windows: wins, focused: focused, recent: recent, lastUsedDays: days,
-                                                 minutes: mins, redact: Set(self.aiConfig.redactTitlesFor), memory: self.memory.promptLines)
-                let have = Set(self.tidyItems.map(\.id))
-                withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
-                    // 规则已经覆盖的窗口：用 AI 的理由补充；新的追加在后面
-                    for it in a.items {
-                        if let i = self.tidyItems.firstIndex(where: { $0.id == it.id }) {
-                            if !it.reason.isEmpty { self.tidyItems[i].reason += " · AI：\(it.reason)" }
-                        } else if !have.contains(it.id) { self.tidyItems.append(it) }
-                    }
-                    self.tidySummary = a.summary.isEmpty ? nil : a.summary
+                let advice = try result.get()
+                guard self.system.canObserve, self.system.profile() == snapshot.profile else {
+                    self.tidySummary = "屏幕已变化，请重新整理"; return
                 }
+                let live = self.system.windows(refreshing: Set(advice.items.map(\.bundleID)))
+                let protected = self.tidyExcluded.union([self.currentWindow?.id, self.system.focusedWindowID()].compactMap { $0 })
+                let available = Set(live.filter { $0.axAvailable && snapshot.matches($0) }.map(\.id)).subtracting(protected)
+                let have = Set(self.tidyItems.map(\.id))
+                self.tidyItems += advice.items.filter {
+                    $0.action != .quit && !have.contains($0.id) && $0.windowID.map(available.contains) == true
+                }
+                self.tidySummary = advice.summary.isEmpty ? "AI 已检查，建议需要手动勾选" : advice.summary
             } catch {
-                self.tidySummary = "AI 判断失败：\(error)（规则建议仍然可用）"
+                self.tidySummary = "AI 判断失败 · \(AIError.message(error))（规则建议仍然可用）"
             }
         }
     }
 
-    /// 执行勾选的整理项
-    func runTidy() {
-        let picked = tidyItems.filter(\.checked)
-        var n = (close: 0, stash: 0, min: 0, quit: 0)
-        let live = Dictionary(windows.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-        for it in picked {
-            switch it.action {
-            case .close: if let id = it.windowID, system.close(id) { n.close += 1 }
-            case .stash: if let id = it.windowID, let w = live[id] { stash.stash(displayable(w), original: w.frame); n.stash += 1 }
-            case .minimize: if let id = it.windowID, system.setMinimized(id, true) { n.min += 1 }
-            case .quit: if NSRunningApplication(processIdentifier: it.pid)?.terminate() == true { n.quit += 1 }
-            }
+    private func executeTidy(_ item: TidyItem) -> Bool {
+        guard system.canObserve, Permissions.accessibility else { return false }
+        // 每次动作前强制重读目标 App。上一次关窗可能刚使另一扇窗获得焦点。
+        let live = system.windows(refreshing: [item.bundleID])
+        let focused = Set([system.focusedWindowID(), currentWindow?.id].compactMap { $0 })
+        guard let process = NSRunningApplication(processIdentifier: item.pid), let app = runningApp(process),
+              TidyRules.canExecute(item, windows: live, excluded: tidyExcluded, focused: focused, app: app) else { return false }
+        if item.action == .quit {
+            guard item.kind == .idleApp, item.launchedAt != nil, system.confirmedWindowless.contains(item.pid),
+                  !process.isActive, !process.isHidden else { return false }
+            return process.terminate()
         }
-        tidyItems.removeAll { $0.checked }
+        guard let id = item.windowID, let w = live.first(where: { $0.id == id }) else { return false }
+        switch item.action {
+        case .close: return system.close(id)
+        case .stash: return stash.stash(w, original: w.frame)
+        case .minimize: return system.setMinimized(id, true)
+        case .quit: return false
+        }
+    }
+
+    private func cancelTidyCheck() {
+        tidyCheck?.cancel()
+        tidyCheck = nil
+        tidyChecking = false
+    }
+
+    /// AX 按下关闭按钮、App 接收退出请求后，仍可能弹出确认框或拒绝操作。
+    func runTidy() {
+        guard tidyVisible, !tidyChecking else { return }
+        let picked = tidyItems.filter(\.checked)
+        guard !picked.isEmpty else { return }
+        cancelTidyAdvice()
+        tidyChecking = true
+        let requested = picked.filter(executeTidy)
         stashed = stash.entries
-        var parts: [String] = []
-        if n.close > 0 { parts.append("关了 \(n.close) 个窗口") }
-        if n.stash > 0 { parts.append("\(n.stash) 个收进后台") }
-        if n.min > 0 { parts.append("\(n.min) 个最小化") }
-        if n.quit > 0 { parts.append("退出 \(n.quit) 个 App") }
-        Toast.show(parts.isEmpty ? "没有需要整理的" : "🧹 " + parts.joined(separator: "，") + (n.stash > 0 ? " · 后台的在侧栏里随时叫回" : ""), seconds: 3.5)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in self?.refresh() }
-        if tidyItems.isEmpty { tidyVisible = false }
+        tidyCheck = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(800))
+            guard let self, !Task.isCancelled, self.tidyVisible else { return }
+            self.finishTidy(picked: picked, requested: requested)
+        }
+    }
+
+    private func finishTidy(picked: [TidyItem], requested: [TidyItem]) {
+        tidyCheck = nil
+        tidyChecking = false
+        let live = system.windows(refreshing: Set(requested.map(\.bundleID)))
+        let done = requested.filter { item in
+            guard system.canObserve else { return false }
+            if item.action == .quit {
+                guard let app = NSRunningApplication(processIdentifier: item.pid) else { return true }
+                return app.isTerminated || (app.launchDate != nil && app.launchDate != item.launchedAt)
+            }
+            guard let id = item.windowID else { return false }
+            if item.action == .close { return !system.exists(id) }
+            guard let w = live.first(where: { $0.id == id && $0.pid == item.pid && $0.bundleID == item.bundleID }) else { return false }
+            return item.action == .minimize ? w.isMinimized : stash.isStashed(id) && stash.isParked(w)
+        }
+        let ids = Set(done.map(\.id))
+        tidyItems.removeAll { ids.contains($0.id) }
+        stashed = stash.entries
+        let failed = picked.count - done.count
+        if failed > 0 {
+            for i in tidyItems.indices { tidyItems[i].checked = false }
+            tidySummary = "\(failed) 项已变化、未完成或等待确认，已保留并取消勾选。请检查后重试。"
+        }
+        var parts = TidyAction.allCases.compactMap { action -> String? in
+            let n = done.filter { $0.action == action }.count
+            return n == 0 ? nil : "\(action.title) \(n) 项"
+        }
+        if failed > 0 { parts.append("跳过或失败 \(failed) 项") }
+        Toast.show(parts.isEmpty ? "没有需要整理的" : "🧹 " + parts.joined(separator: "，"), seconds: 3.5)
+        refresh()
+        if tidyItems.isEmpty { hubOverlay = nil }
+    }
+
+    // MARK: AI 排布
+
+    private func cancelArrangement() {
+        arrangerRequest.cancel()
+        arranging = false
+        arrangementSnapshot = nil
+        arrangeOptions = nil
+        arrangeMessage = nil
     }
 
     func arrange() {
-        arrangeVisible = true
-        guard !arranging else { return }
+        hubOverlay = .arrange
+        cancelArrangement()
         guard aiConfig.isConfigured else { arrangeMessage = "还没有选择 AI 模型。上面的「习惯搭配」不需要 AI，可以先用。"; return }
-        arranging = true
-        arrangeMessage = nil
-        arrangeOptions = nil
-        let cands = windows.filter(\.axAvailable).map(displayable)
-        var input = ArrangeInput(windows: cands, profile: profile, focused: currentWindow?.id, recent: habits.mru,
-                                 coUsage: habits.coUsage(cands),
-                                 contexts: contexts.map { ($0.name, resolved($0).map(\.id)) },
+        refresh(captureThumbs: false)
+        let cands = windows.filter { stage.stageable($0) }.map(displayable)
+        guard !cands.isEmpty else { arrangeMessage = "当前没有能摆上舞台的窗口"; return }
+        let snapshot = AIWindowSnapshot(profile: profile, windows: cands)
+        var input = ArrangeInput(windows: cands, profile: profile, focused: currentWindow?.id,
+                                 recent: memory.enabled ? habits.mru : [], coUsage: memory.enabled ? habits.coUsage(cands) : [],
+                                 contexts: contexts.map { ($0.name, resolved($0).map(\.id).filter { snapshot.windows[$0] != nil }) },
                                  redact: Set(aiConfig.redactTitlesFor))
         input.memory = memory.promptLines
         let arranger = Arranger(config: aiConfig)
-        Task { @MainActor in
-            defer { self.arranging = false }
+        arranging = true
+        arrangerRequest.run({ try await arranger.propose(input) }) { [weak self] result in
+            guard let self, self.arrangeVisible else { return }
+            self.arranging = false
             do {
-                let opts = try await arranger.propose(input)
-                withAnimation(.spring(response: 0.45, dampingFraction: 0.8)) { self.arrangeOptions = opts }
-                if opts.isEmpty { self.arrangeMessage = "AI 没给出可用的方案，换个模型或再试一次" }
+                let opts = try result.get()
+                guard !opts.isEmpty else { self.arrangeMessage = "AI 没给出可用的方案，换个模型或再试一次"; return }
+                let ids = opts.flatMap(\.scenes).flatMap(\.windowIDs)
+                guard self.liveSnapshot(for: snapshot, ids: ids) != nil else {
+                    self.arrangeMessage = "屏幕或窗口已变化，请重新生成"; return
+                }
+                self.arrangementSnapshot = snapshot
+                self.arrangeOptions = opts
             } catch {
-                self.arrangeMessage = "AI 排布失败：\(error)"
+                self.arrangeMessage = "AI 排布失败 · \(AIError.message(error))"
             }
         }
     }
 
-    func applyArrangement(_ o: ArrangementOption, stageMode: Bool) {
-        let ds = profile.displays
+    func applyArrangement(_ option: ArrangementOption, stageMode: Bool) -> Bool {
+        guard arrangeVisible, arrangeOptions?.contains(option) == true, let snapshot = arrangementSnapshot else { return false }
         if stageMode {
-            stage.apply(scene: o.scenes.compactMap { s in ds.indices.contains(s.displayIndex) ? (ds[s.displayIndex].uuid, s.spec, s.windowIDs) : nil })
-            if !stageActive { beginStage() } else { stageChanged() }
+            guard preview(option.scenes, snapshot: snapshot) else {
+                arrangeMessage = "无法完整试摆，请检查窗口和屏幕后重新生成"; return false
+            }
         } else {
-            arrangeNow(o.scenes.map { (ds.indices.contains($0.displayIndex) ? ds[$0.displayIndex] : nil, $0.spec, $0.windowIDs) })
+            let ids = option.scenes.flatMap(\.windowIDs)
+            guard let live = liveSnapshot(for: snapshot, ids: ids), snapshot.validates(option.scenes, live: live) else {
+                arrangeMessage = "屏幕或窗口已变化，请重新生成"; return false
+            }
+            let plan = option.scenes.map { (snapshot.profile.displays[$0.displayIndex], $0.spec, $0.windowIDs) }
+            let previous = pausedSceneWrites
+            if stageActive {
+                pausedSceneWrites.formUnion(plan.map { $0.0.uuid })
+                pausedSceneWrites.formUnion(ids.compactMap { stage.locate($0)?.display ?? stage.stackLocate($0)?.display })
+            }
+            guard arrangeNow(plan, using: live) else {
+                pausedSceneWrites = previous
+                arrangeMessage = "摆放失败，请检查窗口和屏幕"; return false
+            }
         }
-        arrangeVisible = false
-        Toast.show("✨ 已按「\(o.name)」摆好\(stageMode ? "，其余窗口在后台" : "")")
+        hubOverlay = nil
+        Toast.show("✨ 已按「\(option.name)」摆好\(stageMode ? "，其余窗口在后台" : "")")
+        return true
     }
 
-    func refreshModels() {
-        let cfg = aiConfig
-        guard cfg.isConfigured else { models = []; return }
-        Task { @MainActor in
-            self.models = (try? await ModelDiscovery.listModels(baseURL: cfg.baseURL, apiKey: cfg.apiKey)) ?? []
-        }
-    }
-
-    func modelLabel() -> String {
-        guard aiConfig.isConfigured else { return "未配置" }
-        return models.first(where: { $0.id == aiConfig.model })?.label ?? aiConfig.model
-    }
+    func modelLabel() -> String { aiConfig.isConfigured ? aiConfig.model : "未配置" }
 }
 
 

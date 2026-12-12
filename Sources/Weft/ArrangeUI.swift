@@ -18,7 +18,7 @@ struct ArrangeSheet: View {
                 if !model.arranging && model.aiConfig.isConfigured {
                     Button { model.arrange() } label: { Label("重新生成", systemImage: "arrow.clockwise") }
                 }
-                Button { model.arrangeVisible = false } label: { Image(systemName: "xmark") }.keyboardShortcut(.cancelAction)
+                Button { model.hubOverlay = nil } label: { Image(systemName: "xmark") }.keyboardShortcut(.cancelAction)
             }
             .buttonStyle(.borderless)
 
@@ -73,9 +73,9 @@ struct ArrangeSheet: View {
             }
             SceneMap(model: model, scenes: o.scenes).frame(height: 150)
             HStack {
-                Button { close(); model.applyArrangement(o, stageMode: true) } label: { Label("进入舞台", systemImage: "theatermasks") }
+                Button { if model.applyArrangement(o, stageMode: true) { close() } } label: { Label("进入舞台", systemImage: "theatermasks") }
                     .buttonStyle(.borderedProminent).tint(.purple).help("按方案摆好，其余窗口退到后台")
-                Button("只摆放") { close(); model.applyArrangement(o, stageMode: false) }
+                Button("只摆放") { if model.applyArrangement(o, stageMode: false) { close() } }
                     .help("按方案摆好，其余窗口不动（可 ⌘Z 撤销）")
             }
         }

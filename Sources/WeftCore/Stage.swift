@@ -994,6 +994,8 @@ public final class StageManager {
         st.slots[i] = nil
         stages[u] = st
         cancelPendingVerify(u)
+        // 同 clear，顶层变成随手窗口时，让原来压在下面的成员接住这一格。
+        if st.stacks[id] != nil { layout(u) }
     }
 
     /// 临时悬浮只释放未绑定场景的独享屏，正式场景仍保留原来的格子和堆叠。
@@ -1140,7 +1142,7 @@ public final class StageManager {
     /// 同上，带叠放（key = 那一格最上面的窗口，value = 压在下面的，从最底下开始）
     @discardableResult
     public func applySlots(_ scene: [(display: String, spec: StageSpec, slots: [UInt32?], stacks: [UInt32: [UInt32]])],
-                           compact: Bool = false, switchingScene: Bool = false) -> Set<String> {
+                           compact: Bool = false, switchingScene: Bool = false, requireAll: Bool = false) -> Set<String> {
         guard actions.canObserve else { return [] }
         let prof = actions.profile()
         let away = awayDisplays()
@@ -1157,7 +1159,7 @@ public final class StageManager {
             if compact { slots = slots.compactMap { $0 }.filter(available).map(Optional.some) }
             slots = Array(slots.prefix(s.spec.layout.slots))
             // 调用方已经确认为可用的成员在这次枚举中消失了，不能把半套旧布局提交为新场景。
-            if switchingScene && !slots.compactMap({ $0 }).allSatisfy(available) { continue }
+            if (switchingScene || requireAll) && !slots.compactMap({ $0 }).allSatisfy(available) { continue }
             for (i, id) in slots.enumerated() {
                 guard let id, available(id) else { slots[i] = nil; continue }
                 placed.insert(id)
@@ -1170,11 +1172,11 @@ public final class StageManager {
                     placed.insert(id)
                 }
             }
-            if switchingScene && stacks.values.joined().count != s.stacks.values.joined().count { return [] }
+            if (switchingScene || requireAll) && stacks.values.joined().count != s.stacks.values.joined().count { return [] }
             plans[s.display] = DisplayStage(spec: s.spec, slots: slots, stacks: stacks)
         }
         let changedDisplays = Set(plans.keys)
-        guard !changedDisplays.isEmpty else { return [] }
+        guard !changedDisplays.isEmpty, !requireAll || changedDisplays.count == scene.count else { return [] }
         // 只有同一次成功参与组合切换的屏才能互换成员，栈底也受保护。
         let protected = occupiedOutside(changedDisplays)
         guard protected.isDisjoint(with: placed) else { return [] }

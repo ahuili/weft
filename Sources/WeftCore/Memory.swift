@@ -4,7 +4,7 @@ import Foundation
 //
 // Weft 记得你怎么工作：
 // 1. 组合日志（本机，不经过 AI）：舞台上一组窗口稳定摆了几分钟，就记一笔「几点、哪几个窗口在一起、怎么摆」；用了哪个场景也记一笔。
-// 2. 记忆笔记：AI 定期把这些统计「复盘」成几句人话（「早上 9~10 点先回钉钉和邮件」），你可以改、删、自己加（「微信永远放笔记本右边」）。
+// 2. 记忆笔记：用户手动要求 AI 把这些统计「复盘」成几句人话（「早上 9~10 点先回钉钉和邮件」），你可以改、删、自己加（「微信永远放笔记本右边」）。
 //    所有 AI 功能（场景、排布、清理）都会先读这些笔记。
 // 3. 用起来：空的数字槽位推荐最常用的窗口；侧栏「此刻」提示这个时间你通常在做的场景；常这样摆就提示存成场景。
 
@@ -94,20 +94,29 @@ public final class MemoryStore {
     public func remove(_ id: String) { db.notes.removeAll { $0.id == id }; save() }
 
     /// AI 复盘结果：替换掉旧的 AI 笔记，你写的 / 改过的保留
-    public func replaceAINotes(_ texts: [String], now: Date = Date()) {
-        db.notes.removeAll { $0.source == .ai }
-        let mine = Set(db.notes.map { Self.normalize($0.text) })
-        for t in texts.prefix(10) where !mine.contains(Self.normalize(t)) {
-            db.notes.append(MemoryNote(text: t, source: .ai, updatedAt: now))
-        }
+    @discardableResult
+    public func replaceAINotes(_ texts: [String], now: Date = Date()) -> Bool {
+        guard enabled else { return false }
+        let mine = db.notes.filter { $0.source == .user }
+        var seen = Set(mine.map { Self.normalize($0.text) })
+        let notes = texts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && seen.insert(Self.normalize($0)).inserted }
+        guard !notes.isEmpty else { return false }
+        db.notes = mine + notes.prefix(8).map { MemoryNote(text: $0, source: .ai, updatedAt: now) }
         db.lastDigest = now
         save()
+        return true
     }
 
     /// 给 AI 看的记忆（一行一条）
     public var promptLines: [String] { db.enabled ? db.notes.map(\.text) : [] }
 
-    public func clearAll() { db = MemoryDB(); save() }
+    public func clearAll() {
+        let wasEnabled = enabled
+        db = MemoryDB()
+        db.enabled = wasEnabled
+        save()
+    }
 
     // MARK: 组合日志
 
@@ -190,7 +199,7 @@ public enum MemoryStats {
                 .sorted { $0.1 > $1.1 }
                 .prefix(8)
             if !top.isEmpty {
-                byPart[name] = top.map { s, n in ["app": s.appName, "title": t(s.bundleID, s.title), "seconds": n] }
+                byPart[name] = top.map { s, n in ["app": s.appName, "title": t(s.bundleID, s.title), "focus_count": n] }
             }
         }
         let total = habits.windows.values.sorted { $0.focusSeconds > $1.focusSeconds }.prefix(15).map { s -> [String: Any] in

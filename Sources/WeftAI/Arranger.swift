@@ -17,6 +17,36 @@ public struct ArrangementOption: Equatable, Identifiable {
     public var scenes: [ArrangedScene]
 }
 
+/// 模型看到的屏幕顺序和窗口身份。回复时及用户确认时都要重新检查。
+package struct AIWindowSnapshot {
+    package let profile: DisplayProfile
+    package let windows: [UInt32: WindowInfo]
+
+    package init(profile: DisplayProfile, windows: [WindowInfo]) {
+        self.profile = profile
+        self.windows = Dictionary(windows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    package func matches(_ w: WindowInfo) -> Bool {
+        guard let original = windows[w.id] else { return false }
+        return original.pid == w.pid && original.bundleID == w.bundleID && original.title == w.title
+    }
+
+    package func validates(_ scenes: [ArrangedScene], live: AIWindowSnapshot) -> Bool {
+        guard profile == live.profile, !scenes.isEmpty else { return false }
+        var used = Set<UInt32>(), displays = Set<String>()
+        for scene in scenes {
+            guard profile.displays.indices.contains(scene.displayIndex),
+                  displays.insert(profile.displays[scene.displayIndex].uuid).inserted,
+                  (1...scene.spec.layout.slots).contains(scene.windowIDs.count) else { return false }
+            for id in scene.windowIDs {
+                guard used.insert(id).inserted, let w = live.windows[id], matches(w), !w.bundleID.isEmpty else { return false }
+            }
+        }
+        return true
+    }
+}
+
 public struct ArrangeInput {
     public var windows: [WindowInfo]
     public var profile: DisplayProfile
@@ -81,13 +111,14 @@ public final class Arranger {
 
     static let systemPrompt = """
     你是 Weft 的排布顾问。用户的 Mac 上开了很多窗口，你要为「接下来这段时间」设计 1~3 套干净的摆放方案：
-    每块屏幕只放 1~3 个最该同时看到的窗口，其余窗口暂时退到后台（不会关闭，随时能叫回来）。
+    每块屏幕只放 1~4 个最该同时看到的窗口，其余窗口暂时退到后台（不会关闭，随时能叫回来）。
     版式：
     - focus：单窗居中、两边留白，适合写作 / 阅读 / 超宽屏
     - full：单窗铺满
     - split：左右两栏，ratio = 主窗口宽度比例（0.5~0.7）
     - main-stack：左边主窗口 + 右边上下两个辅助窗口，ratio = 主窗口宽度比例
     - triple：三栏，中间是主窗口，适合宽屏
+    - quad：四宫格，适合外接大屏
     原则：
     - 以当前窗口（focused）和最近在用的窗口（recent，越靠前越近）为核心；co_usage 是经常来回切换的窗口对，适合同屏并排。
     - window_ids 第一个是主窗口（编辑器、文档、正在读的网页）；参考资料、终端、聊天放辅位。
@@ -134,28 +165,28 @@ public final class Arranger {
     /// 校验模型输出：去掉不存在的窗口 / 屏幕，截断超出版式的窗口
     public static func parse(_ arr: [[String: Any]], valid: Set<UInt32>, displayCount: Int) -> [ArrangementOption] {
         arr.prefix(3).compactMap { o in
-            guard let name = o["name"] as? String else { return nil }
+            guard let name = (o["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { return nil }
             var used = Set<UInt32>(), usedDisplays = Set<Int>()
             let scenes: [ArrangedScene] = (o["scenes"] as? [[String: Any]] ?? []).compactMap { s in
-                let d = (s["display"] as? Int) ?? Int(s["display"] as? String ?? "") ?? 0
-                guard d >= 0, d < displayCount, !usedDisplays.contains(d) else { return nil }
-                let raw = (s["layout"] as? String) ?? "focus"
-                let layout: StageLayout = raw == "main-stack" ? .mainStack : StageLayout(rawValue: raw) ?? .focus
+                guard let index = AIJSON.uint32(s["display"]), Int(index) < displayCount,
+                      !usedDisplays.contains(Int(index)), let raw = s["layout"] as? String, layouts.contains(raw),
+                      let layout = raw == "main-stack" ? .mainStack : StageLayout(rawValue: raw) else { return nil }
+                let d = Int(index)
                 var spec = StageSpec(layout, mirrored: (s["main_on_right"] as? Bool) ?? false)
                 if let r = (s["ratio"] as? Double) ?? (s["ratio"] as? Int).map(Double.init) {
                     let lo = layout == .triple ? 0.3 : 0.3, hi = layout == .triple ? 0.6 : 0.75
                     if layout != .focus && layout != .full { spec.ratio = min(hi, max(lo, r)) }
                 }
-                let ids = (s["window_ids"] as? [Any] ?? []).compactMap { v -> UInt32? in
-                    let id = (v as? Int).map(UInt32.init) ?? (v as? String).flatMap { UInt32($0) }
-                    guard let id, valid.contains(id), !used.contains(id) else { return nil }
-                    used.insert(id)
-                    return id
-                }.prefix(layout.slots)
+                var ids: [UInt32] = []
+                for value in s["window_ids"] as? [Any] ?? [] {
+                    guard let id = AIJSON.windowID(value, valid: valid), used.insert(id).inserted else { continue }
+                    ids.append(id)
+                    if ids.count == layout.slots { break }
+                }
                 guard !ids.isEmpty else { return nil }
                 usedDisplays.insert(d)
                 let part = (s["name"] as? String).map { $0.trimmingCharacters(in: .whitespaces) }.flatMap { $0.isEmpty ? nil : String($0.prefix(8)) }
-                return ArrangedScene(displayIndex: d, spec: StageGeometry.effective(spec, filled: ids.count), windowIDs: Array(ids), name: part)
+                return ArrangedScene(displayIndex: d, spec: StageGeometry.effective(spec, filled: ids.count), windowIDs: ids, name: part)
             }
             guard !scenes.isEmpty else { return nil }
             return ArrangementOption(name: name, summary: (o["summary"] as? String) ?? "", scenes: scenes)

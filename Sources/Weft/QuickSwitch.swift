@@ -262,7 +262,8 @@ final class QuickSwitchController {
     private func installMonitors() {
         // 松开 ⌥ 即切换；esc 取消
         monitors.append(NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { [weak self] e in
-            self?.handle(e) ?? e
+            guard let self else { return e }
+            return self.handle(e)
         } as Any)
         monitors.append(NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] e in
             Task { @MainActor in _ = self?.handle(e) }
@@ -320,7 +321,7 @@ final class QuickSwitchController {
         if e.type == .keyDown {
             switch Int(e.keyCode) {
             case kVK_Escape: close(); return nil
-            case kVK_Return: commit(); return nil
+            case kVK_Return, kVK_ANSI_KeypadEnter: commit(); return nil
             case kVK_LeftArrow: step(-1); return nil
             case kVK_RightArrow: step(1); return nil
             default: return e

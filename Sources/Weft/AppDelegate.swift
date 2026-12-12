@@ -307,6 +307,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func control(_ cmd: String) {
         let a = cmd.split(separator: " ").map(String.init)
         guard let c = a.first else { return }
+        func diagnosticTitle(_ w: WindowInfo?, limit: Int) -> String {
+            guard let w else { return "" }
+            return model.aiConfig.redactTitlesFor.contains(w.bundleID) ? "(已隐藏)" : String(w.shownTitle.prefix(limit))
+        }
         let ds = model.system.profile().displays
         func pick(_ i: Int) { if a.count > i, let n = Int(a[i]), ds.indices.contains(n) { model.selectStageDisplay(ds[n].uuid) } }
         switch c {
@@ -565,7 +569,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         case "organize": hub.show(); model.tidy(); model.organize()
         case "tryscene":
-            if a.count > 1, let n = Int(a[1]), let p = model.proposal, p.indices.contains(n) { hub.hide(); model.tidyVisible = false; model.tryProposal(p[n]) }
+            if a.count > 1, let n = Int(a[1]), let p = model.proposal, p.indices.contains(n) { hub.hide(); model.tryProposal(p[n]) }
         case "homes":
             // homes <out>：每块屏的位置、每个场景归哪块屏
             if a.count > 1 {
@@ -588,15 +592,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if a.count > 2 { model.setFloating(a[1], a[2] == "on") }
         case "organize-ask":
             // organize-ask <要求…>：带着要求让 AI 整理（不保存）
-            model.organizeRequest = a.dropFirst().joined(separator: " ")
-            model.organize()
+            model.organize(request: a.dropFirst().joined(separator: " "), from: .control)
         case "proposal":
             // proposal <out>：AI 建议（场景、随手窗口）
             if a.count > 1 {
                 var out = "busy=\(model.organizing) msg=\(model.aiMessage ?? "-")\nsummary=\(model.deskSummary ?? "-")\nfloating=\(model.proposedFloating) \(model.floatingReason)\n"
                 for p in model.proposal ?? [] {
                     out += "\(p.emoji) \(p.name) — \(p.reason)\n"
-                    for sc in p.scenes { out += "   屏\(sc.displayIndex) \(sc.spec.layout) " + sc.windowIDs.map { id in model.window(id).map { "\($0.appName)[\(Int($0.frame.width))]:\($0.shownTitle.prefix(24))" } ?? "\(id)" }.joined(separator: " | ") + "\n" }
+                    for sc in p.scenes {
+                        let labels = sc.windowIDs.map { id in
+                            model.window(id).map { "\($0.appName)[\(Int($0.frame.width))]:\(diagnosticTitle($0, limit: 24))" } ?? "\(id)"
+                        }
+                        out += "   屏\(sc.displayIndex) \(sc.spec.layout) " + labels.joined(separator: " | ") + "\n"
+                    }
                 }
                 out += "combos:\n" + model.combos.map { "  linked=\($0.isLinked) \($0.name)" }.joined(separator: "\n") + "\nfloatingApps=\(model.settings.floatingApps)\n"
                 try? out.write(toFile: a[1], atomically: true, encoding: .utf8)
@@ -650,7 +658,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     out += "  spec=\(s.spec.layout.rawValue) ratio=\(s.spec.ratio) mirrored=\(s.spec.mirrored) active=\(s.active) locked=\(s.locked.sorted())\n"
                     for (j, id) in s.slots.enumerated() {
                         let w = id.flatMap { model.window($0) }
-                        out += "  slot\(j) \(id.map(String.init) ?? "empty") \(w?.appName ?? "?") \(w?.shownTitle.prefix(30) ?? "") actual=\(w?.frame ?? .zero) target=\(j < fr.count ? fr[j] : .zero)\n"
+                        out += "  slot\(j) \(id.map(String.init) ?? "empty") \(w?.appName ?? "?") \(diagnosticTitle(w, limit: 30)) actual=\(w?.frame ?? .zero) target=\(j < fr.count ? fr[j] : .zero)\n"
                     }
                 }
             }

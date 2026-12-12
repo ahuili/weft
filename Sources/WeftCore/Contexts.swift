@@ -249,6 +249,21 @@ public enum ContextResolver {
         return ids.compactMap { $0.flatMap { byID[$0] } }
     }
 
+    /// 固定是逐窗操作。即使同名标题的相似度很高，也不能把已有编号让给另一扇窗。
+    package static func pinnedIDs(_ pins: [WorkContext.Member], in live: [WindowInfo]) -> [UInt32?] {
+        let resolved = resolveAll([pins], in: live)
+        return pins.indices.map { i in
+            guard resolved.strong[0][i], let id = resolved.windows[0][i] else { return nil }
+            let pin = pins[i]
+            if let previous = pin.lastWindowID { return previous == id ? id : nil }
+            // 旧记录没有 ID 时只认唯一、完整匹配的标题。相似度或同名都不能决定取消哪一项。
+            guard !pin.title.isEmpty else { return nil }
+            let exact = live.filter { $0.bundleID == pin.bundleID && HabitTracker.normalize($0.title) == pin.title }
+            guard exact.count == 1, exact.first?.id == id else { return nil }
+            return id
+        }
+    }
+
     /// 所有场景一起认窗口。groups = 每个场景一组成员（排好优先级：正摆着的、最近用过的在前），返回每组每个成员对应的窗口。
     ///
     /// 只靠「上次的窗口编号 + 标题像不像」认不出两种情况：电脑重启（窗口编号全换了）和标题一直在变的 App
@@ -428,22 +443,24 @@ public final class StashManager {
 
     public func isStashed(_ id: UInt32) -> Bool { entries.contains { $0.windowID == id } }
 
-    public func stash(_ w: WindowInfo, original: CGRect? = nil, byStage: Bool = false, near display: String? = nil) {
-        guard w.axAvailable else { return }
+    @discardableResult
+    public func stash(_ w: WindowInfo, original: CGRect? = nil, byStage: Bool = false, near display: String? = nil) -> Bool {
+        guard w.axAvailable else { return false }
         if let i = entries.firstIndex(where: { $0.windowID == w.id }) {
             // 已经在后台：手动停靠会把「舞台藏起」升级为「手动停靠」
             if !byStage { entries[i].byStage = nil; persist() }
             // 记录说藏着，窗口却回到了屏幕上（App 自己拉回来的）：再藏一次
-            if !isParked(w) { repark(w) }
-            return
+            return isParked(w) || repark(w)
         }
         let p = actions.profile()
         let o = original ?? w.frame
+        let home = display.flatMap { p.display(uuid: $0) } ?? p.display(containing: o.center) ?? p.main
+        let frame = CGRect(origin: StashManager.parkingSpot(for: w.frame.size, home: home, in: p), size: w.frame.size)
+        guard actions.setFrame(w.id, frame) else { return false }
         entries.append(StashEntry(windowID: w.id, bundleID: w.bundleID, title: w.title,
                                   originalFrame: o, byStage: byStage ? true : nil))
-        let home = display.flatMap { p.display(uuid: $0) } ?? p.display(containing: o.center) ?? p.main
-        actions.setFrame(w.id, CGRect(origin: StashManager.parkingSpot(for: w.frame.size, home: home, in: p), size: w.frame.size))
         persist()
+        return true
     }
 
     /// 从后台取出但不移动（调用方马上会把它放到新位置）

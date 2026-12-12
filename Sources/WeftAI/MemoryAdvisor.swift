@@ -27,6 +27,7 @@ public final class MemoryAdvisor {
     请写 3~8 条「记忆笔记」，以后整理窗口、推荐摆法时会参考它们。要求：
     - 只写从数据里看得出来、稳定的习惯，比如「早上 9~11 点主要在钉钉和邮件」「写 Weft 时 VS Code 和 Ghostty 并排」「微信总在笔记本屏上」。
     - 具体：说出 App、时段、怎么摆。不要空话（如「用户很忙」），不要建议，不要猜测隐私。
+    - focus_count 是切换到窗口的次数，minutes 是累计聚焦分钟数。
     - user_notes 是用户自己写的，不要重复，也不要和它矛盾。
     - 必须调用 write_memory。
     """
@@ -43,14 +44,16 @@ public final class MemoryAdvisor {
         guard let text, let obj = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else {
             throw AIError.badResponse("write_memory")
         }
-        return Self.clean(obj["notes"] as? [Any] ?? [])
+        return try Self.clean(obj["notes"] as? [Any] ?? [])
     }
 
-    static func clean(_ arr: [Any]) -> [String] {
+    package static func clean(_ arr: [Any]) throws -> [String] {
         var seen = Set<String>()
-        return arr.compactMap { $0 as? String }
+        let notes = arr.compactMap { $0 as? String }
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty && $0.count <= 80 && seen.insert($0).inserted }
+            .filter { !$0.isEmpty && $0.count <= 30 && seen.insert($0).inserted }
             .prefix(8).map { $0 }
+        guard !notes.isEmpty else { throw AIError.badResponse("复盘没有可用笔记") }
+        return notes
     }
 }

@@ -20,6 +20,46 @@ public struct DeskAdvice: Equatable {
     public var floatingReason: String = ""
 }
 
+extension AIWindowSnapshot {
+    /// 只返回要追加的新记录，不复用旧 ID，不改原有场景、叠层、组合或随手设置。
+    package func additions(_ proposals: [ContextProposal], live: AIWindowSnapshot,
+                           contexts: [WorkContext], combos: [SceneCombo]) -> (contexts: [WorkContext], combos: [SceneCombo])? {
+        guard !proposals.isEmpty else { return nil }
+        var next: [WorkContext] = []
+        for proposal in proposals {
+            guard !proposal.name.isEmpty, validates(proposal.scenes, live: live),
+                  proposal.windowIDs == proposal.scenes.flatMap(\.windowIDs) else { return nil }
+            let plan = proposal.scenes.map { scene in
+                ScenePlacement(displayUUID: profile.displays[scene.displayIndex].uuid, displayIndex: scene.displayIndex,
+                               spec: scene.spec, members: scene.windowIDs.compactMap { live.windows[$0] }.map(ContextResolver.member),
+                               name: scene.name)
+            }
+            var context = WorkContext(name: proposal.name, emoji: proposal.emoji, color: contexts.count + next.count,
+                                      members: plan.flatMap(\.members))
+            context.plan = plan
+            next.append(context)
+        }
+        var split = SceneBook.split(next)
+        func unique(_ name: String, in names: inout Set<String>) -> String {
+            var candidate = name, n = 1
+            while !names.insert(candidate).inserted { n += 1; candidate = "\(name) (\(n))" }
+            return candidate
+        }
+        var names = Set(contexts.map(\.name)), groupNames = Set(combos.map(\.name))
+        for i in split.contexts.indices {
+            guard let uuid = split.contexts[i].plan?.first?.displayUUID, let role = profile.role(of: uuid) else { return nil }
+            split.contexts[i].home = role
+            split.contexts[i].name = unique(split.contexts[i].name, in: &names)
+        }
+        for i in split.combos.indices {
+            split.combos[i].name = unique(split.combos[i].name, in: &groupNames)
+            split.combos[i].linked = true
+            split.combos[i].emoji = "🔗"
+        }
+        return split
+    }
+}
+
 public final class Organizer {
     public let client: ChatClient
     public init(config: AIConfig) { client = ChatClient(config: config) }
@@ -79,15 +119,15 @@ public final class Organizer {
     - 同一个 App 有好几个窗口（比如浏览器开了好几个）：按窗口标题看在做什么，分到不同场景，不要一股脑塞进一个场景。
     - 窗口大小要合适：每个窗口有 width/height（现在的尺寸），min_width（实测最窄能压到多宽）。格子比 min_width 窄就别放进去。
       笔记本屏（宽 < 1800）：1 个主窗口 focus/full，最多 split 两个；聊天类（微信、Telegram、钉钉）可以窄，编辑器/浏览器/表格需要宽。大屏才用 triple / quad。
-    - 随开随关的窗口（访达、预览、系统设置、计算器、下载、临时弹出的小工具）不要放进场景，列进 floating_apps：Weft 会让它们原样浮在上面，切场景也不藏。
-    - existing_scenes 是用户已经有的场景：不要重复建一模一样的；可以建新的，或者用相同 name 改进已有的（会覆盖那个场景）。floating 里已经是随手的 App 不要再放进场景。
+    - 随开随关的窗口（访达、预览、系统设置、计算器、下载、临时弹出的小工具）不要放进场景，列进 floating_apps：只做提示，由用户另行设置。
+    - existing_scenes 是用户已经有的场景：不要重复建一模一样的；只建议新场景，保存不会替换同名场景。floating 里已经是随手的 App 不要再放进场景。
     - 场景要小而具体：每块屏 1~4 个窗口。不要把所有东西塞进一个大场景；宁可少分，也不要硬凑。
     - 按「在做的事」分，不按 App 分：一个项目的编辑器 + 终端 + 对应网页是一个场景；各种聊天软件可以是「回消息」场景。
     - co_usage（经常来回切换的窗口对）是最强的同场景信号；minutes（累计使用分钟）大的窗口更重要；last_used_days 很大的窗口多半不用放进场景。
     - 版式：focus 单窗居中、full 铺满、split 左右、main-stack 一主两辅、triple 三栏、quad 四宫格。笔记本屏（宽 < 1800）最多 split；大屏可以 main-stack / triple / quad。
     - 多块屏时：主屏放主要工作，另一块放参考资料或沟通。
     - 窗口可以出现在不同场景里（比如聊天窗口），但同一个场景里只出现一次。
-    - desktop 字段表示窗口在其他桌面上；也可以放进场景（整理时会把桌面合并）。
+    - desktop 字段表示窗口在其他桌面上；整理不会合并桌面。
     - user_memory 是用户的习惯记忆（有的是用户亲手写的），优先遵守。
     - 必须调用 propose_scenes。
     """
@@ -162,16 +202,16 @@ public final class Organizer {
                           floatingReason: (obj["floating_reason"] as? String) ?? "")
     }
 
-    /// 校验：去掉不存在的窗口 / 屏幕；每个场景每块屏最多放满版式；没有窗口的场景丢掉；最多 6 个
+    /// 校验：去掉不存在的窗口 / 屏幕；每个场景每块屏最多放满版式；没有窗口的场景丢掉；最多 8 个
     public static func parse(_ arr: [[String: Any]], valid: Set<UInt32>, displayCount: Int) -> [ContextProposal] {
         var seenNames = Set<String>()
         return arr.compactMap { s -> ContextProposal? in
-            guard let name = s["name"] as? String, !name.isEmpty, !seenNames.contains(name) else { return nil }
-            let option = Arranger.parse([["name": name, "scenes": s["displays"] ?? []]], valid: valid, displayCount: displayCount).first
-            guard let option, !option.scenes.isEmpty else { return nil }
+            guard let name = (s["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty, !seenNames.contains(name) else { return nil }
+            guard let displays = s["displays"] as? [[String: Any]], !displays.isEmpty,
+                  let option = Arranger.parse([["name": name, "scenes": displays]], valid: valid, displayCount: displayCount).first,
+                  option.scenes.count == displays.count else { return nil }
             seenNames.insert(name)
-            var ids: [UInt32] = []
-            for sc in option.scenes { for id in sc.windowIDs where !ids.contains(id) { ids.append(id) } }
+            let ids = option.scenes.flatMap(\.windowIDs)
             return ContextProposal(name: name, emoji: (s["emoji"] as? String) ?? "🗂️", windowIDs: ids,
                                    reason: (s["reason"] as? String) ?? "", scenes: option.scenes)
         }.prefix(8).map { $0 }

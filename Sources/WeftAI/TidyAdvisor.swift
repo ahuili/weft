@@ -80,19 +80,21 @@ public final class TidyAdvisor {
     /// 校验：去掉不存在的窗口、keep、正在用的窗口；编辑器 / 终端的 close 降级为 stash
     public static func parse(_ arr: [[String: Any]], windows: [WindowInfo], protected: Set<UInt32>) -> [TidyItem] {
         let byID = Dictionary(windows.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-        let careful: Set<String> = ["com.microsoft.VSCode", "com.todesktop.230313mzl4w4u92", "com.apple.Terminal", "com.googlecode.iterm2",
-                                    "com.mitchellh.ghostty", "org.tabby", "com.jetbrains.intellij", "com.apple.TextEdit",
-                                    "com.microsoft.Word", "com.microsoft.Excel", "com.microsoft.Powerpoint", "com.apple.iWork.Pages",
-                                    "md.obsidian", "notion.id", "com.exafunction.windsurf", "com.trae.app"]
+        let valid = Set(byID.keys)
+        let careful = TidyRules.sessions.union(TidyRules.messaging).union([
+            "com.jetbrains.intellij", "com.apple.TextEdit", "com.microsoft.Word", "com.microsoft.Excel",
+            "com.microsoft.Powerpoint", "com.apple.iWork.Pages", "md.obsidian", "notion.id",
+        ])
         var seen = Set<UInt32>()
         return arr.compactMap { o in
-            let id = (o["window_id"] as? Int).map(UInt32.init) ?? (o["window_id"] as? String).flatMap { UInt32($0) }
-            guard let id, let w = byID[id], !protected.contains(id), !seen.contains(id),
-                  let raw = o["action"] as? String, raw != "keep", var action = TidyAction(rawValue: raw) else { return nil }
+            guard let id = AIJSON.windowID(o["window_id"], valid: valid),
+                  let w = byID[id], w.axAvailable, !protected.contains(id), !seen.contains(id),
+                  let raw = o["action"] as? String, var action = TidyAction(rawValue: raw),
+                  [.close, .stash, .minimize].contains(action) else { return nil }
             seen.insert(id)
             if action == .close && careful.contains(w.bundleID) { action = .stash }
             return TidyItem(kind: .ai, action: action, windowID: id, pid: w.pid, bundleID: w.bundleID, appName: w.appName,
-                            title: w.title, reason: (o["reason"] as? String) ?? "", checked: action != .close)
+                            title: w.title, reason: (o["reason"] as? String) ?? "", checked: false)
         }
     }
 }

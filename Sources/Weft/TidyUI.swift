@@ -17,31 +17,25 @@ struct TidySheet: View {
                 Text("整理桌面").font(.system(size: 18, weight: .bold))
                 Text(headline(items)).font(.system(size: 12)).foregroundStyle(.secondary)
                 Spacer()
-                Button { model.tidyVisible = false } label: { Image(systemName: "xmark") }.buttonStyle(.borderless)
+                Button { model.hubOverlay = nil } label: { Image(systemName: "xmark") }.buttonStyle(.borderless)
                     .keyboardShortcut(.cancelAction)
             }
             ScrollView {
             VStack(alignment: .leading, spacing: 14) {
             DeskCard(model: model)
             SceneCard(model: model)
-            Text("清理").font(.system(size: 13, weight: .bold)).padding(.top, 4)
-            if model.tidyThinking {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text("AI 正在逐个看窗口，判断哪些事已经办完…（规则建议已经可以先用）").font(.system(size: 12)).foregroundStyle(.secondary)
+            HStack {
+                Text("清理 · 本机规则").font(.system(size: 13, weight: .bold))
+                Spacer()
+                if model.tidyThinking { ProgressView().controlSize(.small) }
+                if model.aiConfig.isConfigured {
+                    Button("请 AI 补充建议") { model.tidyWithAI() }
+                        .disabled(model.tidyThinking || model.tidyChecking)
+                        .help("向所选模型发送候选窗口信息。启用记忆时还会发送笔记和使用统计。建议需要手动勾选。")
                 }
-            } else if let s = model.tidySummary {
-                HStack(spacing: 6) {
-                    Image(systemName: "sparkles").foregroundStyle(.purple)
-                    Text(s).font(.system(size: 12)).foregroundStyle(.secondary)
-                }
-            } else if !model.aiConfig.isConfigured {
-                HStack(spacing: 6) {
-                    Image(systemName: "info.circle").foregroundStyle(.secondary)
-                    Text("下面是规则判断。配一个 AI 模型还能识别「已经查完的搜索页、办完的事」。").font(.system(size: 12)).foregroundStyle(.secondary)
-                    Button("去配置") { model.tidyVisible = false; NotificationCenter.default.post(name: .init("WeftOpenSettings"), object: "ai") }
-                        .buttonStyle(.link).font(.system(size: 12))
-                }
+            }.padding(.top, 4)
+            if let s = model.tidySummary {
+                Text(s).font(.system(size: 12)).foregroundStyle(.secondary)
             }
 
             if items.isEmpty && !model.tidyThinking {
@@ -60,15 +54,17 @@ struct TidySheet: View {
             }
             }
             .frame(maxHeight: 620)
+            .disabled(model.tidyChecking)
 
             HStack {
-                Text("关闭窗口时，有未保存内容的 App 会自己问你；「收进后台」不关闭，随时能在侧栏叫回。")
+                Text("同名窗口可能有不同内容，关闭和退出前请先检查。")
                     .font(.system(size: 11)).foregroundStyle(.tertiary)
                 Spacer()
+                if model.tidyChecking { ProgressView().controlSize(.small) }
                 Button("全不选") { for i in model.tidyItems.indices { model.tidyItems[i].checked = false } }
-                    .disabled(picked.isEmpty)
+                    .disabled(picked.isEmpty || model.tidyChecking)
                 Button { model.runTidy() } label: { Text(picked.isEmpty ? "清理" : "清理选中的 \(picked.count) 项").frame(minWidth: 120) }
-                    .buttonStyle(.borderedProminent).tint(.purple).keyboardShortcut(.defaultAction).disabled(picked.isEmpty)
+                    .buttonStyle(.borderedProminent).tint(.purple).focusable(false).disabled(picked.isEmpty || model.tidyChecking)
             }
         }
         .padding(22)
@@ -100,26 +96,26 @@ struct TidySheet: View {
     }
 
     func row(_ it: TidyItem) -> some View {
-        let idx = model.tidyItems.firstIndex { $0.id == it.id }
+        func index() -> Int? { model.tidyItems.firstIndex { $0.id == it.id } }
         return HStack(spacing: 10) {
-            Toggle("", isOn: Binding(get: { idx.map { model.tidyItems[$0].checked } ?? false },
-                                     set: { v in if let i = idx { model.tidyItems[i].checked = v } }))
+            Toggle("", isOn: Binding(get: { index().map { model.tidyItems[$0].checked } ?? false },
+                                     set: { v in if let i = index() { model.tidyItems[i].checked = v } }))
                 .toggleStyle(.checkbox).labelsHidden()
             Image(nsImage: appIcon(it.pid)).resizable().frame(width: 20, height: 20)
             VStack(alignment: .leading, spacing: 1) {
-                Text(it.windowID == nil ? it.appName : (DemoMode.on ? it.appName : "\(it.appName) · \(it.title)")).font(.system(size: 13)).lineLimit(1)
+                Text(it.windowID == nil ? it.appName : (DemoMode.on ? it.appName : "\(it.appName) · \(it.title.isEmpty ? "（无标题）" : it.title)")).font(.system(size: 13)).lineLimit(1)
                 Text(it.reason).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer()
             if it.windowID != nil {
                 Menu {
                     ForEach([TidyAction.close, .stash, .minimize], id: \.self) { a in
-                        Button(a.title) { if let i = idx { model.tidyItems[i].action = a; model.tidyItems[i].checked = true } }
+                        Button(a.title) { if let i = index() { model.tidyItems[i].action = a; model.tidyItems[i].checked = a != .close } }
                     }
                 } label: { Text(it.action.title).font(.system(size: 11, weight: .medium)) }
                     .menuStyle(.borderlessButton).fixedSize()
                     .foregroundStyle(it.action == .close ? .red : .primary)
-                Button { if let id = it.windowID, let w = model.window(id) { model.tidyVisible = false; model.focus(w) } } label: {
+                Button { if let id = it.windowID, let w = model.window(id) { model.hubOverlay = nil; model.focus(w) } } label: {
                     Image(systemName: "eye")
                 }.buttonStyle(.borderless).help("先看一眼这个窗口")
             } else {
@@ -206,6 +202,8 @@ struct DeskCard: View {
 /// 给 AI 提要求的输入框：一个圆角卡片，左边 ✨，右边发送键；回车也能发。聚焦时描一圈紫色渐变
 struct AIAskBox: View {
     @ObservedObject var model: AppModel
+    @Binding var request: String
+    var source: AppModel.OrganizerSource
     var placeholder = "说说想怎么分（可以不写）"
     var fontSize: CGFloat = 11
     @FocusState private var focused: Bool
@@ -219,14 +217,14 @@ struct AIAskBox: View {
                 .font(.system(size: fontSize + 2, weight: .semibold))
                 .foregroundStyle(Self.tint)
                 .padding(.bottom, 1)
-            TextField("", text: $model.organizeRequest, prompt: Text(placeholder).foregroundColor(.secondary.opacity(0.8)), axis: .vertical)
+            TextField("", text: $request, prompt: Text(placeholder).foregroundColor(.secondary.opacity(0.8)), axis: .vertical)
                 .textFieldStyle(.plain)
                 .font(.system(size: fontSize))
                 .lineLimit(1...5)
                 .focused($focused)
                 .disabled(model.organizing)
-                .onSubmit { if !model.organizing { model.organize() } }
-            Button { model.organize() } label: {
+                .onSubmit { if !model.organizing { model.organize(request: request, from: source) } }
+            Button { model.organize(request: request, from: source) } label: {
                 ZStack {
                     Circle().fill(Self.tint).opacity(model.organizing ? 0.5 : 1)
                     if model.organizing {
@@ -258,6 +256,7 @@ struct AIAskBox: View {
 /// AI 把窗口整理成几个场景，每个场景带版式预览；可以先「试摆」看看，满意再保存
 struct SceneCard: View {
     @ObservedObject var model: AppModel
+    @State private var request = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -267,16 +266,16 @@ struct SceneCard: View {
                 Spacer()
                 if model.organizing {
                     ProgressView().controlSize(.small)
-                    Text("AI 正在看所有桌面上的窗口…").font(.system(size: 12)).foregroundStyle(.secondary)
+                    Text("AI 正在整理窗口…").font(.system(size: 12)).foregroundStyle(.secondary)
                 } else if model.aiConfig.isConfigured {
-                    Button(model.proposal == nil ? "AI 整理成场景" : "重新整理") { model.organize() }
+                    Button(model.proposal == nil ? "AI 整理成场景" : "重新整理") { model.organize(request: request) }
                 } else {
-                    Button("配置 AI 后可用") { model.tidyVisible = false; NotificationCenter.default.post(name: .init("WeftOpenSettings"), object: "ai") }
+                    Button("配置 AI 后可用") { model.hubOverlay = nil; NotificationCenter.default.post(name: .init("WeftOpenSettings"), object: "ai") }
                         .buttonStyle(.link)
                 }
             }
             if model.aiConfig.isConfigured {
-                AIAskBox(model: model, placeholder: "说说想怎么分，可以不写 · 比如：Claude 有时单独、有时配微信；浏览器几个窗口分开放", fontSize: 12)
+                AIAskBox(model: model, request: $request, source: .tidy, placeholder: "说说想怎么分，可以不写 · 比如：Claude 有时单独、有时配微信；浏览器几个窗口分开放", fontSize: 12)
             }
             if let s = model.deskSummary, model.proposal != nil {
                 HStack(spacing: 6) { Image(systemName: "sparkles").foregroundStyle(.purple); Text(s).font(.system(size: 12)).foregroundStyle(.secondary) }
@@ -290,7 +289,7 @@ struct SceneCard: View {
                 HStack {
                     Spacer()
                     Button("不要了") { model.discardProposal() }
-                    Button("保存这 \(p.count) 个场景") { model.acceptProposal() }.buttonStyle(.borderedProminent).tint(.purple)
+                    Button("新建 \(p.flatMap(\.scenes).count) 个场景") { model.acceptProposal() }.buttonStyle(.borderedProminent).tint(.purple)
                 }
             } else if model.proposal == nil && !model.contexts.filter({ $0.plan != nil }).isEmpty {
                 // 已保存的场景
@@ -301,7 +300,7 @@ struct SceneCard: View {
                             LayoutIcon(spec: pl.spec, size: CGSize(width: 30, height: 20))
                         }
                         Spacer()
-                        Button("摆出来") { model.tidyVisible = false; model.enter(c) }
+                        Button("摆出来") { model.hubOverlay = nil; model.enter(c) }
                     }
                 }
             }
@@ -325,8 +324,8 @@ struct SceneCard: View {
                 }
             }
             Spacer()
-            Button("试摆") { model.tidyVisible = false; model.tryProposal(p) }
-                .help("现在就按这个场景摆上屏幕看看（其他窗口退到后台，退出舞台全部还原）")
+            Button("试摆") { model.hubOverlay = nil; model.tryProposal(p) }
+                .help("试摆不会修改原工作区。其他系统桌面的窗口需先移到当前桌面。")
             Button { model.dropProposal(p.name) } label: { Image(systemName: "xmark") }.buttonStyle(.plain).foregroundStyle(.secondary).help("这个不要")
         }
         .padding(8)
@@ -335,24 +334,14 @@ struct SceneCard: View {
 }
 
 
-/// AI 建议设成随手窗口的 App：点 ✕ 去掉不同意的
+/// 仅供参考，场景保存不改永久随手名单。
 struct FloatingSuggestion: View {
     @ObservedObject var model: AppModel
     var body: some View {
         if !model.proposedFloating.isEmpty {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Text("🪶 随手窗口").font(.system(size: 12, weight: .semibold))
-                    ForEach(model.proposedFloating, id: \.self) { b in
-                        HStack(spacing: 3) {
-                            Text(model.appName(bundleID: b)).font(.system(size: 11))
-                            Button { model.proposedFloating.removeAll { $0 == b } } label: { Image(systemName: "xmark").font(.system(size: 8, weight: .bold)) }.buttonStyle(.plain)
-                        }
-                        .padding(.horizontal, 7).padding(.vertical, 3).background(Capsule().fill(Color.white.opacity(0.08)))
-                    }
-                }
-                Text((model.floatingReason.isEmpty ? "" : model.floatingReason + " · ") + "不进场景、不占格子、切场景时不藏，原样浮在上面").font(.system(size: 10)).foregroundStyle(.secondary)
-            }
+            let names = model.proposedFloating.map { model.appName(bundleID: $0) }.joined(separator: "、")
+            Text("随手窗口建议 · \(names)（仅供参考，新建场景不会改动随手设置）")
+                .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
     }
 }

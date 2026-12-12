@@ -3,7 +3,7 @@ import Foundation
 import WeftCore
 
 /// 自然语言 → 工具调用 → 窗口操作。
-/// AI 只能调用白名单工具；执行前由调用方拍快照，所有操作可撤销。
+/// 只允许对白名单工具及最近一次已展示的窗口快照执行操作。
 public final class WindowAgent {
     public let client: ChatClient
     public let actions: WindowActions
@@ -50,14 +50,18 @@ public final class WindowAgent {
 
     // MARK: 上下文
 
+    private var snapshot: AIWindowSnapshot?
+
     public func snapshotJSON() -> String {
         let p = actions.profile()
+        let windows = actions.windows()
+        snapshot = AIWindowSnapshot(profile: p, windows: windows)
         let redact = Set(client.config.redactTitlesFor)
         let displays = p.displays.map { d -> [String: Any] in
             ["id": String(d.id), "name": d.name, "main": d.isMain, "builtin": d.isBuiltin,
              "size": "\(Int(d.frame.width))x\(Int(d.frame.height))"]
         }
-        let wins = actions.windows().map { w -> [String: Any] in
+        let wins = windows.map { w -> [String: Any] in
             let d = p.display(uuid: w.displayUUID)
             var o: [String: Any] = [
                 "id": Int(w.id), "app": w.appName,
@@ -103,7 +107,8 @@ public final class WindowAgent {
             }
             for call in reply.toolCalls {
                 let result = execute(name: call.name, arguments: call.arguments)
-                onEvent("→ \(call.name) \(call.arguments) ⇒ \(result.prefix(80))")
+                let name = Self.tools.contains { ($0["function"] as? [String: Any])?["name"] as? String == call.name } ? call.name : "未知工具"
+                onEvent("→ \(name) \(result.hasPrefix("error") ? "失败" : "已处理")")
                 messages.append(["role": "tool", "tool_call_id": call.id, "content": result])
             }
         }
@@ -112,43 +117,44 @@ public final class WindowAgent {
 
     // MARK: 工具实现
 
-    func display(_ ref: Any?, fallbackFor windowID: UInt32? = nil) -> DisplayInfo? {
-        let p = actions.profile()
-        if let s = ref as? String ?? (ref as? Int).map(String.init) {
-            if s == "main" { return p.main }
-            if let d = p.displays.first(where: { String($0.id) == s || $0.name == s }) { return d }
-        }
-        if let id = windowID, let w = actions.windows().first(where: { $0.id == id }) {
-            return p.display(uuid: w.displayUUID) ?? p.main
-        }
-        return p.main
-    }
-
-    static func ids(_ v: Any?) -> [UInt32] {
-        (v as? [Any] ?? []).compactMap { ($0 as? Int).map(UInt32.init) ?? ($0 as? String).flatMap { UInt32($0) } }
-    }
-
-    static func id(_ v: Any?) -> UInt32? {
-        (v as? Int).map(UInt32.init) ?? (v as? String).flatMap { UInt32($0) }
-    }
-
     public func execute(name: String, arguments: String) -> String {
-        let args = (try? JSONSerialization.jsonObject(with: Data(arguments.utf8))) as? [String: Any] ?? [:]
+        guard let args = (try? JSONSerialization.jsonObject(with: Data(arguments.utf8))) as? [String: Any] else {
+            return "error: 工具参数无效"
+        }
+        if name == "list_windows" { return snapshotJSON() }
+        guard actions.canObserve else { return "error: 无法读取当前窗口" }
+        let profile = actions.profile()
+        let live = actions.windows()
+        // 离线直接调用 execute 时以首次调用为快照，后续只有 list_windows 可更新它。
+        if snapshot == nil { snapshot = AIWindowSnapshot(profile: profile, windows: live) }
+        guard let snapshot, snapshot.profile == profile else { return "error: 屏幕已变化，请重新列出窗口" }
+        let valid = Set(live.filter { $0.axAvailable && snapshot.windows[$0.id]?.axAvailable == true && snapshot.matches($0) }.map(\.id))
+        func ids() -> [UInt32]? {
+            guard let raw = args["ids"] as? [Any], !raw.isEmpty else { return nil }
+            let ids = raw.compactMap { AIJSON.windowID($0, valid: valid) }
+            guard ids.count == raw.count, Set(ids).count == ids.count else { return nil }
+            return ids
+        }
+        func display(for id: UInt32) -> DisplayInfo? {
+            if let ref = args["display"] {
+                if ref as? String == "main" { return profile.main }
+                let key = ref as? String ?? AIJSON.uint32(ref).map(String.init)
+                return profile.displays.first { String($0.id) == key }
+            }
+            return profile.display(uuid: live.first { $0.id == id }?.displayUUID)
+        }
         switch name {
-        case "list_windows":
-            return snapshotJSON()
         case "focus_window":
-            guard let id = Self.id(args["id"]) else { return "error: 缺少 id" }
+            guard let id = AIJSON.windowID(args["id"], valid: valid) else { return "error: 窗口无效" }
             return actions.focus(id) ? "ok" : "error: 找不到窗口 \(id)"
         case "place_window":
-            guard let id = Self.id(args["id"]),
+            guard let id = AIJSON.windowID(args["id"], valid: valid),
                   let region = Region(rawValue: args["region"] as? String ?? "") else { return "error: 参数无效" }
-            guard let d = display(args["display"], fallbackFor: id) else { return "error: 找不到屏幕" }
+            guard let d = display(for: id) else { return "error: 找不到屏幕" }
             actions.setMinimized(id, false)
             return actions.setFrame(id, region.rel.absolute(in: d.visible)) ? "ok" : "error: 窗口 \(id) 不可操作"
         case "tile_windows":
-            let ids = Self.ids(args["ids"])
-            guard !ids.isEmpty, let d = display(args["display"], fallbackFor: ids.first) else { return "error: 参数无效" }
+            guard let ids = ids(), let first = ids.first, let d = display(for: first) else { return "error: 参数无效" }
             let rects = Region.tile(count: ids.count, arrangement: args["arrangement"] as? String ?? "columns")
             var failed: [UInt32] = []
             for (id, r) in zip(ids, rects) {
@@ -157,8 +163,9 @@ public final class WindowAgent {
             }
             return failed.isEmpty ? "ok" : "部分失败：\(failed)"
         case "minimize_windows":
-            let ids = Self.ids(args["ids"])
-            let m = args["minimized"] as? Bool ?? true
+            guard let ids = ids(), let flag = args["minimized"] as? NSNumber,
+                  CFGetTypeID(flag) == CFBooleanGetTypeID() else { return "error: 参数无效" }
+            let m = flag.boolValue
             let ok = ids.filter { actions.setMinimized($0, m) }
             return "ok: \(ok.count)/\(ids.count)"
         case "save_layout":

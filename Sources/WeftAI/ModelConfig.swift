@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Security
 import WeftCore
@@ -46,9 +47,15 @@ public struct AIProvider: Identifiable, Equatable {
 /// AI 设置。没配置过时 provider 为 nil，AI 功能会引导用户先去选模型。
 /// API Key 存在钥匙串里，不落盘到 ai.json。
 public struct AIConfig: Codable, Equatable {
-    public var provider: String?
-    /// OpenAI 兼容的 base URL（包含 /v1）
-    public var baseURL: String
+    public var provider: String? {
+        didSet { if oldValue != provider { apiKey = nil } }
+    }
+    /// 端点变化先清内存里的 Key，包括正在编辑、不完整的地址。
+    public var baseURL: String {
+        didSet {
+            if oldValue != baseURL, normalizedBaseURL == nil || normalizedBaseURL != Self.normalize(oldValue) { apiKey = nil }
+        }
+    }
     public var model: String
     /// 这些 App 的窗口标题不会发给模型（只发 App 名）
     public var redactTitlesFor: [String]
@@ -68,15 +75,59 @@ public struct AIConfig: Codable, Equatable {
         provider = try c.decodeIfPresent(String.self, forKey: .provider)
         baseURL = (try c.decodeIfPresent(String.self, forKey: .baseURL)) ?? ""
         model = (try c.decodeIfPresent(String.self, forKey: .model)) ?? ""
-        redactTitlesFor = (try c.decodeIfPresent([String].self, forKey: .redactTitlesFor)) ?? AIConfig.defaultRedact
+        let configured = try c.decodeIfPresent([String].self, forKey: .redactTitlesFor) ?? []
+        redactTitlesFor = configured + Self.defaultRedact.filter { !configured.contains($0) }
     }
-
-    public var isConfigured: Bool { provider != nil && !baseURL.isEmpty && !model.isEmpty }
 
     public var providerName: String { AIProvider.find(provider)?.name ?? "未配置" }
 
-    public static let defaultRedact = ["com.tencent.xinWeChat", "com.tencent.qq", "ru.keepcoder.Telegram",
-                                       "com.apple.MobileSMS", "com.electron.lark", "com.bytedance.lark"]
+    public static let defaultRedact = TidyRules.messaging.union([
+        "com.bytedance.lark", "org.telegram.desktop", "com.microsoft.teams", "com.tencent.WeChat",
+    ]).sorted()
+
+    /// 主机名不区分大小写，路径区分。凭据、查询和片段不能作为模型服务的基地址。
+    static func normalize(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard var url = URLComponents(string: trimmed), let scheme = url.scheme?.lowercased(),
+              let host = url.host?.lowercased(), !host.isEmpty,
+              url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
+              scheme == "https" || (scheme == "http" && ["localhost", "127.0.0.1", "[::1]", "::1"].contains(host)),
+              url.port.map({ (1...65535).contains($0) }) ?? true else { return nil }
+        url.scheme = scheme
+        url.host = host
+        if (scheme == "https" && url.port == 443) || (scheme == "http" && url.port == 80) { url.port = nil }
+        while url.percentEncodedPath.hasSuffix("/") { url.percentEncodedPath.removeLast() }
+        return url.url?.absoluteString
+    }
+
+    public var normalizedBaseURL: String? { Self.normalize(baseURL) }
+
+    package var keyAccount: String? {
+        guard let provider, let endpoint = normalizedBaseURL else { return nil }
+        let hash = SHA256.hash(data: Data(endpoint.utf8)).map { String(format: "%02x", $0) }.joined()
+        return "\(provider):\(hash)"
+    }
+
+    public var canDiscover: Bool {
+        guard let p = AIProvider.find(provider), let endpoint = normalizedBaseURL else { return false }
+        if !["custom", "ollama", "magpie"].contains(p.id), endpoint != Self.normalize(p.baseURL) { return false }
+        return !p.needsKey || apiKey?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    }
+
+    public var isConfigured: Bool { canDiscover && !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+    /// 设置始终从原配置派生草稿，避免丢失用户增补的脱敏名单。
+    package func draft(for provider: AIProvider) -> AIConfig {
+        AIConfig(provider: provider.id, baseURL: provider.baseURL, model: "", redactTitlesFor: redactTitlesFor)
+    }
+
+    package func savedKey(read: (String) -> String? = Keychain.get) -> String? {
+        guard let p = AIProvider.find(provider), p.needsKey, let account = keyAccount else { return nil }
+        if let key = read(account) { return key }
+        // 历史自定义 Key 没有端点归属，保留在钥匙串，由用户为当前端点重新填写。
+        guard p.id != AIProvider.custom.id, normalizedBaseURL == Self.normalize(p.baseURL) else { return nil }
+        return read(p.id)
+    }
 
     public static let magpieBaseURL = AIProvider.magpie.baseURL
 
@@ -84,15 +135,15 @@ public struct AIConfig: Codable, Equatable {
 
     public static func load(_ store: Store = .shared) -> AIConfig {
         var c = store.load(AIConfig.self, "ai.json") ?? .unconfigured
-        if let p = c.provider { c.apiKey = Keychain.get(p) }
+        c.apiKey = c.savedKey()
         return c
     }
 
-    public func save(_ store: Store = .shared) {
-        store.save(self, "ai.json")
-        if let p = provider {
-            if let k = apiKey, !k.isEmpty { Keychain.set(p, k) } else { Keychain.delete(p) }
-        }
+    @discardableResult
+    public func save(_ store: Store = .shared) -> Bool {
+        guard isConfigured, let account = keyAccount, !store.isReadOnly("ai.json") else { return false }
+        if let key = apiKey, !key.isEmpty, !Keychain.set(account, key) { return false }
+        return store.save(self, "ai.json")
     }
 }
 
@@ -109,21 +160,15 @@ public enum Keychain {
         return String(data: d, encoding: .utf8)
     }
 
-    public static func set(_ account: String, _ value: String) {
+    public static func set(_ account: String, _ value: String) -> Bool {
         let base: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
                                    kSecAttrAccount as String: account]
         let data = Data(value.utf8)
-        if SecItemUpdate(base as CFDictionary, [kSecValueData as String: data] as CFDictionary) == errSecItemNotFound {
-            var add = base
-            add[kSecValueData as String] = data
-            SecItemAdd(add as CFDictionary, nil)
-        }
-    }
-
-    public static func delete(_ account: String) {
-        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
-                                kSecAttrAccount as String: account]
-        SecItemDelete(q as CFDictionary)
+        let status = SecItemUpdate(base as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        guard status == errSecItemNotFound else { return status == errSecSuccess }
+        var add = base
+        add[kSecValueData as String] = data
+        return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
     }
 }
 
@@ -137,11 +182,11 @@ public struct ModelEntry: Equatable, Identifiable {
 /// 读取模型列表（GET /models）：Magpie 和大多数 OpenAI 兼容服务都支持
 public enum ModelDiscovery {
     public static func listModels(baseURL: String, apiKey: String? = nil, timeout: TimeInterval = 4) async throws -> [ModelEntry] {
-        guard let url = URL(string: baseURL.trimmingSlash + "/models") else { throw AIError.badURL }
+        guard let base = AIConfig.normalize(baseURL), let url = URL(string: base + "/models") else { throw AIError.badURL }
         var req = URLRequest(url: url, timeoutInterval: timeout)
         if let k = apiKey, !k.isEmpty { req.setValue("Bearer \(k)", forHTTPHeaderField: "Authorization") }
         let (data, resp) = try await URLSession.shared.data(for: req)
-        try AIError.check(resp, data)
+        try AIError.check(resp)
         guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let arr = obj["data"] as? [[String: Any]] else { throw AIError.badResponse("models") }
         return arr.compactMap { m in
@@ -152,11 +197,6 @@ public enum ModelDiscovery {
             let tools = (m["tool_call"] as? Bool) ?? params.map { $0.contains("tools") } ?? true
             return ModelEntry(id: id, label: label, supportsTools: tools)
         }
-    }
-
-    /// Magpie 是否在本机运行
-    public static func magpieAvailable() async -> Bool {
-        (try? await listModels(baseURL: AIConfig.magpieBaseURL, timeout: 1).isEmpty == false) ?? false
     }
 
     /// 发一句最小请求，确认 Key / 模型可用。返回耗时（秒）
@@ -170,27 +210,39 @@ public enum ModelDiscovery {
 
 public enum AIError: Error, CustomStringConvertible {
     case badURL
-    case http(Int, String)
+    case http(Int)
     case badResponse(String)
     case notConfigured
 
     public var description: String {
         switch self {
         case .badURL: return "模型地址无效"
-        case .http(401, _), .http(403, _): return "API Key 无效或没有权限"
-        case .http(let c, let b): return "HTTP \(c)：\(b.prefix(300))"
+        case .http(let code):
+            let reason: String
+            switch code {
+            case 401, 403: reason = "API Key 无效或没有权限"
+            case 404: reason = "请检查服务地址和模型名"
+            case 408, 504: reason = "请求超时，请稍后重试"
+            case 429: reason = "请求过多或额度不足"
+            case 500...599: reason = "模型服务暂不可用"
+            default: reason = "请求失败，请检查模型和服务配置"
+            }
+            return "HTTP \(code) · \(reason)"
         case .badResponse(let s): return "无法解析模型返回（\(s)）"
         case .notConfigured: return "还没有选择 AI 模型"
         }
     }
 
-    static func check(_ resp: URLResponse, _ data: Data) throws {
-        if let h = resp as? HTTPURLResponse, !(200..<300).contains(h.statusCode) {
-            throw AIError.http(h.statusCode, String(data: data, encoding: .utf8) ?? "")
+    public static func message(_ error: Error) -> String {
+        if let error = error as? AIError { return error.description }
+        if let error = error as? URLError {
+            return error.code == .timedOut ? "连接超时，请稍后再试" : "无法连接模型服务，请检查网络和地址"
         }
+        return "模型响应格式无效，请检查模型和服务配置"
     }
-}
 
-extension String {
-    var trimmingSlash: String { hasSuffix("/") ? String(dropLast()) : self }
+    static func check(_ resp: URLResponse) throws {
+        guard let h = resp as? HTTPURLResponse else { throw AIError.badResponse("缺少 HTTP 状态码") }
+        if !(200..<300).contains(h.statusCode) { throw AIError.http(h.statusCode) }
+    }
 }

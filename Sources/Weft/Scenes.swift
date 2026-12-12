@@ -166,7 +166,7 @@ extension AppModel {
             if !pl.members[j].bundleID.isEmpty {
                 for k in pileIndices(pl, j) where k < a.ids.count {
                     guard let id = a.ids[k], !used.contains(id), !live.contains(id), let w = window(id), w.axAvailable,
-                          stage.stageable(w, inSavedScene: true) || w.isMinimized else { continue }
+                          !isFloating(w.bundleID), stage.stageable(w, inSavedScene: true) || w.isMinimized else { continue }
                     live.append(id)
                 }
             }
@@ -457,6 +457,7 @@ extension AppModel {
     }
 
     func markShowing(_ id: String, on u: String) {
+        pausedSceneWrites.remove(u)
         for (k, task) in stage.pendingScenes where task.sceneID == id { stage.cancelSelection(on: k, keepingTemp: true) }
         if let old = showingScene[u], old != id { dropIfBlank(old) }
         for (k, v) in showingScene where v == id && k != u { showingScene[k] = nil }
@@ -474,8 +475,9 @@ extension AppModel {
         for (id, u) in handMoved where stage.locate(id)?.display == u || stage.stackLocate(id)?.display == u { handMoved[id] = nil }
         let away = stage.awayDisplays()
         let waiting = wakingScene
-        for (u, id) in showingScene where waiting[u] == nil && !away.contains(u) {
+        for (u, id) in showingScene where waiting[u] == nil && !away.contains(u) && !pausedSceneWrites.contains(u) {
             guard let i = contexts.firstIndex(where: { $0.id == id }), let st = stage.stage(for: u),
+                  !sceneMembers(contexts[i]).contains(where: { isFloating($0.bundleID) }),
                   let pl = currentPlacement(u, preserving: contexts[i]) else { continue }
             let old = contexts[i].plan?.first
             if old?.members.map(\.bundleID) != pl.members.map(\.bundleID) || old?.members.map(\.lastWindowID) != pl.members.map(\.lastWindowID)
@@ -505,7 +507,7 @@ extension AppModel {
         let list = pendingLeft
         pendingLeft = []
         var changed = false
-        for (id, from) in list {
+        for (id, from) in list where !pausedSceneWrites.contains(from) {
             if stage.locate(id)?.display == from || stage.stackLocate(id)?.display == from { continue }
             let now = stage.locate(id)?.display ?? stage.stackLocate(id)?.display
             let solos = contexts.filter { c in
@@ -1166,7 +1168,7 @@ extension AppModel {
     /// 不靠焦点：App 在后台启动、没抢焦点时也能回去
     func appLaunched(_ bundleID: String) {
         guard stageActive else { return }
-        for (u, id) in showingScene where profile.display(uuid: u) != nil {
+        for (u, id) in showingScene where profile.display(uuid: u) != nil && !pausedSceneWrites.contains(u) {
             guard let c = contexts.first(where: { $0.id == id }), sceneMembers(c).contains(where: { $0.bundleID == bundleID }) else { continue }
             stage.waitForScene(id, on: u, members: sceneMembers(c), switching: false)
         }
@@ -1437,41 +1439,19 @@ extension AppModel {
                 if stage.isOnStage(w.id) { stage.letGo(w.id) }
                 if stash.isStashed(w.id) { _ = stash.unstash(w.id, focus: false) }
             }
-            // 场景里去掉它（同时清理叠放并保持槽位下标对齐，避免错位）；只剩它的场景删掉
-            var removed = 0
-            let emptyMember = WorkContext.Member(bundleID: "", title: "")
-            for i in contexts.indices where contexts[i].plan?.count == 1 {
-                var pl = contexts[i].plan![0]
-                let hasInMembers = pl.members.contains { $0.bundleID == bundleID }
-                let hasInStacks = (pl.stacks ?? []).contains { $0.contains { $0.bundleID == bundleID } }
-                guard hasInMembers || hasInStacks else { continue }
-                var st = pl.stacks ?? []
-                while st.count < pl.members.count { st.append([]) }
-                for j in pl.members.indices {
-                    st[j].removeAll { $0.bundleID == bundleID }
-                    if pl.members[j].bundleID == bundleID {
-                        // 原格子放的是该 App：如果下面压着其他窗口就顶上来，否则该格留空（不前移下标，保护后续格子的叠放映射）
-                        pl.members[j] = st[j].popLast() ?? emptyMember
-                    }
-                }
-                while pl.members.last?.bundleID.isEmpty == true, st.count < pl.members.count || st[pl.members.count - 1].isEmpty {
-                    pl.members.removeLast()
-                    if st.count > pl.members.count { st.removeLast() }
-                }
-                pl.stacks = st.contains { !$0.isEmpty } ? Array(st.prefix(pl.members.count)) : nil
-                contexts[i].plan = [pl]
-                contexts[i].members = pl.members.filter { !$0.bundleID.isEmpty }
-                removed += 1
-            }
-            let empty = contexts.filter { $0.plan?.count == 1 && $0.plan![0].members.allSatisfy(\.bundleID.isEmpty) }.map(\.id)
-            contexts.removeAll { empty.contains($0.id) }
-            saveContexts()
+            // 只改显示策略。保留全部计划、匹配规则和叠层，取消随手后原场景可再次使用。
             if stageActive { stageChanged() }
-            if !quiet { Toast.show("🪶 \(name) 变成随手窗口：不进场景、切场景不藏" + (removed > 0 ? " · 从 \(removed) 个场景里拿掉了" : "") + (empty.isEmpty ? "" : "，删了 \(empty.count) 个空场景"), seconds: 2.6) }
+            if !quiet { Toast.show("🪶 \(name) 变成随手窗口，原有场景计划保留", seconds: 2.6) }
         } else {
+            // 取消随手仅改变策略，屏上仍少着刚释放的成员。再次切入原场景前，不把缺窗的布局写回。
+            for (u, id) in showingScene {
+                if let scene = contexts.first(where: { $0.id == id }), sceneMembers(scene).contains(where: { $0.bundleID == bundleID }) {
+                    pausedSceneWrites.insert(u)
+                }
+            }
             settings.floatingApps.removeAll { $0 == bundleID }
             saveSettings()
-            if !quiet { Toast.show("\(name) 不再是随手窗口：又能放进场景了", seconds: 1.6) }
+            if !quiet { Toast.show("\(name) 不再是随手窗口，重新切入原场景可恢复布局", seconds: 2.2) }
         }
     }
 }

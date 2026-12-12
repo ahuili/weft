@@ -12,6 +12,7 @@ import WeftCore
 final class StudioState: ObservableObject {
     @Published var selected: String?
     @Published var search = ""
+    @Published var organizeRequest = ""
     @Published var previewDisplay: String?
     /// 正在给第几格挑窗口（工作台里盖一层挑选面板）
     @Published var pickSlot: Int?
@@ -50,6 +51,12 @@ final class SceneStudio {
             w.center()
             window = w
             let nc = NotificationCenter.default
+            nc.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.model.cancelOrganizer(from: .studio)
+                    self?.state.organizeRequest = ""
+                }
+            }
             nc.addObserver(forName: NSWindow.didBecomeKeyNotification, object: w, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.thaw() }
             }
@@ -302,7 +309,7 @@ struct StudioView: View {
                 VStack(alignment: .leading, spacing: 5) {
                     Text(model.organizing ? "AI 正在看你的窗口…" : "AI 帮我建一批").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
                         .padding(.leading, 2).padding(.top, 4)
-                    AIAskBox(model: model, placeholder: "想怎么分？可以不写")
+                    AIAskBox(model: model, request: $state.organizeRequest, source: .studio, placeholder: "想怎么分？可以不写")
                         .help("比如：Claude 有时单独、有时配微信；浏览器几个窗口分开放。AI 会照你的意思来，再看窗口大小和屏幕放不放得下")
                 }
                 if let p = model.proposal, !p.isEmpty {
@@ -318,8 +325,8 @@ struct StudioView: View {
                         .help(prop.reason)
                     }
                     FloatingSuggestion(model: model)
-                    Button { model.acceptProposal(); state.selected = model.scenes.first?.id } label: {
-                        Text("加入 AI 建议的 \(p.count) 个场景").frame(maxWidth: .infinity)
+                    Button { if let id = model.acceptProposal() { state.selected = id } } label: {
+                        Text("新建 \(p.flatMap(\.scenes).count) 个场景").frame(maxWidth: .infinity)
                     }.buttonStyle(.borderedProminent)
                 }
                 if let m = model.aiMessage { Text(m).font(.system(size: 10)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
@@ -417,7 +424,7 @@ struct StudioView: View {
                     .font(.system(size: 12)).foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 420)
                 HStack {
                     Button("新建一个") { state.selected = model.createScene(on: state.previewDisplay) }.controlSize(.large)
-                    Button("让 AI 帮我建一批") { model.organize() }.controlSize(.large).buttonStyle(.borderedProminent)
+                    Button("让 AI 帮我建一批") { model.organize(request: state.organizeRequest, from: .studio) }.controlSize(.large).buttonStyle(.borderedProminent)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
