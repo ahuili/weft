@@ -19,21 +19,30 @@ final class FakeWindows: WindowActions {
     var minWidth: [UInt32: CGFloat] = [:]
     var minHeight: [UInt32: CGFloat] = [:]
     /// 模拟系统原生隐藏的 App（⌘H）
-    var hiddenBundles = Set<String>()
+    var hidden = Set<AppInstance>()
+    var launchedAt: [Int32: Date] = [:]
+    var failHide = Set<Int32>(), failUnhide = Set<Int32>(), failFrame = Set<UInt32>()
+    var hiddenBundles: Set<String> { Set(hidden.map(\.bundleID)) }
+    var delayedAX = Set<Int32>()
+    var refreshedBundles = Set<String>()
+    func windows(refreshing bundles: Set<String>) -> [WindowInfo] {
+        refreshedBundles.formUnion(bundles)
+        return windows()
+    }
     init(_ w: [WindowInfo], _ p: DisplayProfile) { wins = w; prof = p }
     /// 模拟锁屏：AX 看不到任何窗口，但窗口都还在
     var locked = false
     var omitHidden = false
     func windows() -> [WindowInfo] {
         guard !locked else { return [] }
-        return omitHidden ? wins.filter { !hiddenBundles.contains($0.bundleID) } : wins
+        return wins.filter { !delayedAX.contains($0.pid) && (!omitHidden || !isHidden($0)) }
     }
     func exists(_ id: UInt32) -> Bool { wins.contains { $0.id == id } }
     var canObserve: Bool { !locked }
     func profile() -> DisplayProfile { prof }
     func focus(_ id: UInt32) -> Bool { log.append("focus \(id)"); return wins.contains { $0.id == id } }
     func setFrame(_ id: UInt32, _ f: CGRect) -> Bool {
-        guard let i = wins.firstIndex(where: { $0.id == id }) else { return false }
+        guard !failFrame.contains(id), let i = wins.firstIndex(where: { $0.id == id }) else { return false }
         var f = f
         if let m = minWidth[id], f.width < m { f.size.width = m }
         if let mh = minHeight[id], f.height < mh { f.size.height = mh }
@@ -51,15 +60,16 @@ final class FakeWindows: WindowActions {
         wins[i].isMinimized = m
         return true
     }
-    func hideApp(bundleID: String) -> Bool {
-        guard !bundleID.isEmpty, !hiddenBundles.contains(bundleID) else { return false }
-        hiddenBundles.insert(bundleID)
-        log.append("hideApp \(bundleID)")
-        return true
+    func hideApp(pid: Int32, bundleID: String) -> AppInstance? {
+        let app = AppInstance(pid: pid, bundleID: bundleID, launchedAt: launchedAt[pid])
+        guard !bundleID.isEmpty, !failHide.contains(pid), hidden.insert(app).inserted else { return nil }
+        log.append("hide \(pid)")
+        return app
     }
-    func unhideApp(bundleID: String) -> Bool {
-        guard hiddenBundles.remove(bundleID) != nil else { return false }
-        log.append("unhideApp \(bundleID)")
+    func hiddenInstances(bundleID: String) -> Set<AppInstance> { hidden.filter { $0.bundleID == bundleID } }
+    func unhideApp(_ app: AppInstance) -> Bool {
+        guard !failUnhide.contains(app.pid), hidden.remove(app) != nil else { return false }
+        log.append("unhide \(app.pid)")
         return true
     }
     func isAppHidden(bundleID: String) -> Bool { hiddenBundles.contains(bundleID) }
@@ -901,8 +911,8 @@ do {
     if let a = d.slots[0] { st9.stackOnto(w(a), display: "DELL", slot: 1) }
     check(moved.isEmpty, "同一块屏里叠：不算拖走")
     // 故意留着空格子的版式：拖走一个不收紧
-    st9.applySlots([("LAPTOP", StageSpec(.triple), [41, nil, 21])])
-    st9.applySlots([("DELL", StageSpec(.focus), [11])])
+    // 41、21 仍在外接屏上。重置这两块屏时明确让两屏一起参与。
+    st9.applySlots([("LAPTOP", StageSpec(.triple), [41, nil, 21]), ("DELL", StageSpec(.focus), [11])])
     if let pl = st9.planInsert(41, display: "DELL", at: st9.slotFrames("DELL")[0].center) {
         st9.insert(w(41), plan: pl)
         check(st9.stages["LAPTOP"]?.spec.layout == .triple, "原来就有空格子的版式：拖走一个不动版式")
@@ -1021,7 +1031,7 @@ do {
     st.freeFloatUnassigned = true
     check(st.focusChanged(41) == .ignored && st.stages["LAPTOP"]?.slots == [21], "freeFloatUnassigned=true 时切到未归类窗口不抢当前工作区")
     st.freeFloatUnassigned = false
-    f.hiddenBundles.remove("com.googlecode.iterm2")
+    f.hidden = f.hidden.filter { $0.bundleID != "com.googlecode.iterm2" }
     st.reconcile()
     check(!f.hiddenBundles.contains("com.googlecode.iterm2"), "reconcile 不会把用户临时打开的 App 重新扫走")
     // 3. 尊重手拖（autoSnapBack = false）：轻轻挪偏不自动弹回；点归位才对齐
@@ -1124,7 +1134,8 @@ do {
     check(scBack.backdrop == .grid, "单场景专属背景风格读写一致")
 
     // 10. hybridFocus 切换场景时，被替换下来的旧 App 必须在切换后被原生隐藏，不与新场景叠罗汉
-    let hfW = sampleWindows(both)
+    // 这里专测旧 App 应隐藏，移除未托管屏仍需可见的同包第二窗（该反例在 Batch 2 单测）。
+    let hfW = sampleWindows(both).filter { $0.id != 12 }
     let hfFake = FakeWindows(hfW, both)
     let hfStage = StageManager(actions: hfFake, stash: StashManager(actions: hfFake, store: Store(dir: tmp.appendingPathComponent("v1-hf-switch"))))
     hfStage.hideStrategy = .hybridFocus; hfStage.verifyDelay = 0
@@ -1307,6 +1318,273 @@ do {
     f.wins.removeAll { $0.id == 12 || $0.id == 21 }
     st.reconcile()
     check(st.stages[u]?.windows.isEmpty == true, "隐藏后已关闭的旧窗口不补回")
+}
+
+// MARK: - Batch 2：单屏隔离、临时独享、异步唤醒、原生隐藏
+
+func batchStage(_ f: FakeWindows, _ name: String, strategy: HideStrategy = .raiseOnly) -> StageManager {
+    let stage = StageManager(actions: f, stash: StashManager(actions: f, store: Store(dir: tmp.appendingPathComponent(name))))
+    stage.verifyDelay = 0; stage.promoteDelay = 0; stage.settleDelay = 0
+    stage.hideStrategy = strategy
+    return stage
+}
+
+do {
+    let topFrame = CGRect(x: 0, y: -1080, width: 1920, height: 1080)
+    let upper = DisplayInfo(id: 2, uuid: "UP", name: "上屏", frame: topFrame, visible: topFrame, isMain: false, isBuiltin: false)
+    let p = DisplayProfile(displays: [laptop, upper]), u = laptop.uuid, v = upper.uuid
+    let f = FakeWindows([
+        win(1, "上屏", "upper", "", topFrame, p), win(2, "下屏", "old", "", laptop.visible, p),
+        win(3, "微信", "wx", "主窗", laptop.visible, p),
+        win(4, "微信", "wx", "上屏小窗", CGRect(x: 50, y: -500, width: 200, height: 100), p),
+        win(5, "微信", "wx", "下屏小窗", CGRect(x: 50, y: 500, width: 200, height: 100), p),
+        win(6, "上屏", "upper", "栈底", topFrame, p)
+    ], p)
+    f.spaces = [u: 1, v: 7]
+    let st = batchStage(f, "isolated-displays")
+    st.verifyDelay = 0.35
+    st.applySlots([(v, StageSpec(.full), [1], [1: [6]]), (u, StageSpec(.focus), [2], [:])], switchingScene: true)
+    let upperStage = st.stages[v], gen = st.layoutGeneration[v]
+    f.spaces[v] = 8
+    f.wins[0].frame.origin.x += 120
+    let untouched = f.wins[0].frame
+    f.log.removeAll()
+    let applied = st.applySlots([(u, StageSpec(.full), [3], [:])], switchingScene: true)
+    check(applied == [u] && st.awayDisplays() == [v] && st.stages[v] == upperStage && st.layoutGeneration[v] == gen,
+          "P1-4 下屏切换不重新认领上屏 Space，也不重排上屏")
+    check(!f.log.contains("focus 4") && f.log.contains("focus 5") && f.log.last == "focus 3",
+          "P1-4 只提本次切换屏上的附属窗，最后聚焦目标主窗")
+    check(st.applySlots([(v, StageSpec(.full), [2], [:])], switchingScene: true).isEmpty && st.stages[v] == upperStage,
+          "P1-4 离场屏即使出现在请求里也不接管")
+    st.displaysChanged()
+    RunLoop.main.run(until: Date().addingTimeInterval(0.45))
+    check(f.wins[0].frame == untouched && !f.log.contains { $0.hasPrefix("frame 1 ") || $0.hasPrefix("frame 6 ") || $0 == "focus 1" },
+          "P1-4 上屏离场后旧校验与插拔处理均不动它")
+    f.spaces[v] = 7
+    f.log.removeAll()
+    check(st.applySlots([(u, StageSpec(.full), [6], [:])], switchingScene: true).isEmpty && f.log.isEmpty,
+          "P1-4 非参与屏即使在场也不借走栈底")
+    st.applySlots([(u, StageSpec(.focus), [3], [:])], switchingScene: true)
+    check(st.stages[v] == upperStage && st.layoutGeneration[v] == gen && !f.log.contains("focus 4"),
+          "P1-4 上屏回来后，下屏独立切换仍不拉上屏小窗")
+}
+
+do {
+    let f = FakeWindows(sampleWindows(both), both)
+    let st = batchStage(f, "temp-sessions")
+    let u = laptop.uuid, v = external.uuid
+    let temp = f.wins.first { $0.id == 41 }!
+    st.applySlots([(u, StageSpec(.full), [31], [:]), (v, StageSpec(.focus), [21], [:])], switchingScene: true)
+    st.clearAll(display: u)
+    check(st.restorableTemp(on: u, live: f.windows()) == nil, "P1-5 无会话的普通空槽绝不回退")
+    check(st.beginTempSolo(temp, on: u, previousSceneID: "消息") && st.tempSoloSessions[u]?.windowID == 41, "P1-5 只在独享成功时登记窗口与原场景")
+    st.letGo(41)
+    check(st.restorableTemp(on: u, live: f.windows()) == nil, "P1-5 临时窗口还开着，空槽不触发回退")
+    f.delayedAX.insert(temp.pid)
+    check(st.restorableTemp(on: u, live: f.windows()) == nil, "P1-5 AX 漏报但 CG 仍在，不能当作已关")
+    f.wins.removeAll { $0.id == 41 }
+    f.locked = true
+    check(st.restorableTemp(on: u, live: []) == nil, "P1-5 锁屏时不判定关闭")
+    f.locked = false
+    check(st.restorableTemp(on: u, live: f.windows())?.prevSceneID == "消息", "P1-5 确认关闭后才允许回退")
+    check(!st.canRestore([11], on: u, live: f.windows()) && !st.canRestore([21, 31], on: u, live: f.windows())
+          && st.canRestore([31], on: u, live: f.windows()), "P1-5 跳过整张含别屏窗口的回退候选，也保护不在舞台格子里的外屏窗口")
+    f.log.removeAll()
+    check(st.occupiedOutside([u]) == [21] && st.applySlots([(u, StageSpec(.focus), [21], [:])], switchingScene: true).isEmpty
+          && st.stages[v]?.windows == [21] && st.tempSoloSessions[u] != nil && f.log.isEmpty,
+          "P1-5 原场景要用外屏微信时拒绝回退，保留会话")
+    f.failFrame.insert(31)
+    check(st.applySlots([(u, StageSpec(.full), [31], [:])], switchingScene: true).isEmpty
+          && st.tempSoloSessions[u] != nil && st.stages[u]?.windows.isEmpty == true, "P1-5/P2-2 AX 写入失败保留原会话与空槽")
+    f.failFrame.removeAll()
+    check(st.applySlots([(u, StageSpec(.full), [31], [:])], switchingScene: true) == [u] && st.tempSoloSessions[u] == nil,
+          "P1-5 实际回退后清除会话")
+    st.beginTempSolo(ws[4], on: u, previousSceneID: "A")
+    _ = f.setMinimized(31, true)
+    st.reconcile()
+    check(st.restorableTemp(on: u, live: f.windows())?.windowID == 31, "P1-5 最小化允许回退")
+    st.cancelSelection(on: u)
+    check(st.restorableTemp(on: u, live: f.windows()) == nil, "P1-5 用户改选取消临时回退")
+    st.beginTempSolo(ws[4], on: u, previousSceneID: "B")
+    f.omitHidden = true
+    f.hidden.insert(AppInstance(pid: 31, bundleID: ws[4].bundleID))
+    st.reconcile()
+    check(st.restorableTemp(on: u, live: f.windows())?.prevSceneID == "B", "P1-5 确认隐藏即使 AX=0 也允许回退")
+    st.exit()
+    check(st.tempSoloSessions.isEmpty, "P1-5 退出舞台清空临时会话")
+}
+
+do {
+    let f = FakeWindows(sampleWindows(both), both)
+    let st = batchStage(f, "pending-wake")
+    let wx = ws[3], u = laptop.uuid, v = external.uuid
+    let app = AppInstance(pid: wx.pid, bundleID: wx.bundleID)
+    let member = WorkContext.Member(bundleID: wx.bundleID, title: "微信", lastWindowID: wx.id, matchAppOnly: true)
+    f.spaces = [u: 1, v: 7]
+    f.hidden.insert(app); f.omitHidden = true; f.delayedAX = [wx.pid]
+    check(st.wakeHiddenMembers("消息", on: u, members: [member], ids: [nil], live: f.windows()) && !st.isActive
+          && f.log == ["unhide 21"], "P1-6 未开舞台时按屏等待 AX=0 的微信，先解隐藏")
+    let task = st.pendingScenes[u]!
+    let early = st.pendingSnapshot()!
+    check(task.expected[0] == [app] && !st.pendingReady(task, on: u, ids: [nil], live: early)
+          && st.stages.isEmpty, "P1-6 首次补位时窗口仍未到，不提交目标")
+    f.delayedAX.removeAll()
+    let fresh = st.pendingSnapshot()!
+    let ids = ContextResolver.resolveAll([[member]], in: fresh).windows[0]
+    check(f.refreshedBundles.contains(wx.bundleID) && ids == [21] && st.pendingReady(task, on: u, ids: ids, live: fresh),
+          "P1-6 迟到窗口绕过缓存刷新后可重新解析补位")
+    f.spaces[u] = 2
+    check(!st.pendingReady(task, on: u, ids: ids, live: fresh), "P1-6 尚未开舞台时也要核对唤醒请求发起时的 Space")
+    f.spaces[u] = 1
+    f.failFrame.insert(wx.id)
+    check(st.applySlots([(u, StageSpec(.focus), ids, [:])], switchingScene: true).isEmpty
+          && st.pendingScenes[u]?.token == task.token && !st.isActive, "P1-6 写入失败不提前进入舞台或清除等待")
+    f.failFrame.removeAll()
+    check(st.applySlots([(u, StageSpec(.focus), ids, [:])], switchingScene: true) == [u]
+          && st.stages[u]?.windows == [21] && st.pendingScenes.isEmpty && st.isActive, "P1-6 写入成功后才进入舞台")
+    st.applySlots([(u, StageSpec(.full), [41], [:])], switchingScene: true)
+    let mixed = [ContextResolver.member(ws[4]), member]
+    f.hidden.insert(app); f.delayedAX.insert(wx.pid)
+    check(st.wakeHiddenMembers("混合", on: u, members: mixed, ids: [31, nil], live: f.windows()), "P1-6 混合场景仍会唤醒隐藏成员")
+    let old = st.pendingScenes[u]!
+    check(!st.pendingReady(old, on: u, ids: [31, nil], live: f.windows()) && st.stages[u]?.windows == [41],
+          "P1-6 混合场景不能拿已有的另一格冒充迟到成员")
+    f.delayedAX.removeAll()
+    check(st.pendingReady(old, on: u, ids: [31, 21], live: f.windows()), "P1-6 混合场景被隐藏的成员实际到达后可提交")
+    st.waitForScene("另一块屏", on: v, members: [ContextResolver.member(ws[0])], switching: true)
+    st.applySlots([(u, StageSpec(.full), [13], [:])], switchingScene: true)
+    f.delayedAX.removeAll()
+    check(!st.pendingReady(old, on: u, ids: [31, 21], live: f.windows()) && st.stages[u]?.windows == [13]
+          && st.pendingScenes[v]?.sceneID == "另一块屏", "P1-6 改选使旧回调失效，另一屏等待不受影响")
+    check(st.pendingSnapshot(now: Date().addingTimeInterval(60)) == nil && st.pendingScenes.isEmpty, "P1-6 超时取消等待，不会迟到后跳回")
+}
+
+do {
+    let u = laptop.uuid, v = external.uuid, wx = ws[3]
+    var peer = wx
+    peer.id = 22; peer.frame = external.visible; peer.displayUUID = v
+    let f = FakeWindows([ws[4], wx, peer, ws[0]], both)
+    let st = batchStage(f, "hide-boundaries", strategy: .hybridFocus)
+    f.spaces = [u: 1, v: 7]
+    st.applySlots([(u, StageSpec(.full), [31], [:])], switchingScene: true)
+    check(!f.log.contains("hide 21") && f.hidden.isEmpty, "P1-8 同进程在未接管屏仍有可见窗口，禁止原生隐藏")
+    st.applySlots([(u, StageSpec(.full), [21], [:]), (v, StageSpec(.full), [11], [:])], switchingScene: true)
+    f.spaces[v] = 8
+    st.applySlots([(u, StageSpec(.full), [31], [:])], switchingScene: true)
+    check(!f.log.contains("hide 21") && !f.isHidden(wx), "P1-8 被换下的旧 App 在离场屏有窗口时也不能隐藏")
+    st.present(wx, on: u)
+    st.clear(display: u, slot: 0)
+    check(!f.isHidden(wx), "P1-8 单格移除也遵守跨屏保护")
+}
+
+do {
+    let u = laptop.uuid, wx = ws[3]
+    var manual = wx
+    manual.id = 22; manual.pid = 22
+    let own = AppInstance(pid: wx.pid, bundleID: wx.bundleID)
+    let other = AppInstance(pid: manual.pid, bundleID: manual.bundleID)
+    let f = FakeWindows([wx, manual, ws[4], ws[5]], solo)
+    f.hidden = [other]; f.failHide.insert(41)
+    let st = batchStage(f, "hide-ownership", strategy: .hybridFocus)
+    func hideBackground() { st.applySlots([(u, StageSpec(.full), [31], [:])], switchingScene: true) }
+    hideBackground()
+    check(st.hiddenInstances == [own] && f.hidden == [own, other], "P1-8 仅认领实际成功隐藏的 PID，不认领同包手动隐藏或失败实例")
+    st.hideStrategy = .raiseOnly
+    check(f.hidden == [other] && st.hiddenInstances.isEmpty && f.log.filter { $0 == "unhide 21" }.count == 1,
+          "P1-8 切换 raiseOnly 只归还本会话隐藏的实例")
+    st.hideStrategy = .hybridFocus
+    hideBackground()
+    st.hideStrategy = .offscreenPark
+    check(f.hidden == [other] && f.log.filter { $0 == "unhide 21" }.count == 2, "P1-8 切换 offscreenPark 归还原生隐藏")
+    st.hideStrategy = .hybridFocus
+    hideBackground()
+    f.failUnhide.insert(21)
+    st.restoreHiddenApps()
+    check(st.hiddenInstances == [own], "P1-8 解隐藏失败保留记录供退出重试")
+    f.failUnhide.removeAll()
+    st.exit(); st.restoreHiddenApps(); st.exit()
+    check(st.hiddenInstances.isEmpty && f.hidden == [other] && !f.log.contains("unhide 22")
+          && f.log.filter { $0 == "unhide 21" }.count == 3, "P1-8 退出和正常终止幂等归还，不唤醒同包其他 PID")
+    hideBackground()
+    let recycled = AppInstance(pid: 21, bundleID: wx.bundleID, launchedAt: Date())
+    f.hidden = [other, recycled]
+    st.restoreHiddenApps()
+    check(st.hiddenInstances.isEmpty && f.hidden.contains(recycled), "P1-8 同 PID 被复用后不误唤醒新进程")
+    f.hidden = [other]
+    hideBackground()
+    f.hidden.remove(own)
+    st.didUnhide(pid: 21)
+    f.hidden.insert(own)
+    st.exit()
+    check(f.hidden == [other, own], "P1-8 用户解隐藏后重新手动隐藏同一实例，退出时保持用户选择")
+}
+
+do {
+    let chrome = ws[0].bundleID
+    var rule = WorkContext.Member(bundleID: chrome, title: ws[2].title, lastWindowID: 13, titleKeyword: "  财报 ")
+    let gmail = [ws[2]]
+    check(ContextResolver.resolve([rule], in: ws).map(\.id) == [12] && ContextResolver.resolveAll([[rule]], in: ws).windows[0] == [12],
+          "P1-10 关键词优先于仍然存活的旧 ID，单组和多组一致")
+    let none = ContextResolver.resolveAll([[rule]], in: gmail)
+    check(ContextResolver.resolve([rule], in: gmail).isEmpty && none.windows[0] == [nil] && none.strong[0] == [false],
+          "P1-10 只有 Gmail 不命中财报，编号、相似标题、单窗弱配均不能覆盖显式规则")
+    rule.matchAppOnly = true
+    check(ContextResolver.resolve([rule], in: gmail).isEmpty && !rule.appOnly, "P1-10 旧数据两条规则同时存在时以关键词为准")
+    var appOnly = rule
+    appOnly.setRule(keyword: "财报", appOnly: true)
+    check(appOnly.keyword == nil && appOnly.appOnly && ContextResolver.resolve([appOnly], in: ws).first?.id == 11
+          && ContextResolver.resolveAll([[appOnly]], in: ws).windows[0] == [11], "P1-10 仅 App 清空关键词且优先于旧 ID")
+    let original = [appOnly, rule]
+    let a = ContextResolver.resolveAll([original], in: [ws[1], ws[0], ws[2]])
+    check(a.windows[0] == [11, 12] && a.strong[0] == [true, true], "P1-10 关键词先认领再分配仅 App 成员，同组不重复")
+    let moved = [ws[1], ws[0]].map { ContextResolver.preservingRule(ContextResolver.member($0), from: original,
+                                                                   assignment: (a.windows[0], a.strong[0])) }
+    check(moved[0].keyword == "财报" && !moved[0].appOnly && moved[1].appOnly && moved[1].keyword == nil,
+          "P1-10 手动更新、格子换位和栈重排时原规则跟随成员")
+}
+
+do {
+    let f = FakeWindows(sampleWindows(both), both)
+    let st = batchStage(f, "snap-delayed")
+    st.verifyDelay = 0.35
+    st.autoSnapBack = true
+    let u = laptop.uuid
+    for zone: SnapZone in [.topRight, .rightThird, .bottomRight] {
+        st.applySlots([(u, StageSpec(.split), [31, 21], [:])], switchingScene: true)
+        let generation = st.layoutGeneration, slots = st.stages[u]
+        let target = SnapZones.frame(for: zone, in: laptop.visible, gap: st.gap)
+        check(!st.snap(ws[4], to: zone, on: laptop) && st.layoutGeneration[u] != generation[u],
+              "P1-11 \(zone.title) 提交立即淘汰旧布局校验")
+        f.log.removeAll()
+        st.relayout(ifUnchanged: generation)
+        // 模拟异步 AX 尚未稳定，中心已经跨到另一格。紧随其后的 settle 不能解释为交换。
+        let i = f.wins.firstIndex { $0.id == 31 }!
+        f.wins[i].frame.origin.x -= 12
+        check(!st.settle(released: true, now: Date().addingTimeInterval(5)) && st.stages[u] == slots,
+              "P1-11 \(zone.title) 松手后 settle 不二次换位")
+        f.wins[i].frame = target
+        RunLoop.main.run(until: Date().addingTimeInterval(0.45))
+        check(f.wins[i].frame == target && !f.log.contains(where: { $0.hasPrefix("frame 31 ") }) && st.stages[u] == slots,
+              "P1-11 \(zone.title) 不被 0.35 秒旧校验或过期屏幕回调拉回")
+    }
+    st.applySlots([(u, StageSpec(.split), [31, 21], [:]), (external.uuid, StageSpec(.full), [11], [:])], switchingScene: true)
+    let before = st.layoutGeneration
+    let custom = CGRect(x: 2300, y: 80, width: 940, height: 635)
+    check(st.placeGeometry(ws[4], frame: custom, on: external.uuid) && st.layoutGeneration[u] != before[u]
+          && st.layoutGeneration[external.uuid] != before[external.uuid], "P1-11 自定义跨屏落点同时淘汰来源屏与目标屏的旧校验")
+    RunLoop.main.run(until: Date().addingTimeInterval(0.45))
+    check(!st.settle(released: true) && f.frames(of: [31])[31] == custom && st.stages[u]?.slots == [31, 21],
+          "P1-11 跨屏临时几何不触发二次插入")
+    f.prof = solo
+    f.log.removeAll()
+    check(!st.snap(ws[4], to: .topRight, on: external) && f.log.isEmpty, "P1-11 松手时目标屏断开直接取消，不回落主屏")
+}
+
+do {
+    let inventory = AXWindowInventory(active: [21, 31], refreshed: [21], windows: [21: ws[3]])
+    check(inventory.keeps(21, pid: 21) && !inventory.keeps(22, pid: 21), "P2-2 成功重读仅保留当前 PID 仍活跃的句柄")
+    check(inventory.keeps(32, pid: 31) && !inventory.keeps(21, pid: 31), "P2-2 AX 超时保留旧句柄，但不保留已易主的窗口号")
+    check(!inventory.keeps(41, pid: 41), "P2-2 进程已退出则删除该 PID 的所有缓存")
 }
 
 print("\n离线测试：\(passes) 通过，\(failures) 失败")

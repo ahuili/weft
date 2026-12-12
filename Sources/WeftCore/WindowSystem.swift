@@ -10,17 +10,29 @@ import CoreGraphics
 @_silgen_name("_AXUIElementGetWindow")
 private func _AXUIElementGetWindow(_ element: AXUIElement, _ id: UnsafeMutablePointer<CGWindowID>) -> AXError
 
+/// PID 可复用，归还原生隐藏时还要核对 App 和进程启动时间。
+public struct AppInstance: Hashable {
+    public let pid: Int32
+    public let bundleID: String
+    public let launchedAt: Date?
+
+    public init(pid: Int32, bundleID: String, launchedAt: Date? = nil) {
+        self.pid = pid; self.bundleID = bundleID; self.launchedAt = launchedAt
+    }
+}
+
 /// 窗口操作的抽象。真实实现走 AX；测试 / AI 演练用假实现。
 public protocol WindowActions: AnyObject {
     func windows() -> [WindowInfo]
+    func windows(refreshing bundles: Set<String>) -> [WindowInfo]
     func profile() -> DisplayProfile
     @discardableResult func focus(_ id: UInt32) -> Bool
     @discardableResult func setFrame(_ id: UInt32, _ frame: CGRect) -> Bool
     @discardableResult func setMinimized(_ id: UInt32, _ minimized: Bool) -> Bool
-    /// 原生隐藏整个 App（等同 ⌘H）：零角落阴影、附属窗口随主窗一起隐/回
-    @discardableResult func hideApp(bundleID: String) -> Bool
-    /// 取消原生隐藏
-    @discardableResult func unhideApp(bundleID: String) -> Bool
+    /// 只返回本次调用确实隐藏的实例。原来就隐藏的进程不属于舞台。
+    func hideApp(pid: Int32, bundleID: String) -> AppInstance?
+    func hiddenInstances(bundleID: String) -> Set<AppInstance>
+    @discardableResult func unhideApp(_ instance: AppInstance) -> Bool
     /// App 当前是否处于原生隐藏状态
     func isAppHidden(bundleID: String) -> Bool
     /// 窗口是否还存在（关掉才算不存在；锁屏、切桌面时看不到不算）
@@ -34,11 +46,13 @@ public protocol WindowActions: AnyObject {
 }
 
 public extension WindowActions {
+    func windows(refreshing bundles: Set<String>) -> [WindowInfo] { windows() }
     func displaySpaces() -> [String: Int] { [:] }
     func exists(_ id: UInt32) -> Bool { windows().contains { $0.id == id } }
     var canObserve: Bool { true }
-    @discardableResult func hideApp(bundleID: String) -> Bool { false }
-    @discardableResult func unhideApp(bundleID: String) -> Bool { false }
+    func isHidden(_ w: WindowInfo) -> Bool {
+        hiddenInstances(bundleID: w.bundleID).contains { $0.pid == w.pid }
+    }
     func isAppHidden(bundleID: String) -> Bool { false }
     func frames(of ids: [UInt32]) -> [UInt32: CGRect] {
         let set = Set(ids)
@@ -60,11 +74,43 @@ public enum Permissions {
     public static func requestScreenCapture() { _ = CGRequestScreenCaptureAccess() }
 }
 
+/// 一次 AX 枚举的有效范围。失败/未重读的 PID 保留旧句柄，已退出或窗口号易主时立即淘汰。
+package struct AXWindowInventory {
+    let active: Set<Int32>
+    let refreshed: Set<Int32>
+    let windows: [UInt32: WindowInfo]
+
+    package init(active: Set<Int32>, refreshed: Set<Int32>, windows: [UInt32: WindowInfo]) {
+        self.active = active; self.refreshed = refreshed; self.windows = windows
+    }
+
+    package func keeps(_ id: UInt32, pid: Int32) -> Bool {
+        guard active.contains(pid) else { return false }
+        if let w = windows[id] { return w.pid == pid }
+        return !refreshed.contains(pid)
+    }
+}
+
 public final class SystemWindows: WindowActions {
-    public init() {}
+    private var terminationObserver: NSObjectProtocol?
+
+    public init() {
+        terminationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+                guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+                self?.forgetProcess(app.processIdentifier)
+            }
+    }
+
+    deinit {
+        if let terminationObserver { NSWorkspace.shared.notificationCenter.removeObserver(terminationObserver) }
+        for observer in observers.values {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
+        }
+    }
 
     /// 缓存 id → AX 元素，供后续操作使用
-    private var axCache: [UInt32: AXUIElement] = [:]
+    private var axCache: [UInt32: (pid: pid_t, element: AXUIElement)] = [:]
     private let ignoredBundles: Set<String> = [
         "com.apple.dock", "com.apple.WindowManager", "com.apple.controlcenter",
         "com.apple.notificationcenterui", "com.apple.Spotlight",
@@ -133,7 +179,7 @@ public final class SystemWindows: WindowActions {
     private var policyAt = Date.distantPast
     private var dirty = Set<pid_t>()
     private var observers: [pid_t: AXObserver] = [:]
-    private var watched = Set<UInt32>()
+    private var watched: [UInt32: pid_t] = [:]
     private var last: [UInt32: WindowInfo] = [:]
     /// 没收到通知也会定期重读一次（有的 App 不发通知），每轮最多重读几个，摊开开销
     public var staleAfter: TimeInterval = 20
@@ -142,6 +188,18 @@ public final class SystemWindows: WindowActions {
 
     func markDirty(_ pid: pid_t) {
         lock.lock(); dirty.insert(pid); lock.unlock()
+    }
+
+    private func forgetProcess(_ pid: pid_t) {
+        lock.lock(); defer { lock.unlock() }
+        appEntries[pid] = nil; appReadAt[pid] = nil; policyCache[pid] = nil
+        dirty.remove(pid)
+        axCache = axCache.filter { $0.value.pid != pid }
+        watched = watched.filter { $0.value != pid }
+        last = last.filter { $0.value.pid != pid }
+        if let o = observers.removeValue(forKey: pid) {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(o), .defaultMode)
+        }
     }
 
     private static let appNotes = [kAXWindowCreatedNotification, kAXFocusedWindowChangedNotification]
@@ -182,7 +240,10 @@ public final class SystemWindows: WindowActions {
     public var onFocusChange: () -> Void = {}
     private func onFocusNote() { DispatchQueue.main.async { [weak self] in self?.onFocusChange() } }
 
-    public func windows() -> [WindowInfo] {
+    public func windows() -> [WindowInfo] { windows(refreshing: []) }
+
+    /// Qt 等程序解隐藏时可能连续几轮报告零个窗口，按需绕过 20 秒缓存。
+    public func windows(refreshing bundles: Set<String>) -> [WindowInfo] {
         lock.lock(); defer { lock.unlock() }
         let prof = profile()
         // 1) CG：所有桌面的普通窗口（layer 0），按 z 序从前到后
@@ -212,7 +273,10 @@ public final class SystemWindows: WindowActions {
         // activationPolicy 每问一次都要跨进程问 LaunchServices（一百多个进程就是一百多次）：按进程缓存，10 秒刷新一次
         let now0 = Date()
         if now0.timeIntervalSince(policyAt) > 10 { policyCache.removeAll(); policyAt = now0 }
-        let apps = NSWorkspace.shared.runningApplications.filter { a in
+        let running = NSWorkspace.shared.runningApplications
+        let runningPIDs = Set(running.map(\.processIdentifier))
+        policyCache = policyCache.filter { runningPIDs.contains($0.key) }
+        let apps = running.filter { a in
             let pid = a.processIdentifier
             guard pid != me, !isIgnoredApp(a) else { return false }
             let pol = policyCache[pid] ?? { let p = a.activationPolicy; policyCache[pid] = p; return p }()
@@ -220,14 +284,13 @@ public final class SystemWindows: WindowActions {
         }
         let appByPID = Dictionary(apps.map { ($0.processIdentifier, $0) }, uniquingKeysWith: { a, _ in a })
         // 退出了的 App：丢掉缓存
-        for pid in Array(appEntries.keys) where appByPID[pid] == nil {
-            for e in appEntries[pid] ?? [] { axCache[e.id] = nil; watched.remove(e.id) }
-            appEntries[pid] = nil; appReadAt[pid] = nil
-            if let o = observers.removeValue(forKey: pid) {
-                CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(o), .defaultMode)
-            }
+        let active = Set(appByPID.keys)
+        dirty.formIntersection(active)
+        for pid in Set(appReadAt.keys).union(observers.keys).union(appEntries.keys).subtracting(active) {
+            forgetProcess(pid)
         }
 
+        var refreshed = Set<pid_t>()
         if Permissions.accessibility {
             // 有 AX 通知但不知道是哪个 App：看 CG 里窗口集合变了的 App（新建 / 关闭）+ 标题变了的
             if anyChange {
@@ -254,30 +317,36 @@ public final class SystemWindows: WindowActions {
             var staleBudget = 2
             for app in apps {
                 let pid = app.processIdentifier
-                var need = appEntries[pid] == nil || dirty.contains(pid)
+                let force = bundles.contains(app.bundleIdentifier ?? "")
+                var need = force || appEntries[pid] == nil || dirty.contains(pid)
                 if !need, let t = appReadAt[pid], now.timeIntervalSince(t) > staleAfter, staleBudget > 0 { need = true; staleBudget -= 1 }
                 if need {
                     // 读失败（App 卡住、锁屏）：保留上一次的结果，不当成「窗口都关了」
-                    if let fresh = readApp(pid) { appEntries[pid] = fresh }
+                    if let fresh = readApp(pid) { appEntries[pid] = fresh; refreshed.insert(pid) }
                     appReadAt[pid] = now
                     dirty.remove(pid)
                 }
                 for e in appEntries[pid] ?? [] {
                     // 位置、尺寸用 CG 的（实时、便宜）；CG 没有的（极少）用读 AX 时记下的
+                    guard cgByID[e.id].map({ $0.pid == pid }) ?? true else { continue }
                     let frame = cgByID[e.id]?.bounds ?? e.axFrame
                     guard frame.width >= 60, frame.height >= 40 else { continue }
-                    axCache[e.id] = e.element
+                    axCache[e.id] = (pid, e.element)
                     var w = WindowInfo(
                         id: e.id, pid: pid, bundleID: app.bundleIdentifier ?? "",
                         appName: app.localizedName ?? "", title: e.title, frame: frame,
                         displayUUID: prof.display(containing: frame.center)?.uuid,
-                        isMinimized: e.minimized, axAvailable: true,
+                        isMinimized: e.minimized, axAvailable: !force || refreshed.contains(pid),
                         zIndex: cgByID[e.id]?.z ?? 10_000)
                     if e.fixed { w.fixedSize = true }
                     result[e.id] = w
                 }
             }
         }
+        // 也覆盖 focusedWindow 临时写入、从没进入过 appEntries 的句柄。仅 CG 可见不算 AX 重读成功。
+        let inventory = AXWindowInventory(active: active, refreshed: refreshed, windows: result)
+        axCache = axCache.filter { inventory.keeps($0.key, pid: $0.value.pid) }
+        watched = watched.filter { inventory.keeps($0.key, pid: $0.value) }
 
         // 3) 只有 CG 能看到的窗口（通常在其他桌面）
         let current = SystemWindows.currentSpaces()
@@ -302,6 +371,7 @@ public final class SystemWindows: WindowActions {
 
     /// 调试：直接问一个 App 的窗口，带错误码
     public func debugRead(_ pid: pid_t) -> String {
+        lock.lock(); defer { lock.unlock() }
         let axApp = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(axApp, 1.0)
         var raw: CFTypeRef?
@@ -325,7 +395,7 @@ public final class SystemWindows: WindowActions {
         var raw: CFTypeRef?
         let err = AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &raw)
         // 没有窗口的 App 会返回空数组或 noValue；超时 / 无法通信才算「读失败」
-        if err == .cannotComplete || err == .apiDisabled || err == .notImplemented { return nil }
+        guard canObserve, err == .success || err == .noValue else { return nil }
         guard err == .success, let axWins = raw as? [AXUIElement] else {
             if NSRunningApplication(processIdentifier: pid)?.isHidden == true, let old = appEntries[pid], !old.isEmpty { return nil }
             return []
@@ -337,7 +407,6 @@ public final class SystemWindows: WindowActions {
             return nil
         }
         // 锁屏 / 屏保时 AX 会回一堆「没有窗口号」的假窗口：当成读失败，保留上一次的结果
-        if !axWins.isEmpty && !canObserve { return nil }
         var out: [AXEntry] = []
         var zero = 0
         for w in axWins {
@@ -351,10 +420,10 @@ public final class SystemWindows: WindowActions {
             out.append(AXEntry(id: wid, element: w, title: w.attr(kAXTitleAttribute) ?? "",
                                minimized: w.attr(kAXMinimizedAttribute) ?? false, fixed: !settable.boolValue,
                                axFrame: w.frame ?? .zero))
-            if let obs, !watched.contains(wid) {
+            if let obs, watched[wid] != pid {
                 let ref = Unmanaged.passUnretained(self).toOpaque()
                 for n in Self.windowNotes { AXObserverAddNotification(obs, w, n as CFString, ref) }
-                watched.insert(wid)
+                watched[wid] = pid
             }
         }
         // 有窗口但一个窗口号都拿不到 = 读坏了（锁屏、App 卡住），别当成「没有窗口」缓存起来
@@ -440,7 +509,10 @@ public final class SystemWindows: WindowActions {
               let w: AXUIElement = app.attr(kAXFocusedWindowAttribute) else { return nil }
         var wid: CGWindowID = 0
         guard _AXUIElementGetWindow(w, &wid) == .success, wid != 0 else { return nil }
-        lock.lock(); axCache[wid] = w; lock.unlock()
+        var pid: pid_t = 0
+        if AXUIElementGetPid(w, &pid) == .success {
+            lock.lock(); axCache[wid] = (pid, w); lock.unlock()
+        }
         return wid
     }
 
@@ -454,7 +526,7 @@ public final class SystemWindows: WindowActions {
         guard let w: AXUIElement = axApp.attr(kAXFocusedWindowAttribute) else { return nil }
         var wid: CGWindowID = 0
         guard _AXUIElementGetWindow(w, &wid) == .success, wid != 0 else { return nil }
-        lock.lock(); axCache[wid] = w; lock.unlock()
+        lock.lock(); axCache[wid] = (app.processIdentifier, w); lock.unlock()
         return WindowInfo(id: wid, pid: app.processIdentifier, bundleID: app.bundleIdentifier ?? "",
                           appName: app.localizedName ?? "", title: w.attr(kAXTitleAttribute) ?? "",
                           frame: w.frame ?? .zero)
@@ -466,34 +538,38 @@ public final class SystemWindows: WindowActions {
         lock.lock()
         let cached = axCache[id]
         lock.unlock()
-        if let cached { return cached }
+        if let cached { return cached.element }
         _ = windows()
         lock.lock(); defer { lock.unlock() }
-        return axCache[id]
+        return axCache[id]?.element
+    }
+
+    private func raise(_ e: AXUIElement, app: NSRunningApplication, minimized: Bool) -> Bool {
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(e, &pid) == .success, pid == app.processIdentifier else { return false }
+        if minimized, AXUIElementSetAttributeValue(e, kAXMinimizedAttribute as CFString, kCFBooleanFalse) != .success { return false }
+        // macOS 14+ 协作式激活可能拒绝后台调用，保留 AX 置前兜底。仅激活应用不能证明目标窗口获焦。
+        let axApp = AXUIElementCreateApplication(pid)
+        let activated = app.activate(options: [])
+        let front = AXUIElementSetAttributeValue(axApp, kAXFrontmostAttribute as CFString, kCFBooleanTrue) == .success
+        let raised = AXUIElementPerformAction(e, kAXRaiseAction as CFString) == .success
+        let main = AXUIElementSetAttributeValue(e, kAXMainAttribute as CFString, kCFBooleanTrue) == .success
+        let focused = AXUIElementSetAttributeValue(e, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success
+        if app.isActive, let current: AXUIElement = axApp.attr(kAXFocusedWindowAttribute), CFEqual(current, e) { return true }
+        return (activated || front || app.isActive) && (focused || (raised && main))
     }
 
     @discardableResult
     public func focus(_ id: UInt32) -> Bool {
         let info = lastKnown(id) ?? windows().first(where: { $0.id == id })
         guard let info, let app = NSRunningApplication(processIdentifier: info.pid) else { return false }
-        // macOS 14+ 的「协作式激活」可能拒绝后台 App 调用 activate()，再用 AX 置前兜底
-        let axApp = AXUIElementCreateApplication(info.pid)
-        if let e = element(id) {
-            if info.isMinimized { AXUIElementSetAttributeValue(e, kAXMinimizedAttribute as CFString, kCFBooleanFalse) }
-            app.activate(options: [])
-            AXUIElementSetAttributeValue(axApp, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
-            AXUIElementPerformAction(e, kAXRaiseAction as CFString)
-            AXUIElementSetAttributeValue(e, kAXMainAttribute as CFString, kCFBooleanTrue)
-            AXUIElementSetAttributeValue(e, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-            return true
-        }
-        // 不在当前桌面：先激活 App（系统会切到它所在的桌面），再补一次 raise
+        if let e = element(id) { return raise(e, app: app, minimized: info.isMinimized) }
+        // 仅显式跨 Space 跳转允许尝试激活。没有 AX 句柄时不报成功，也不排队补抢之后的焦点。
+        guard !info.axAvailable else { return false }
         app.activate(options: [])
-        AXUIElementSetAttributeValue(axApp, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-            if let e = self?.element(id) { AXUIElementPerformAction(e, kAXRaiseAction as CFString) }
-        }
-        return true
+        AXUIElementSetAttributeValue(AXUIElementCreateApplication(info.pid), kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        markDirty(info.pid)
+        return false
     }
 
     public func isCached(_ id: UInt32) -> Bool { lock.lock(); defer { lock.unlock() }; return axCache[id] != nil }
@@ -502,7 +578,7 @@ public final class SystemWindows: WindowActions {
     @discardableResult
     public func quickFocus(_ id: UInt32) -> Bool {
         lock.lock()
-        let e = axCache[id]
+        let e = axCache[id]?.element
         lock.unlock()
         guard let e else { return false }
         var role: CFTypeRef?
@@ -511,14 +587,8 @@ public final class SystemWindows: WindowActions {
             return false
         }
         var pid: pid_t = 0
-        AXUIElementGetPid(e, &pid)
-        guard let app = NSRunningApplication(processIdentifier: pid) else { return false }
-        if (e.attr(kAXMinimizedAttribute) as Bool?) == true { AXUIElementSetAttributeValue(e, kAXMinimizedAttribute as CFString, kCFBooleanFalse) }
-        app.activate(options: [])
-        AXUIElementSetAttributeValue(AXUIElementCreateApplication(pid), kAXFrontmostAttribute as CFString, kCFBooleanTrue)
-        AXUIElementPerformAction(e, kAXRaiseAction as CFString)
-        AXUIElementSetAttributeValue(e, kAXMainAttribute as CFString, kCFBooleanTrue)
-        return true
+        guard AXUIElementGetPid(e, &pid) == .success, let app = NSRunningApplication(processIdentifier: pid) else { return false }
+        return raise(e, app: app, minimized: (e.attr(kAXMinimizedAttribute) as Bool?) == true)
     }
 
     /// 点窗口的关闭按钮（和用户手点一样：有未保存内容时 App 会自己弹窗确认）
@@ -538,7 +608,7 @@ public final class SystemWindows: WindowActions {
         // Chrome / Electron 在 AXEnhancedUserInterface 打开时会拒绝变大、还带动画（Rectangle、yabai 也是这么处理的）：
         // 改之前先关掉，改完恢复
         var pid: pid_t = 0
-        AXUIElementGetPid(e, &pid)
+        guard AXUIElementGetPid(e, &pid) == .success, pid > 0 else { return false }
         let app = AXUIElementCreateApplication(pid)
         let key = "AXEnhancedUserInterface" as CFString
         var cur: CFTypeRef?
@@ -546,11 +616,18 @@ public final class SystemWindows: WindowActions {
         if enhanced { AXUIElementSetAttributeValue(app, key, kCFBooleanFalse) }
         defer { if enhanced { AXUIElementSetAttributeValue(app, key, kCFBooleanTrue) } }
         // 尺寸 → 位置 → 尺寸：跨屏时避免被旧屏幕尺寸限制，变大时避免被屏幕边缘挡住
-        e.setSize(frame.size)
-        e.setPosition(frame.origin)
-        e.setSize(frame.size)
-        if let f = e.frame, abs(f.minX - frame.minX) > 2 || abs(f.minY - frame.minY) > 2 { e.setPosition(frame.origin) }
-        return true
+        let initialSize = e.setSize(frame.size)
+        var positioned = e.setPosition(frame.origin)
+        let sized = e.setSize(frame.size) || initialSize
+        if let f = e.frame {
+            if abs(f.minX - frame.minX) > 2 || abs(f.minY - frame.minY) > 2 {
+                positioned = e.setPosition(frame.origin)
+            } else { positioned = true }
+            // 固定尺寸的窗口仍可原尺寸移动；异步布局由舞台稍后读回校验。
+            if positioned && abs(f.width - frame.width) <= 2 && abs(f.height - frame.height) <= 2 { return true }
+        }
+        if !positioned || !sized { markDirty(pid) }
+        return positioned && sized
     }
 
     @discardableResult
@@ -560,29 +637,28 @@ public final class SystemWindows: WindowActions {
                                             minimized ? kCFBooleanTrue : kCFBooleanFalse) == .success
     }
 
-    @discardableResult
-    public func hideApp(bundleID: String) -> Bool {
-        guard !bundleID.isEmpty, bundleID != Bundle.main.bundleIdentifier else { return false }
-        let apps = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).filter { !$0.isTerminated && !$0.isHidden }
-        guard !apps.isEmpty else { return false }
-        var ok = false
-        for a in apps { if a.hide() { ok = true } }
-        return ok
+    public func hideApp(pid: Int32, bundleID: String) -> AppInstance? {
+        guard !bundleID.isEmpty, bundleID != Bundle.main.bundleIdentifier,
+              let app = NSRunningApplication(processIdentifier: pid), app.bundleIdentifier == bundleID,
+              !app.isTerminated, !app.isHidden, app.hide() else { return nil }
+        markDirty(pid)
+        return AppInstance(pid: pid, bundleID: bundleID, launchedAt: app.launchDate)
+    }
+
+    public func hiddenInstances(bundleID: String) -> Set<AppInstance> {
+        guard !bundleID.isEmpty else { return [] }
+        return Set(NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+            .filter { !$0.isTerminated && $0.isHidden }
+            .map { AppInstance(pid: $0.processIdentifier, bundleID: bundleID, launchedAt: $0.launchDate) })
     }
 
     @discardableResult
-    public func unhideApp(bundleID: String) -> Bool {
-        guard !bundleID.isEmpty else { return false }
-        let apps = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).filter { !$0.isTerminated && $0.isHidden }
-        guard !apps.isEmpty else { return false }
-        var ok = false
-        for a in apps {
-            if a.unhide() {
-                ok = true
-                markDirty(a.processIdentifier)
-            }
-        }
-        return ok
+    public func unhideApp(_ instance: AppInstance) -> Bool {
+        guard let app = NSRunningApplication(processIdentifier: instance.pid),
+              app.bundleIdentifier == instance.bundleID, app.launchDate == instance.launchedAt,
+              !app.isTerminated, app.isHidden, app.unhide() else { return false }
+        markDirty(instance.pid)
+        return true
     }
 
     public func isAppHidden(bundleID: String) -> Bool {
@@ -612,13 +688,15 @@ extension AXUIElement {
         return CGRect(origin: p, size: s)
     }
 
-    func setPosition(_ p: CGPoint) {
+    func setPosition(_ p: CGPoint) -> Bool {
         var p = p
-        if let v = AXValueCreate(.cgPoint, &p) { AXUIElementSetAttributeValue(self, kAXPositionAttribute as CFString, v) }
+        guard let v = AXValueCreate(.cgPoint, &p) else { return false }
+        return AXUIElementSetAttributeValue(self, kAXPositionAttribute as CFString, v) == .success
     }
 
-    func setSize(_ s: CGSize) {
+    func setSize(_ s: CGSize) -> Bool {
         var s = s
-        if let v = AXValueCreate(.cgSize, &s) { AXUIElementSetAttributeValue(self, kAXSizeAttribute as CFString, v) }
+        guard let v = AXValueCreate(.cgSize, &s) else { return false }
+        return AXUIElementSetAttributeValue(self, kAXSizeAttribute as CFString, v) == .success
     }
 }

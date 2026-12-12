@@ -14,7 +14,23 @@ public struct WorkContext: Codable, Identifiable, Equatable {
         public var matchAppOnly: Bool?
         public init(bundleID: String, title: String, lastWindowID: UInt32? = nil, titleKeyword: String? = nil, matchAppOnly: Bool? = nil) {
             self.bundleID = bundleID; self.title = title; self.lastWindowID = lastWindowID
-            self.titleKeyword = titleKeyword; self.matchAppOnly = matchAppOnly
+            self.titleKeyword = titleKeyword?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if self.titleKeyword?.isEmpty == true { self.titleKeyword = nil }
+            self.matchAppOnly = self.titleKeyword == nil && matchAppOnly == true ? true : nil
+        }
+
+        /// 旧数据可能同时设置两种规则，范围更窄的关键词优先。
+        public var keyword: String? {
+            guard let k = titleKeyword?.trimmingCharacters(in: .whitespacesAndNewlines), !k.isEmpty else { return nil }
+            return k
+        }
+        public var appOnly: Bool { keyword == nil && matchAppOnly == true }
+        public var hasRule: Bool { keyword != nil || appOnly }
+
+        public mutating func setRule(keyword: String?, appOnly: Bool) {
+            titleKeyword = appOnly ? nil : keyword?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if titleKeyword?.isEmpty == true { titleKeyword = nil }
+            matchAppOnly = appOnly ? true : nil
         }
     }
 
@@ -209,26 +225,9 @@ public struct ContextDB: Codable {
 public enum ContextResolver {
     /// 找出事情在当前 live 窗口里对应的窗口
     public static func resolve(_ members: [WorkContext.Member], in live: [WindowInfo]) -> [WindowInfo] {
-        var used = Set<UInt32>()
-        var out: [WindowInfo] = []
-        for m in members {
-            if let id = m.lastWindowID, let w = live.first(where: { $0.id == id && $0.bundleID == m.bundleID }), !used.contains(id) {
-                used.insert(id); out.append(w); continue
-            }
-            let cands = live.filter { $0.bundleID == m.bundleID && !used.contains($0.id) }
-            if let kw = m.titleKeyword?.trimmingCharacters(in: .whitespaces), !kw.isEmpty,
-               let hit = cands.first(where: { $0.title.localizedCaseInsensitiveContains(kw) }) {
-                used.insert(hit.id); out.append(hit); continue
-            }
-            if m.matchAppOnly == true, let hit = cands.first {
-                used.insert(hit.id); out.append(hit); continue
-            }
-            if let best = cands.max(by: { WindowMatcher.similarity($0.title, m.title) < WindowMatcher.similarity($1.title, m.title) }),
-               WindowMatcher.similarity(best.title, m.title) > 0.6 || cands.count == 1 && m.title.isEmpty {
-                used.insert(best.id); out.append(best)
-            }
-        }
-        return out
+        let ids = resolveAll([members], in: live).windows[0]
+        let byID = Dictionary(live.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return ids.compactMap { $0.flatMap { byID[$0] } }
     }
 
     /// 所有场景一起认窗口。groups = 每个场景一组成员（排好优先级：正摆着的、最近用过的在前），返回每组每个成员对应的窗口。
@@ -246,30 +245,25 @@ public enum ContextResolver {
         var claimed = Set<UInt32>()
         var usedIn = groups.map { _ in Set<UInt32>() }
         for (g, ms) in groups.enumerated() {
-            // 1a. 声明式关键词规则优先（稳定跨重启 / 跨标签页）
-            for (k, m) in ms.enumerated() where !m.bundleID.isEmpty {
-                if let kw = m.titleKeyword?.trimmingCharacters(in: .whitespaces), !kw.isEmpty {
-                    let cands = live.filter { $0.bundleID == m.bundleID && !usedIn[g].contains($0.id) && $0.title.localizedCaseInsensitiveContains(kw) }
+            // 先分配窄规则，再分配仅 App 规则。显式规则不参加后面的编号、相似度和猜测。
+            for keywordPass in [true, false] {
+                for (k, m) in ms.enumerated() where !m.bundleID.isEmpty && m.hasRule && (m.keyword != nil) == keywordPass {
+                    let keyword = m.keyword
+                    let cands = live.filter { w in
+                        w.bundleID == m.bundleID && !usedIn[g].contains(w.id)
+                            && (keyword.map { w.title.localizedCaseInsensitiveContains($0) } ?? true)
+                    }
                     if let hit = cands.first(where: { !claimed.contains($0.id) }) ?? cands.first {
                         out[g][k] = hit.id; strong[g][k] = true; usedIn[g].insert(hit.id); claimed.insert(hit.id)
                     }
                 }
             }
-            // 1b. 上一次的窗口编号
-            for (k, m) in ms.enumerated() where !m.bundleID.isEmpty && out[g][k] == nil {
+            for (k, m) in ms.enumerated() where !m.bundleID.isEmpty && !m.hasRule {
                 if let id = m.lastWindowID, live.contains(where: { $0.id == id && $0.bundleID == m.bundleID }), !usedIn[g].contains(id) {
                     out[g][k] = id; strong[g][k] = true; usedIn[g].insert(id); claimed.insert(id)
                 }
             }
-            // 1c. 声明式仅按 App 匹配
-            for (k, m) in ms.enumerated() where !m.bundleID.isEmpty && out[g][k] == nil && m.matchAppOnly == true {
-                let cands = live.filter { $0.bundleID == m.bundleID && !usedIn[g].contains($0.id) }
-                if let hit = cands.first(where: { !claimed.contains($0.id) }) ?? cands.first {
-                    out[g][k] = hit.id; strong[g][k] = true; usedIn[g].insert(hit.id); claimed.insert(hit.id)
-                }
-            }
-            // 1d. 标题相似度 > 0.6
-            for (k, m) in ms.enumerated() where !m.bundleID.isEmpty && out[g][k] == nil && !m.title.isEmpty {
+            for (k, m) in ms.enumerated() where !m.bundleID.isEmpty && !m.hasRule && out[g][k] == nil && !m.title.isEmpty {
                 let cands = live.filter { $0.bundleID == m.bundleID && !usedIn[g].contains($0.id) }
                 if let best = cands.max(by: { WindowMatcher.similarity($0.title, m.title) < WindowMatcher.similarity($1.title, m.title) }),
                    WindowMatcher.similarity(best.title, m.title) > 0.6 {
@@ -279,7 +273,7 @@ public enum ContextResolver {
         }
         var handed: [UInt32: Int] = [:]
         for (g, ms) in groups.enumerated() {
-            for (k, m) in ms.enumerated() where !m.bundleID.isEmpty && out[g][k] == nil {
+            for (k, m) in ms.enumerated() where !m.bundleID.isEmpty && !m.hasRule && out[g][k] == nil {
                 let mine = live.filter { $0.bundleID == m.bundleID && !usedIn[g].contains($0.id) }
                 let all = live.filter { $0.bundleID == m.bundleID }
                 let pool = all.count == 1 ? mine : mine.filter { !claimed.contains($0.id) }
@@ -292,6 +286,22 @@ public enum ContextResolver {
             }
         }
         return (out, strong)
+    }
+
+    /// 手动更新和拖动重排共用。一条规则只跟随认出的成员；暂时失配时保留旧声明，不把旧 ID 的新标题写进去。
+    public static func preservingRule(_ candidate: WorkContext.Member, from old: [WorkContext.Member],
+                                      assignment: (ids: [UInt32?], sure: [Bool])) -> WorkContext.Member {
+        guard let id = candidate.lastWindowID else { return candidate }
+        if let k = assignment.ids.firstIndex(of: id), old.indices.contains(k), old[k].bundleID == candidate.bundleID {
+            if !assignment.sure[k] && !old[k].title.isEmpty { return old[k] }
+            var result = candidate
+            result.setRule(keyword: old[k].keyword, appOnly: old[k].appOnly)
+            return result
+        }
+        for (k, m) in old.enumerated() where m.hasRule && m.bundleID == candidate.bundleID && m.lastWindowID == id {
+            if assignment.ids.indices.contains(k), assignment.ids[k] == nil { return m }
+        }
+        return candidate
     }
 
     public static func member(_ w: WindowInfo) -> WorkContext.Member {

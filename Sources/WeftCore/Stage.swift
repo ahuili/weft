@@ -237,13 +237,19 @@ public final class StageManager {
     public var autoPromote = true
     public var defaultSpec = StageSpec(.focus)
     /// v1 后台隔离策略：默认原生隐藏（⌘H）+ 置顶覆盖，告别屏幕角落 1px 停靠
-    public var hideStrategy: HideStrategy = .hybridFocus
+    public var hideStrategy: HideStrategy = .hybridFocus {
+        didSet { if oldValue == .hybridFocus && hideStrategy != .hybridFocus { restoreHiddenApps() } }
+    }
     /// false = 点 Dock/⌘Tab 切到未归类窗口时保持眼前干净（由上层临时独享，不建垃圾场景）；true = 自由叠在当前窗口上
     public var freeFloatUnassigned = false
     /// 手动挪动窗口后是否强行吸回格子（false = 尊重用户手拖，按需用归位/拖入预览）
     public var autoSnapBack = false
-    /// 由 hybridFocus 原生隐藏的 App（退出舞台时一并恢复）
-    public private(set) var hiddenApps = Set<String>()
+    public private(set) var hiddenInstances = Set<AppInstance>()
+    public var hiddenApps: Set<String> { Set(hiddenInstances.map(\.bundleID)) }
+    /// 等待落位期间，另一块屏的后台清理不能再次隐藏刚唤醒的进程。
+    public var wakingBundles: Set<String> {
+        Set(pendingScenes.values.filter(\.switching).flatMap(\.bundles))
+    }
     /// 小于这个尺寸的窗口（小浮窗、设置面板）不参与舞台，原样悬浮。
     /// 上过台的窗口不受限制：三栏的侧栏可能只有 400 宽，不能因为被 Weft 摆窄了就变成「小浮窗」
     public var minSize = CGSize(width: 360, height: 260)
@@ -254,10 +260,10 @@ public final class StageManager {
     /// 拔掉的屏幕上的舞台：插回来时恢复
     private var parked: [String: DisplayStage] = [:]
 
-    /// 记下每块屏现在的桌面（进入舞台、摆场景、归位时）
-    private func markSpaces() {
+    /// 只认领新加入的屏幕。已记下的 Space 不因其他屏的切换或插拔而改变。
+    private func markSpaces(_ displays: Set<String>) {
         let cur = actions.displaySpaces()
-        for u in stages.keys { if let s = cur[u] { spaceOf[u] = s } }
+        for u in displays where spaceOf[u] == nil { spaceOf[u] = cur[u] }
     }
 
     private var lastAway = Set<String>()
@@ -344,13 +350,14 @@ public final class StageManager {
     }
 
     /// App 回到台上了：它收起来的附属窗口一起回来
-    private func wakeCompanions(_ live: [WindowInfo]) {
+    private func wakeCompanions(_ live: [WindowInfo], on displays: Set<String>? = nil) {
         guard !sleeping.isEmpty else { return }
+        let scope = (displays ?? Set(stages.keys)).subtracting(awayDisplays())
         let ids = Set(live.map(\.id))
         sleeping = sleeping.filter { ids.contains($0.key) && stash.isStashed($0.key) }
-        let on = onStage
+        let on = Set(scope.flatMap { stages[$0]?.allWindows ?? [] })
         let back = Set(live.filter { on.contains($0.id) }.map(\.bundleID))
-        for (id, b) in sleeping where back.contains(b) { wake(id) }
+        for (id, b) in sleeping where back.contains(b) && home[id].map(scope.contains) == true { wake(id) }
     }
 
     func noteSeen(_ live: [WindowInfo]) {
@@ -413,6 +420,138 @@ public final class StageManager {
     }
 
     public func stage(for display: String?) -> DisplayStage? { display.flatMap { stages[$0] } }
+
+    public func occupiedOutside(_ displays: Set<String>) -> Set<UInt32> {
+        Set(stages.filter { !displays.contains($0.key) }.values.flatMap(\.allWindows))
+    }
+
+    /// 自动回退不借窗口。未接管屏上正在使用的普通窗口也算占用。
+    public func canRestore(_ ids: Set<UInt32>, on u: String, live: [WindowInfo]) -> Bool {
+        guard let session = tempSoloSessions[u], !ids.contains(session.windowID),
+              ids.isDisjoint(with: occupiedOutside([u])) else { return false }
+        return !live.contains { w in
+            ids.contains(w.id) && w.displayUUID != nil && w.displayUUID != u && !w.isMinimized
+                && !stash.isStashed(w.id) && !actions.isHidden(w)
+        }
+    }
+
+    // MARK: 临时独享与按屏唤醒
+
+    public struct TempSoloSession {
+        public let windowID: UInt32
+        public let pid: Int32
+        public let bundleID: String
+        public let prevSceneID: String?
+        public let startedAt: Date
+    }
+    public private(set) var tempSoloSessions: [String: TempSoloSession] = [:]
+
+    @discardableResult
+    public func beginTempSolo(_ w: WindowInfo, on u: String, previousSceneID: String?) -> Bool {
+        let previous = previousSceneID ?? tempSoloSessions[u]?.prevSceneID
+        guard applySlots([(u, StageSpec(.full), [w.id], [:])], switchingScene: true).contains(u) else { return false }
+        tempSoloSessions[u] = TempSoloSession(windowID: w.id, pid: w.pid, bundleID: w.bundleID,
+                                              prevSceneID: previous, startedAt: Date())
+        return true
+    }
+
+    /// 空格本身不是回退信号。AX 漏窗时还要问窗口服务器或核对隐藏的进程。
+    public func restorableTemp(on u: String, live: [WindowInfo]) -> TempSoloSession? {
+        guard isActive, let session = tempSoloSessions[u], actions.canObserve,
+              actions.profile().display(uuid: u) != nil, !awayDisplays().contains(u),
+              stages[u]?.allWindows.isEmpty == true, !isOnStage(session.windowID) else { return nil }
+        let hidden = actions.hiddenInstances(bundleID: session.bundleID).contains { $0.pid == session.pid }
+        if let w = live.first(where: { $0.id == session.windowID }) {
+            guard w.pid == session.pid, w.bundleID == session.bundleID,
+                  (w.axAvailable && w.isMinimized) || hidden else { return nil }
+        } else if !hidden && actions.exists(session.windowID) { return nil }
+        return session
+    }
+
+    public struct PendingScene {
+        public let token = UUID()
+        public let sceneID: String
+        public let members: [WorkContext.Member]
+        /// 以成员下标区分同包的不同格和栈底，不能用已到位的另一格冒充。
+        public let expected: [Int: Set<AppInstance>]
+        public let until: Date
+        public let switching: Bool
+        public let restoringTemp: Bool
+        let space: Int?
+
+        public var bundles: Set<String> {
+            Set(members.indices.filter { expected.isEmpty || expected[$0] != nil }.map { members[$0].bundleID }.filter { !$0.isEmpty })
+        }
+    }
+    public private(set) var pendingScenes: [String: PendingScene] = [:]
+
+    public func cancelSelection(on u: String, keepingTemp: Bool = false) {
+        pendingScenes[u] = nil
+        if !keepingTemp { tempSoloSessions[u] = nil }
+    }
+
+    public func waitForScene(_ id: String, on u: String, members: [WorkContext.Member],
+                             switching: Bool, restoringTemp: Bool = false, timeout: TimeInterval = 45,
+                             expected: [Int: Set<AppInstance>] = [:]) {
+        if !switching && pendingScenes[u]?.switching == true { return }
+        pendingScenes[u] = PendingScene(sceneID: id, members: members, expected: expected,
+                                        until: Date().addingTimeInterval(timeout), switching: switching,
+                                        restoringTemp: restoringTemp, space: actions.displaySpaces()[u])
+    }
+
+    /// 注册在前、唤醒在后。Qt 的 AX 列表可能为空，也可能还是隐藏前缓存的旧窗口。
+    @discardableResult
+    public func wakeHiddenMembers(_ id: String, on u: String, members: [WorkContext.Member], ids: [UInt32?],
+                                  live: [WindowInfo], included: Set<Int>? = nil, restoringTemp: Bool = false) -> Bool {
+        guard actions.canObserve, actions.profile().display(uuid: u) != nil, !awayDisplays().contains(u) else { return false }
+        var expected: [Int: Set<AppInstance>] = [:]
+        for (i, m) in members.enumerated() where !m.bundleID.isEmpty && !floatingApps.contains(m.bundleID) {
+            if let included, !included.contains(i) { continue }
+            let hidden = actions.hiddenInstances(bundleID: m.bundleID)
+            guard !hidden.isEmpty else { continue }
+            if ids.indices.contains(i), let wid = ids[i], let w = live.first(where: { $0.id == wid }) {
+                guard let app = hidden.first(where: { $0.pid == w.pid }) else { continue }
+                expected[i] = [app]
+            } else {
+                let ours = hidden.intersection(hiddenInstances)
+                expected[i] = ours.isEmpty ? hidden : ours
+            }
+        }
+        guard !expected.isEmpty else { return false }
+        waitForScene(id, on: u, members: members, switching: true, restoringTemp: restoringTemp, timeout: 20, expected: expected)
+        for app in Set(expected.values.joined()) {
+            if actions.unhideApp(app) { hiddenInstances.remove(app) }
+        }
+        return true
+    }
+
+    /// 每次重试都拉取本次等待的进程，不能沿用首轮 AX=0 的快照。
+    public func pendingSnapshot(now: Date = Date()) -> [WindowInfo]? {
+        guard !pendingScenes.isEmpty else { return nil }
+        let profile = actions.profile()
+        pendingScenes = pendingScenes.filter { $0.value.until > now && profile.display(uuid: $0.key) != nil }
+        guard !pendingScenes.isEmpty, actions.canObserve else { return nil }
+        return actions.windows(refreshing: Set(pendingScenes.values.flatMap(\.bundles)))
+    }
+
+    public func pendingReady(_ task: PendingScene, on u: String, ids: [UInt32?], live: [WindowInfo]) -> Bool {
+        guard pendingScenes[u]?.token == task.token, task.until > Date(), actions.canObserve,
+              actions.profile().display(uuid: u) != nil, !awayDisplays().contains(u),
+              task.space == nil || actions.displaySpaces()[u] == task.space else { return false }
+        if task.restoringTemp {
+            guard let session = tempSoloSessions[u], stages[u]?.allWindows.isEmpty == true,
+                  tempFloatingBundles.contains(session.bundleID) || restorableTemp(on: u, live: live) != nil,
+                  canRestore(Set(ids.compactMap { $0 }), on: u, live: live) else { return false }
+        }
+        let others = occupiedOutside([u])
+        func arrived(_ i: Int) -> Bool {
+            guard task.members.indices.contains(i), ids.indices.contains(i), let id = ids[i], !others.contains(id),
+                  let w = live.first(where: { $0.id == id }), w.axAvailable, !actions.isHidden(w),
+                  task.members[i].bundleID == w.bundleID, stageable(w, inSavedScene: true) || w.isMinimized else { return false }
+            return task.expected[i]?.contains(where: { $0.pid == w.pid }) ?? true
+        }
+        return task.expected.isEmpty ? task.members.indices.contains(where: arrived) : task.expected.keys.allSatisfy(arrived)
+    }
 
     /// 接下来的操作作用于这块屏（版式盘弹在哪块屏就是哪块）
     public func focus(display u: String) { if actions.profile().display(uuid: u) != nil { focusedDisplay = u } }
@@ -496,7 +635,7 @@ public final class StageManager {
         remember(live, prof)
         rebaseline(live)
         for d in prof.displays {
-            let here = live.filter { stageable($0) && !$0.isMinimized && !stash.isStashed($0.id) && $0.displayUUID == d.uuid }
+            let here = live.filter { stageable($0) && !$0.isMinimized && !stash.isStashed($0.id) && $0.displayUUID == d.uuid && !actions.isHidden($0) }
                 .sorted { $0.zIndex < $1.zIndex }
             guard let first = here.first(where: { $0.id == focused }) ?? here.first else { continue }
             stages[d.uuid] = DisplayStage(spec: defaultSpec, slots: [first.id])
@@ -504,7 +643,7 @@ public final class StageManager {
         }
         isActive = true
         touch()
-        markSpaces()
+        markSpaces(Set(stages.keys))
         hideBackground(live)
         layoutAll()
         if let f = focused, isOnStage(f) { actions.focus(f) }
@@ -522,11 +661,12 @@ public final class StageManager {
     /// 退出：后台窗口回到原位，台上窗口保持现在的样子
     @discardableResult
     public func exit() -> Bool {
-        guard isActive else { return true }
+        guard isActive else { pendingScenes.removeAll(); tempSoloSessions.removeAll(); restoreHiddenApps(); return true }
         guard actions.canObserve else { log("锁屏中，等解锁后再退出舞台"); return false }
         let live = Set(actions.windows().map(\.id))
-        for b in hiddenApps { actions.unhideApp(bundleID: b) }
-        hiddenApps.removeAll()
+        restoreHiddenApps()
+        displayChangeToken &+= 1
+        for u in stages.keys { cancelPendingVerify(u) }
         for e in stash.entries where e.byStage == true {
             if live.contains(e.windowID) { stash.unstash(e.windowID, focus: false) }
             else if !actions.exists(e.windowID) { stash.release(e.windowID) }
@@ -537,6 +677,10 @@ public final class StageManager {
         spaceOf.removeAll()
         parked.removeAll()
         temporarySnaps.removeAll()
+        resetDrag()
+        driftSince.removeAll(); snapTries.removeAll(); zoomed.removeAll()
+        pendingScenes.removeAll(); tempSoloSessions.removeAll()
+        focusedDisplay = nil; pinnedDisplay = nil; lastAway.removeAll()
         clearHistory()
         isActive = false
         log("退出舞台模式")
@@ -700,13 +844,11 @@ public final class StageManager {
     }
 
     /// 整摞一起摆出来（换场景）时，按从下到上的顺序点一遍，叠的前后才对
-    private var needsOrder = Set<String>()
-    private func orderStacks() {
-        for u in needsOrder {
+    private func orderStacks(_ displays: Set<String>) {
+        for u in displays {
             guard let st = stages[u] else { continue }
             for (top, m) in st.stacks { for id in m { actions.focus(id) }; actions.focus(top) }
         }
-        needsOrder.removeAll()
     }
 
     /// 从一摞里拿出来（不藏）
@@ -734,7 +876,7 @@ public final class StageManager {
     /// 从别处（另一块屏、浮着的窗口）拖到这块屏：有空格放空格；没有就版式长一格（专注→左右→一主两辅 / 三栏→四宫格），
     /// 按你松手的位置插在那个窗口前面或后面；四宫格满了就换掉落点那一格。同一块屏里拖还是换位（不走这里）
     public func planInsert(_ id: UInt32, display u: String, at p: CGPoint) -> InsertPlan? {
-        guard isActive, let st = stages[u], let d = actions.profile().display(uuid: u), !st.slots.contains(id) else { return nil }
+        guard isActive, !awayDisplays().contains(u), let st = stages[u], let d = actions.profile().display(uuid: u), !st.slots.contains(id) else { return nil }
         let cur = frames(st, in: d.visible)
         func reading(_ fr: [CGRect], _ idx: [Int]) -> [Int] {
             idx.sorted { a, b in abs(fr[a].midX - fr[b].midX) > 40 ? fr[a].midX < fr[b].midX : fr[a].midY < fr[b].midY }
@@ -786,7 +928,8 @@ public final class StageManager {
     /// 按 planInsert 的结果真的放进去
     @discardableResult
     public func insert(_ w: WindowInfo, plan pl: InsertPlan) -> Bool {
-        guard isActive, stages[pl.display] != nil else { return false }
+        guard isActive, stages[pl.display] != nil, actions.profile().display(uuid: pl.display) != nil,
+              !awayDisplays().contains(pl.display) else { return false }
         touch(); snapshot()
         companions.remove(w.id)
         var carried: [UInt32] = []
@@ -825,6 +968,7 @@ public final class StageManager {
         snapshot()
         st.slots[slot] = nil
         stages[u] = st
+        cancelPendingVerify(u)
         hide(id)
         // 下面压着窗口：顶上来
         if st.stacks[id] != nil { layout(u) }
@@ -837,6 +981,7 @@ public final class StageManager {
         touch()
         st.slots[i] = nil
         stages[u] = st
+        cancelPendingVerify(u)
     }
 
     /// 临时悬浮只释放未绑定场景的独享屏，正式场景仍保留原来的格子和堆叠。
@@ -883,23 +1028,44 @@ public final class StageManager {
         return DisplayStage(spec: spec, slots: slots, active: hint.slot, locked: old.locked, stacks: old.stacks)
     }
 
+    /// 四角、三栏和自定义矩形共用临时落点。跨屏拖动时旧校验可能挂在窗口原来的屏上。
+    @discardableResult
+    public func placeGeometry(_ w: WindowInfo, frame: CGRect, on u: String) -> Bool {
+        let source = locate(w.id)?.display ?? stackLocate(w.id)?.display
+        let away = awayDisplays()
+        guard isActive, actions.canObserve, actions.profile().display(uuid: u) != nil,
+              !away.contains(u), source.map(away.contains) != true, unhideWindow(w),
+              !w.isMinimized || actions.setMinimized(w.id, false) else { return false }
+        guard actions.setFrame(w.id, frame) else { log("临时贴合写入失败：\(w.id)"); return false }
+        touch()
+        if let e = stash.release(w.id) { originals[w.id] = originals[w.id] ?? e.originalFrame }
+        cancelPendingVerify(u)
+        if let source {
+            if source != u { cancelPendingVerify(source) }
+            temporarySnaps[w.id] = frame
+        }
+        resetDrag(committed: true)
+        actions.focus(w.id)
+        return true
+    }
+
     /// 返回 true 才需要同步场景。临时几何保持到下次重新排版或用户亲手拖动。
     public func snap(_ w: WindowInfo, to zone: SnapZone, on display: DisplayInfo) -> Bool {
         let u = display.uuid
-        touch()
-        bringBack(w)
+        guard isActive, actions.canObserve, let current = actions.profile().display(uuid: u),
+              !awayDisplays().contains(u) else { return false }
         guard let next = snappedStage(w, to: zone, on: u) else {
-            let frame = SnapZones.frame(for: zone, in: display.visible, gap: gap)
-            if isOnStage(w.id) { temporarySnaps[w.id] = frame }
-            actions.setFrame(w.id, frame)
-            actions.focus(w.id)
+            placeGeometry(w, frame: SnapZones.frame(for: zone, in: current.visible, gap: gap), on: u)
             return false
         }
+        touch()
+        bringBack(w)
         snapshot()
         stages[u] = next
         home[w.id] = u
         focusedDisplay = u
         layout(u)
+        resetDrag(committed: true)
         actions.focus(w.id)
         return true
     }
@@ -963,75 +1129,103 @@ public final class StageManager {
     @discardableResult
     public func applySlots(_ scene: [(display: String, spec: StageSpec, slots: [UInt32?], stacks: [UInt32: [UInt32]])],
                            compact: Bool = false, switchingScene: Bool = false) -> Set<String> {
+        guard actions.canObserve else { return [] }
+        let prof = actions.profile()
+        let away = awayDisplays()
         let live = actions.windows()
         let byID = Dictionary(live.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-        guard scene.contains(where: { $0.slots.compactMap { $0 }.contains { byID[$0] != nil } }) else { return [] }
-        floatUntilSwitch.removeAll()
+        var plans: [String: DisplayStage] = [:]
+        var placed = Set<UInt32>()
+        func available(_ id: UInt32) -> Bool {
+            guard let w = byID[id], w.axAvailable, !placed.contains(id) else { return false }
+            return w.displayUUID.map(away.contains) != true && home[id].map(away.contains) != true
+        }
+        for s in scene where !away.contains(s.display) && prof.display(uuid: s.display) != nil && plans[s.display] == nil {
+            var slots = s.slots
+            if compact { slots = slots.compactMap { $0 }.filter(available).map(Optional.some) }
+            slots = Array(slots.prefix(s.spec.layout.slots))
+            // 调用方已经确认为可用的成员在这次枚举中消失了，不能把半套旧布局提交为新场景。
+            if switchingScene && !slots.compactMap({ $0 }).allSatisfy(available) { continue }
+            for (i, id) in slots.enumerated() {
+                guard let id, available(id) else { slots[i] = nil; continue }
+                placed.insert(id)
+            }
+            guard slots.contains(where: { $0 != nil }) else { continue }
+            var stacks: [UInt32: [UInt32]] = [:]
+            for (top, m) in s.stacks where slots.contains(top) {
+                for id in m.suffix(DisplayStage.maxStack - 1) where available(id) {
+                    stacks[top, default: []].append(id)
+                    placed.insert(id)
+                }
+            }
+            if switchingScene && stacks.values.joined().count != s.stacks.values.joined().count { return [] }
+            plans[s.display] = DisplayStage(spec: s.spec, slots: slots, stacks: stacks)
+        }
+        let changedDisplays = Set(plans.keys)
+        guard !changedDisplays.isEmpty else { return [] }
+        // 只有同一次成功参与组合切换的屏才能互换成员，栈底也受保护。
+        let protected = occupiedOutside(changedDisplays)
+        guard protected.isDisjoint(with: placed) else { return [] }
+
+        // 先确认每一格的 AX 写入，再提交内存状态、释放停靠记录和隐藏旧窗口。
+        var prepared: [WindowInfo] = []
+        func rollback() {
+            for w in prepared.reversed() {
+                actions.setFrame(w.id, w.frame)
+                if w.isMinimized { actions.setMinimized(w.id, true) }
+            }
+            log("场景写入失败，保留原舞台")
+        }
+        for (u, st) in plans {
+            guard let d = prof.display(uuid: u) else { rollback(); return [] }
+            for id in st.allWindows {
+                guard let w = byID[id], unhideWindow(w), !w.isMinimized || actions.setMinimized(id, false) else {
+                    rollback(); return []
+                }
+                prepared.append(w)
+            }
+            guard writeFrames(st, in: d.visible) else { rollback(); return [] }
+        }
         if !isActive {
-            remember(live, actions.profile())
+            remember(live, prof)
             rebaseline(live)
             isActive = true
         }
         touch()
         if switchingScene { clearHistory() } else { snapshot() }
-        var applied = Set<String>()
-        var placed = Set<UInt32>()
-        var replaced: [UInt32] = []
-        for s in scene {
-            var slots: [UInt32?] = s.slots.map { id in
-                guard let id, byID[id] != nil, !placed.contains(id) else { return nil }
-                placed.insert(id)
-                return id
-            }
-            if compact { slots = slots.compactMap { $0 }.map { Optional($0) } }
-            slots = Array(slots.prefix(s.spec.layout.slots))
-            let ids = slots.compactMap { $0 }
-            guard !ids.isEmpty else { continue }
-            var stacks: [UInt32: [UInt32]] = [:]
-            for (top, m) in s.stacks where ids.contains(top) {
-                let ok = Array(m.filter { byID[$0] != nil && !placed.contains($0) && !ids.contains($0) }.suffix(DisplayStage.maxStack - 1))
-                ok.forEach { placed.insert($0) }
-                if !ok.isEmpty { stacks[top] = ok }
-            }
-            let all = ids + stacks.values.flatMap { $0 }
-            for id in all {
+        floatUntilSwitch = floatUntilSwitch.filter { home[$0].map(changedDisplays.contains) != true }
+        for (u, st) in plans {
+            cancelSelection(on: u)
+            for id in st.allWindows {
                 companions.remove(id)
-                if let (u, i) = locate(id), u != s.display { stages[u]!.slots[i] = nil }
-                if let (u, _, top) = stackLocate(id), u != s.display { stages[u]!.stacks[top]?.removeAll { $0 == id } }
-                bringBack(byID[id]!)
-                home[id] = s.display
+                let entry = stash.release(id)
+                if originals[id] == nil { originals[id] = entry?.originalFrame ?? byID[id]?.frame }
+                home[id] = u
             }
-            // 先记下被替换下来的窗口（含压在下面的），等新舞台落位并获焦后再统一收起，
-            // 避免旧窗口还留在 onStage 里导致 hybridFocus 误判为「仍在使用」而漏藏叠罗汉
-            for id in stages[s.display]?.allWindows ?? [] where !all.contains(id) { replaced.append(id) }
-            stages[s.display] = DisplayStage(spec: s.spec, slots: slots, stacks: stacks)
-            applied.insert(s.display)
-            needsOrder.insert(s.display)
+            stages[u] = st
         }
-        markSpaces()
-        layoutAll()
-        // 先把新场景的窗口置前获焦，再隐藏旧窗口（macOS 对非前台 App 的 hide() 更可靠，绝不与新场景叠罗汉）
-        for s in scene where applied.contains(s.display) {
-            guard let st = stages[s.display] else { continue }
-            for id in st.windows.reversed() { actions.focus(id) }
+        markSpaces(changedDisplays)
+        for u in changedDisplays { didLayout(u) }
+
+        // 先置前，再收后台。未切换屏不参与排版、叠放、隐藏或附属窗口提权。
+        for s in scene where changedDisplays.contains(s.display) {
+            for id in (stages[s.display]?.windows ?? []).reversed() { actions.focus(id) }
         }
-        orderStacks()
-        if let first = scene.first(where: { applied.contains($0.display) }), let id = stages[first.display]?.windows.first {
-            focusedDisplay = first.display
-            actions.focus(id)
-        }
+        orderStacks(changedDisplays)
         let after = actions.windows()
+        hideBackground(after, on: changedDisplays)
+        if hideStrategy == .offscreenPark { wakeCompanions(after, on: changedDisplays) }
         let stillOn = onStage
-        for id in replaced where !stillOn.contains(id) { hide(id) }
-        hideBackground(after)
-        if hideStrategy == .offscreenPark { wakeCompanions(after) }
-        // 把台上 App 附带的小弹窗/对话框自动提在最前面，避免切场景后被主窗口压死
-        let activeBundles = Set(after.filter { stillOn.contains($0.id) }.map(\.bundleID))
+        let activeBundles = Set(after.filter { placed.contains($0.id) }.map(\.bundleID))
         for w in after where w.axAvailable && !w.isMinimized && !stillOn.contains(w.id) && !stageable(w)
-            && activeBundles.contains(w.bundleID) && !actions.isAppHidden(bundleID: w.bundleID) {
+            && w.displayUUID.map(changedDisplays.contains) == true && activeBundles.contains(w.bundleID) && !actions.isHidden(w) {
             actions.focus(w.id)
         }
-        return applied
+        if let u = scene.first(where: { changedDisplays.contains($0.display) })?.display, let id = stages[u]?.windows.first {
+            focusedDisplay = u
+            if !actions.focus(id) { log("目标主窗聚焦失败：\(id)") }
+        }
+        return changedDisplays
     }
 
     // MARK: 跟随用户
@@ -1064,7 +1258,8 @@ public final class StageManager {
 
     /// 把一块屏清空（空桌面）：台上的窗口都退到后台，留一个空的专注格
     public func clearAll(display u: String) {
-        guard isActive, actions.profile().display(uuid: u) != nil else { return }
+        guard isActive, actions.profile().display(uuid: u) != nil, !awayDisplays().contains(u) else { return }
+        cancelSelection(on: u)
         touch(); clearHistory()
         let removed = stages[u]?.allWindows ?? []
         stages[u] = DisplayStage(spec: StageSpec(.focus), slots: [])
@@ -1082,12 +1277,14 @@ public final class StageManager {
     public func focusChanged(_ id: UInt32) -> FocusResult {
         guard isActive, actions.canObserve else { return .ignored }
         if let (u, i) = locate(id) {
+            guard !awayDisplays().contains(u) else { return .ignored }
             focusedDisplay = u
             stages[u]!.active = i
             return .onStage
         }
         // 点了一摞里露出来的那条边：它翻到最上面（Weft 自己刚摆完不算；鼠标还按着可能在拖，松开再说）
-        if stackLocate(id) != nil {
+        if let loc = stackLocate(id) {
+            guard !awayDisplays().contains(loc.display) else { return .ignored }
             guard Date().timeIntervalSince(lastOwnAction) >= promoteDelay else { return .later }
             if CGEventSource.buttonState(.combinedSessionState, button: .left) { return .later }
             return raiseInStack(id, focus: false) ? .promoted : .ignored
@@ -1111,13 +1308,16 @@ public final class StageManager {
     }
 
     /// 定期对账：关掉 / 最小化 / 隐藏的窗口让出格子（刚才在这个格子里的窗口补回来）、新冒出来的杂窗口退到后台
-    public func reconcile(mru: [UInt32] = []) {
+    public func reconcile(mru: [UInt32] = [], live snapshot: [WindowInfo]? = nil) {
         guard isActive, actions.canObserve else { return }
-        let live = actions.windows()
+        let live = snapshot ?? actions.windows()
         noteSeen(live)
         let byID = Dictionary(live.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         let prof = actions.profile()
         let settled = Date().timeIntervalSince(lastOwnAction) >= promoteDelay * 2
+        if settled {
+            hiddenInstances = hiddenInstances.filter { actions.hiddenInstances(bundleID: $0.bundleID).contains($0) }
+        }
         let away = awayDisplays()
         if away != lastAway { log(away.isEmpty ? "回到舞台桌面" : "\(away.count) 块屏不在舞台桌面（切到别的系统桌面了？）"); lastAway = away }
         for u in Array(stages.keys) where !away.contains(u) {
@@ -1128,9 +1328,11 @@ public final class StageManager {
                 guard let id else { continue }
                 var why: String?
                 if byID[id] == nil, !actions.exists(id) { why = "关掉了" }
+                else if settled, byID[id] == nil, let session = tempSoloSessions[u], session.windowID == id,
+                        actions.hiddenInstances(bundleID: session.bundleID).contains(where: { $0.pid == session.pid }) { why = "隐藏了" }
                 // 你把它最小化 / ⌘H 隐藏了 = 不想看它：请下台（刚 Weft 自己操作完的那一下不算，状态还没刷新）
                 else if settled, let w = byID[id], w.isMinimized { why = "最小化了" }
-                else if settled, let w = byID[id], actions.isAppHidden(bundleID: w.bundleID) { why = "隐藏了" }
+                else if settled, let w = byID[id], actions.isHidden(w) { why = "隐藏了" }
                 guard let why else { continue }
                 stages[u]!.slots[i] = nil
                 changed = true
@@ -1148,7 +1350,7 @@ public final class StageManager {
             for (top, m) in stages[u]!.stacks {
                 let keep = m.filter { id in
                     guard let w = byID[id] else { return actions.exists(id) }
-                    return !(settled && (w.isMinimized || actions.isAppHidden(bundleID: w.bundleID)))
+                    return !(settled && (w.isMinimized || actions.isHidden(w)))
                 }
                 if keep != m { stages[u]!.stacks[top] = keep.isEmpty ? nil : keep; changed = true; log("一摞里少了 \(m.count - keep.count) 个") }
             }
@@ -1173,8 +1375,9 @@ public final class StageManager {
         while let previous = slotHistory[u]?[i]?.popLast() {
             let id = previous.id
             guard !isOnStage(id) else { continue }
-            let hiddenByStage = hideStrategy == .hybridFocus && hiddenApps.contains(previous.bundleID)
-                && actions.isAppHidden(bundleID: previous.bundleID)
+            let hiddenByStage = hideStrategy == .hybridFocus && hiddenInstances.contains {
+                $0.pid == previous.pid && $0.bundleID == previous.bundleID && actions.hiddenInstances(bundleID: $0.bundleID).contains($0)
+            }
             guard stash.isStashed(id) || hiddenByStage else { continue }
             // 有的 App 被原生隐藏后 AX 不再列出窗口。窗口服务器仍能确认它存在时，才沿用隐藏前的记录。
             let w: WindowInfo
@@ -1205,6 +1408,14 @@ public final class StageManager {
     // MARK: 磁吸：窗口被手动挪了、拉了、App 自己跑偏了
 
     private var mouseWasDown = false
+    private var dragCommitted = false
+    /// 落点由预览提交，轮询不能把同一次松手再解释成换位或改比例。
+    public func resetDrag(committed: Bool = false) {
+        mouseWasDown = false
+        movingWhileDown.removeAll()
+        offBeforePress.removeAll()
+        dragCommitted = committed
+    }
     private var temporarySnaps: [UInt32: CGRect] = [:]
     private var driftSince: [UInt32: Date] = [:]
     private var snapTries: [UInt32: Int] = [:]
@@ -1221,6 +1432,7 @@ public final class StageManager {
         guard isActive, actions.canObserve else { return false }
         if !force {
             if CGEventSource.buttonState(.combinedSessionState, button: .left) {
+                dragCommitted = false
                 mouseWasDown = true
                 // 鼠标按着的时候就已经离开格子的窗口 = 你手上正拖着的。
                 // 只是点了一下、App 自己随后变宽（打开侧栏之类）不算你拖的：那样不该换位、不该改比例
@@ -1228,6 +1440,7 @@ public final class StageManager {
                 return false
             }
         }
+        if dragCommitted { resetDrag(); return false }
         let released = force || mouseWasDown
         let dragged = movingWhileDown
         mouseWasDown = false
@@ -1306,16 +1519,16 @@ public final class StageManager {
             guard let d = prof.display(uuid: u) else { continue }
             let fr = frames(st, in: d.visible)
             for (i, id) in st.slots.enumerated() where i < fr.count {
-                if let id, let f = actual[id], !Self.near(f, fr[i], 6) { out.insert(id) }
+                if let id, let f = actual[id], !Self.near(f, temporarySnaps[id] ?? fr[i], 6) { out.insert(id) }
             }
-            for (id, t) in stackTargets(st, in: d.visible) { if let f = actual[id], !Self.near(f, t, 6) { out.insert(id) } }
+            for (id, t) in stackTargets(st, in: d.visible) { if let f = actual[id], !Self.near(f, temporarySnaps[id] ?? t, 6) { out.insert(id) } }
         }
         return out
     }
 
     /// 某个点落在哪块屏的哪一格
     public func slotHit(_ p: CGPoint) -> (String, Int)? {
-        for d in actions.profile().displays where stages[d.uuid] != nil && d.frame.contains(p) {
+        for d in actions.profile().displays where stages[d.uuid] != nil && d.frame.contains(p) && !awayDisplays().contains(d.uuid) {
             guard let st = stages[d.uuid] else { continue }
             let base = baseFrames(st, in: d.visible)
             if let j = base.indices.first(where: { base[$0].contains(p) }) { return (d.uuid, j) }
@@ -1349,7 +1562,8 @@ public final class StageManager {
         // 1. 拖进了另一个格子（同屏或别的屏）：换位
         if byUser, !t.insetBy(dx: -40, dy: -40).contains(f.center) {
             var hit: (String, Int)?
-            for dd in prof.displays where stages[dd.uuid] != nil {
+            let away = awayDisplays()
+            for dd in prof.displays where stages[dd.uuid] != nil && !away.contains(dd.uuid) {
                 for (j, g) in slotFrames(dd.uuid).enumerated() where g.contains(f.center) && !(dd.uuid == u && j == i) { hit = (dd.uuid, j) }
             }
             // 拖到另一块屏的舞台上：插进去（那块屏版式长一格），不是互换
@@ -1383,7 +1597,7 @@ public final class StageManager {
                 return true
             }
             // 拖到了一块还没有舞台的屏幕：在那块屏上台，原来的格子空出来
-            if let dd = prof.display(containing: f.center), dd.uuid != u, stages[dd.uuid] == nil {
+            if let dd = prof.display(containing: f.center), dd.uuid != u, !away.contains(dd.uuid), stages[dd.uuid] == nil {
                 touch(); snapshot()
                 let carried = stages[u]!.stacks.removeValue(forKey: id) ?? []
                 stages[u]!.slots[i] = nil
@@ -1510,14 +1724,14 @@ public final class StageManager {
         guard isActive, actions.canObserve else { return }
         touch()
         driftSince.removeAll(); snapTries.removeAll(); zoomed.removeAll()
-        markSpaces()
+        let away = awayDisplays()
         let live = actions.windows()
         let byID = Dictionary(live.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-        for u in Array(stages.keys) {
+        for u in Array(stages.keys) where !away.contains(u) {
             for (i, id) in stages[u]!.slots.enumerated() {
                 guard let id else { continue }
                 if let w = byID[id] {
-                    if hiddenApps.remove(w.bundleID) != nil || actions.isAppHidden(bundleID: w.bundleID) { actions.unhideApp(bundleID: w.bundleID) }
+                    unhideWindow(w)
                     if w.isMinimized { actions.setMinimized(id, false) }
                 }
                 else if !actions.exists(id) { stages[u]!.slots[i] = nil }
@@ -1526,10 +1740,10 @@ public final class StageManager {
         hideBackground(live)
         if hideStrategy == .offscreenPark { stash.enforce(live: actions.windows(), except: onStage) }
         layoutAll()
-        for u in stages.keys {
+        for u in stages.keys where !away.contains(u) {
             for id in (stages[u]?.windows ?? []).reversed() { actions.focus(id) }
         }
-        if let u = currentDisplay(), let st = stages[u], let id = st.slots[st.active] ?? st.windows.first { actions.focus(id) }
+        if let u = currentDisplay(), !away.contains(u), let st = stages[u], let id = st.slots[st.active] ?? st.windows.first { actions.focus(id) }
         log("一键归位")
     }
 
@@ -1548,11 +1762,34 @@ public final class StageManager {
         return currentDisplay()
     }
 
+    /// 系统通知用户已手动取消隐藏时，交回该实例的所有权。之后再手动 ⌘H 属于用户。
+    public func didUnhide(pid: Int32) {
+        hiddenInstances = hiddenInstances.filter { $0.pid != pid }
+    }
+
+    /// 退出、切策略和应用终止共用。已退出、被替换、已显示的进程不再调用 unhide。
+    public func restoreHiddenApps() {
+        for app in hiddenInstances {
+            if !actions.hiddenInstances(bundleID: app.bundleID).contains(app) || actions.unhideApp(app) {
+                hiddenInstances.remove(app)
+            } else { log("归还原生隐藏失败，保留重试：\(app.bundleID) pid=\(app.pid)") }
+        }
+    }
+
+    @discardableResult
+    public func unhideWindow(_ w: WindowInfo) -> Bool {
+        guard let app = actions.hiddenInstances(bundleID: w.bundleID).first(where: { $0.pid == w.pid }) else {
+            didUnhide(pid: w.pid)
+            return true
+        }
+        guard actions.unhideApp(app) else { return false }
+        hiddenInstances.remove(app)
+        return true
+    }
+
     /// 从后台 / 原生隐藏 / 最小化里拿回来
     private func bringBack(_ w: WindowInfo) {
-        if hiddenApps.remove(w.bundleID) != nil || actions.isAppHidden(bundleID: w.bundleID) {
-            actions.unhideApp(bundleID: w.bundleID)
-        }
+        unhideWindow(w)
         if let e = stash.release(w.id) { originals[w.id] = originals[w.id] ?? e.originalFrame }
         else { originals[w.id] = originals[w.id] ?? w.frame }
         if w.isMinimized { actions.setMinimized(w.id, false) }
@@ -1564,12 +1801,9 @@ public final class StageManager {
         guard let w = live.first(where: { $0.id == id }), !tempFloatingBundles.contains(w.bundleID) else { return }
         if let slot { pushHistory(slot.display, slot.index, w) }
         if hideStrategy == .hybridFocus {
-            // 多屏安全：只有当该 App 在所有屏幕的当前工作区里都不需要、且不是随手/临时悬浮 App 时，才原生隐藏它
-            let on = onStage
-            let usedBundles = Set(live.filter { on.contains($0.id) }.map(\.bundleID)).union(effectiveFloatingApps)
-            if !usedBundles.contains(w.bundleID) {
-                if actions.hideApp(bundleID: w.bundleID) { hiddenApps.insert(w.bundleID) }
-            }
+            guard let u = w.displayUUID, stages[u] != nil, !awayDisplays().contains(u),
+                  !protectedBundles(live, on: [u]).contains(w.bundleID) else { return }
+            hideInstance(w)
             return
         }
         let o = originals[w.id] ?? stash.entry(w.id)?.originalFrame ?? w.frame
@@ -1577,42 +1811,50 @@ public final class StageManager {
         stash.stash(w, original: o, byStage: true, near: home[w.id])
     }
 
-    /// 按当前隔离策略收起后台窗口：
-    /// - raiseOnly：不隐藏任何窗口（靠置顶覆盖）
-    /// - hybridFocus：对所有屏都未使用的非随手 App 调用系统原生 hide()（零角落阴影、附属弹窗自动随行）
-    /// - offscreenPark：旧版角落 1px 停靠
+    /// hide 是进程级操作。未参与的屏、其他 Space、无法定位的可见窗口都不归这次切换。
+    private func protectedBundles(_ live: [WindowInfo], on scope: Set<String>) -> Set<String> {
+        let on = onStage
+        var keep = effectiveFloatingApps.union(wakingBundles)
+        for w in live where on.contains(w.id) || (!w.isMinimized && (!w.axAvailable || w.displayUUID.map(scope.contains) != true)) {
+            keep.insert(w.bundleID)
+        }
+        return keep
+    }
+
     @discardableResult
-    private func hideBackground(_ live: [WindowInfo]) -> Set<UInt32> {
+    private func hideInstance(_ w: WindowInfo) -> Bool {
+        guard let app = actions.hideApp(pid: w.pid, bundleID: w.bundleID) else { return false }
+        hiddenInstances.insert(app)
+        return true
+    }
+
+    @discardableResult
+    private func hideBackground(_ live: [WindowInfo], on displays: Set<String>? = nil) -> Set<UInt32> {
+        let scope = (displays ?? Set(stages.keys)).subtracting(awayDisplays())
         switch hideStrategy {
-        case .raiseOnly:
-            return []
+        case .raiseOnly: return []
         case .hybridFocus:
-            let stagedDisplays = Set(stages.keys).subtracting(awayDisplays())
-            let on = onStage
-            let keepBundles = Set(live.filter { on.contains($0.id) }.map(\.bundleID)).union(effectiveFloatingApps)
-            var hidden = Set<UInt32>()
-            var hidBundles = Set<String>()
-            for w in live where stageable(w) && !w.isMinimized && !on.contains(w.id) && !keepBundles.contains(w.bundleID) {
-                guard let u = w.displayUUID, stagedDisplays.contains(u) else { continue }
-                if hidBundles.insert(w.bundleID).inserted {
-                    if actions.hideApp(bundleID: w.bundleID) { hiddenApps.insert(w.bundleID) }
-                }
-                hidden.insert(w.id)
+            let keep = protectedBundles(live, on: scope)
+            var tried = Set<Int32>(), hidden = Set<UInt32>()
+            for w in live where stageable(w) && !w.isMinimized && !keep.contains(w.bundleID) {
+                guard let u = w.displayUUID, scope.contains(u), tried.insert(w.pid).inserted else { continue }
+                if hideInstance(w) { hidden.insert(w.id) }
             }
             return hidden
         case .offscreenPark:
-            return sweep(live)
+            return sweep(live, on: scope)
         }
     }
 
     /// 已上台屏幕上的其他普通窗口退到后台
     @discardableResult
-    private func sweep(_ live: [WindowInfo]) -> Set<UInt32> {
+    private func sweep(_ live: [WindowInfo], on displays: Set<String>? = nil) -> Set<UInt32> {
         if !seenBaseline { noteSeen(live) }
         var hidden = Set<UInt32>()
-        let stagedDisplays = Set(stages.keys).subtracting(awayDisplays())
+        let stagedDisplays = (displays ?? Set(stages.keys)).subtracting(awayDisplays())
         let on = onStage
-        for w in live where stageable(w) && !w.isMinimized && !on.contains(w.id) && !stash.isStashed(w.id) {
+        let waiting = wakingBundles
+        for w in live where stageable(w) && !w.isMinimized && !on.contains(w.id) && !stash.isStashed(w.id) && !waiting.contains(w.bundleID) {
             guard let u = w.displayUUID, stagedDisplays.contains(u) else { continue }
             // 附属窗口：它的 App 还在台上就浮着；App 下台了就跟着退到后台（不再算附属）
             if companions.contains(w.id) || adoptCompanion(w, live: live) {
@@ -1633,7 +1875,7 @@ public final class StageManager {
     private var displayChangeToken = 0
 
     /// 插拔屏：拔掉的屏上的舞台先记着（它的窗口不会被藏到角落，插回来时那块屏原来的舞台自动恢复）
-    public func displaysChanged() {
+    public func displaysChanged(skipping stale: Set<String> = []) {
         guard isActive else { return }
         guard actions.canObserve else { log("锁屏中插拔了屏：等解锁后再处理"); return }
         touch()
@@ -1641,6 +1883,8 @@ public final class StageManager {
         let token = displayChangeToken
         let prof = actions.profile()
         for u in Array(stages.keys) where prof.display(uuid: u) == nil {
+            cancelSelection(on: u)
+            cancelPendingVerify(u)
             parked[u] = stages.removeValue(forKey: u)
             spaceOf[u] = nil
             log("屏幕拔掉了：先记住它的舞台")
@@ -1649,6 +1893,7 @@ public final class StageManager {
         let byID = Dictionary(live.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         for (u, st) in parked where prof.display(uuid: u) != nil {
             parked[u] = nil
+            guard !stale.contains(u), stages[u] == nil else { continue }
             var slots = st.slots
             for (i, id) in slots.enumerated() {
                 guard let id else { continue }
@@ -1662,55 +1907,74 @@ public final class StageManager {
             stages[u] = DisplayStage(spec: st.spec, slots: slots, active: st.active, locked: st.locked, stacks: stacks)
             log("屏幕插回来了：恢复它的舞台")
         }
-        markSpaces()
-        if hideStrategy == .offscreenPark { sweep(actions.windows()) }
-        layoutAll()
-        // 插拔后系统会重建各块屏的桌面（Space），编号可能过几秒才换。用 token 防止连续拔插串台
+        let here = Set(stages.keys).subtracting(awayDisplays()).subtracting(stale)
+        markSpaces(here)
+        if hideStrategy == .offscreenPark { sweep(actions.windows(), on: here) }
+        for u in here { layout(u) }
+        // 插拔后系统可能再次挪窗。只复查当时在场且尚未重排的屏，不能重认已经离开的桌面。
+        let generations = layoutGeneration
         for delay in [3.0, 8.0] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                 guard let self, self.isActive, self.actions.canObserve, token == self.displayChangeToken else { return }
                 let away = self.awayDisplays()
-                guard !away.isEmpty else { return }
-                self.log("插拔后桌面编号变了（\(away.count) 块屏），重新认一下")
-                self.markSpaces()
-                if self.hideStrategy == .offscreenPark { self.sweep(self.actions.windows()) }
-                self.layoutAll()
+                for u in here where !away.contains(u) && self.layoutGeneration[u] == generations[u] {
+                    guard let gen = generations[u] else { continue }
+                    self.verify(u, token: gen, attempt: 0)
+                }
             }
         }
     }
 
     /// 屏幕可用区域变了（Dock 变长 / 隐藏、菜单栏变化）但屏幕没换：原地按新区域重排
-    public func relayout() {
+    public func relayout(ifUnchanged generations: [String: Int]? = nil) {
         guard isActive, actions.canObserve else { return }
-        touch()
-        layoutAll()
+        let away = awayDisplays()
+        for u in stages.keys where !away.contains(u) && (generations == nil || generations?[u] == layoutGeneration[u]) {
+            touch()
+            layout(u)
+        }
     }
 
     private func layout(_ u: String) {
+        guard !awayDisplays().contains(u), let d = actions.profile().display(uuid: u) else { return }
         tidyStacks(u)
-        recordSlots(u)
-        guard let st = stages[u], let d = actions.profile().display(uuid: u) else { return }
-        for id in st.allWindows { temporarySnaps[id] = nil }
-        for (id, f) in stackTargets(st, in: d.visible) { actions.setFrame(id, f); everStaged.insert(id) }
-        if spaceOf[u] == nil, let sp = actions.displaySpaces()[u] { spaceOf[u] = sp }
-        let fr = frames(st, in: d.visible)
-        let ids = st.windows
-        let before = actions.frames(of: ids)
-        for (i, id) in st.slots.enumerated() where i < fr.count {
-            if let id { actions.setFrame(id, fr[i]); everStaged.insert(id); snapTries[id] = nil }
-        }
-        // Chrome、Electron 类 App 改尺寸是异步的，有的还有最小宽度（微信、钉钉…）。
-        // 等一下读回真实尺寸：没到位的重试一次；还是更宽 = 最小宽度，记下来、让别的格子让出空间
-        verify(u, before: before, attempt: 0)
+        guard let st = stages[u] else { return }
+        if !writeFrames(st, in: d.visible) { log("布局写入未全部成功，稍后校验：\(u)") }
+        if spaceOf[u] == nil { markSpaces([u]) }
+        didLayout(u)
     }
 
-    private var verifyToken: [String: Int] = [:]
+    private func writeFrames(_ st: DisplayStage, in rect: CGRect) -> Bool {
+        var ok = true
+        for (id, f) in stackTargets(st, in: rect) {
+            if !actions.setFrame(id, f) { ok = false }
+        }
+        let fr = frames(st, in: rect)
+        for (i, id) in st.slots.enumerated() where i < fr.count {
+            if let id, !actions.setFrame(id, fr[i]) { ok = false }
+        }
+        return ok
+    }
 
-    private func verify(_ u: String, before: [UInt32: CGRect], attempt: Int) {
-        verifyToken[u, default: 0] += 1
-        let token = verifyToken[u]!
+    private func didLayout(_ u: String) {
+        guard let st = stages[u] else { return }
+        recordSlots(u)
+        for id in st.allWindows { temporarySnaps[id] = nil; everStaged.insert(id); snapTries[id] = nil }
+        cancelPendingVerify(u)
+        verify(u, token: layoutGeneration[u, default: 0], attempt: 0)
+    }
+
+    public private(set) var layoutGeneration: [String: Int] = [:]
+
+    private func cancelPendingVerify(_ u: String) {
+        layoutGeneration[u, default: 0] &+= 1
+    }
+
+    /// Chrome、Electron 的异步尺寸写入需要复查。所有重试沿用最初的布局代次。
+    private func verify(_ u: String, token: Int, attempt: Int) {
         let run = { [weak self] in
-            guard let self, self.isActive, token == self.verifyToken[u], let st = self.stages[u],
+            guard let self, self.isActive, self.actions.canObserve, token == self.layoutGeneration[u],
+                  !self.awayDisplays().contains(u), let st = self.stages[u],
                   let d = self.actions.profile().display(uuid: u) else { return }
             let fr = self.frames(st, in: d.visible)
             let actual = self.actions.frames(of: st.windows)
@@ -1725,7 +1989,7 @@ public final class StageManager {
             guard !off.isEmpty else { return }
             if attempt == 0 {
                 for (i, id) in off { self.actions.setFrame(id, fr[i]) }
-                self.verify(u, before: before, attempt: 1)
+                self.verify(u, token: token, attempt: 1)
                 return
             }
             guard attempt == 1 else { return }
@@ -1747,7 +2011,7 @@ public final class StageManager {
                 for (i, id) in st2.slots.enumerated() where i < fr2.count {
                     if let id, self.temporarySnaps[id] == nil { self.actions.setFrame(id, fr2[i]) }
                 }
-                self.verify(u, before: before, attempt: 2)
+                self.verify(u, token: token, attempt: 2)
                 self.onRelayout(u)
             }
         }

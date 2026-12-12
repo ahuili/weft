@@ -16,7 +16,7 @@ final class SnapController {
     let model: AppModel
     private var previewPanel: NSPanel?
     private let previewState = SnapPreviewState()
-    private var activeZone: (display: String, zone: SnapZone)?
+    private var activeZone: (window: UInt32, display: String, zone: SnapZone)?
 
     init(model: AppModel) { self.model = model }
 
@@ -26,7 +26,7 @@ final class SnapController {
 
     /// 拖动窗口期间每帧更新（返回 true 表示已接管为落点预览，调用方无需再走旧版跨屏预览）
     func updateDrag(window w: WindowInfo, cursor p: CGPoint, modifiers: NSEvent.ModifierFlags) -> Bool {
-        guard let d = model.profile.display(containing: p) else {
+        guard let d = model.profile.displays.first(where: { $0.frame.contains(p) }) else {
             hidePreview()
             return false
         }
@@ -49,8 +49,8 @@ final class SnapController {
             return false
         }
         let rect = SnapZones.frame(for: zone, in: d.visible, gap: CGFloat(model.settings.stageGap))
-        if activeZone?.display != d.uuid || activeZone?.zone != zone {
-            activeZone = (d.uuid, zone)
+        if activeZone?.window != w.id || activeZone?.display != d.uuid || activeZone?.zone != zone {
+            activeZone = (w.id, d.uuid, zone)
             showPreview(rect: rect, zone: zone, hint: hint)
         }
         return true
@@ -59,20 +59,22 @@ final class SnapController {
     /// 松手时若有激活的落点预览，执行贴合并返回 true
     @discardableResult
     func finishDrag(window w: WindowInfo) -> Bool {
-        guard let target = activeZone else { return false }
+        guard let target = activeZone, target.window == w.id,
+              model.system.profile().display(uuid: target.display) != nil else { hidePreview(); return false }
         hidePreview()
         snap(w, to: target.zone, on: target.display)
         return true
     }
 
     func hidePreview() {
+        guard activeZone != nil else { return }
         activeZone = nil
         guard let p = previewPanel, p.isVisible else { return }
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.14
             p.animator().alphaValue = 0
-        }) { [weak p] in
-            Task { @MainActor in p?.orderOut(nil) }
+        }) { [weak self, weak p] in
+            Task { @MainActor in if self?.activeZone == nil { p?.orderOut(nil) } }
         }
     }
 
@@ -155,8 +157,12 @@ final class SnapController {
             }
         }
         let dest = SnapZones.frame(for: .focus, in: target.visible, gap: gap)
-        model.system.setFrame(w.id, dest)
-        model.system.focus(w.id)
+        if model.stageActive {
+            guard model.stage.placeGeometry(w, frame: dest, on: target.uuid) else { return }
+        } else {
+            guard model.system.setFrame(w.id, dest) else { return }
+            model.system.focus(w.id)
+        }
         let name = model.role(of: target.uuid).map(DisplayProfile.roleName) ?? target.name
         Toast.show("🖥 「\(model.short(w))」移到\(name)", seconds: 1.4)
     }
@@ -165,7 +171,7 @@ final class SnapController {
 
     func snap(_ w: WindowInfo, to zone: SnapZone, on displayUUID: String) {
         let prof = model.system.profile()
-        guard let d = prof.display(uuid: displayUUID) ?? prof.main else { return }
+        guard let d = prof.display(uuid: displayUUID), !model.stage.awayDisplays().contains(displayUUID) else { return }
         if model.stageActive {
             if model.stage.snap(w, to: zone, on: d) {
                 model.stageChanged()

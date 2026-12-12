@@ -641,15 +641,15 @@ struct SlotCell: View {
         .onTapGesture { onPick() }
         .contextMenu {
             if let m = slot?.member, !m.bundleID.isEmpty {
-                Button(m.matchAppOnly == true ? "取消「仅按 App 匹配」" : "📌 仅按 App 匹配（单窗软件最稳）") {
-                    model.setSceneSlotRule(sceneID, index, keyword: m.titleKeyword, appOnly: m.matchAppOnly != true)
+                Button(m.appOnly ? "取消「仅按 App 匹配」" : "📌 仅按 App 匹配（单窗软件最稳）") {
+                    model.setSceneSlotRule(sceneID, index, keyword: nil, appOnly: !m.appOnly)
                 }
                 Button("🏷 设置标题关键词匹配规则…") {
-                    ruleKeyword = m.titleKeyword ?? ""
-                    ruleAppOnly = m.matchAppOnly == true
+                    ruleKeyword = m.keyword ?? ""
+                    ruleAppOnly = m.appOnly
                     editingRule = true
                 }
-                if m.titleKeyword != nil || m.matchAppOnly == true {
+                if m.hasRule {
                     Button("清除匹配规则") {
                         model.setSceneSlotRule(sceneID, index, keyword: nil, appOnly: false)
                     }
@@ -663,6 +663,7 @@ struct SlotCell: View {
                 Text("声明式匹配规则").font(.system(size: 13, weight: .bold))
                 Text("重启或切换标签页后，按规则稳定认回该窗口，不再错配。").font(.system(size: 11)).foregroundStyle(.secondary)
                 TextField("标题包含关键词（如：AI、工作、weft）", text: $ruleKeyword).textFieldStyle(.roundedBorder)
+                    .disabled(ruleAppOnly)
                 Toggle("不看标题，仅按 App 匹配（适合单窗口 App）", isOn: $ruleAppOnly).font(.system(size: 12))
                 HStack {
                     Spacer()
@@ -683,8 +684,8 @@ struct SlotCell: View {
     }
 
     private func ruleBadge(_ m: WorkContext.Member) -> String? {
-        if let kw = m.titleKeyword, !kw.isEmpty { return "规则：含「\(kw)」" }
-        if m.matchAppOnly == true { return "规则：按 App" }
+        if let kw = m.keyword { return "规则：含「\(kw)」" }
+        if m.appOnly { return "规则：按 App" }
         return nil
     }
 }

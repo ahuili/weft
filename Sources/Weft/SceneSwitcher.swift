@@ -170,7 +170,7 @@ final class SceneSwitcher {
     /// 这块屏现在摆着的场景在第几张（临时独享其他 App 时，以离开前的场景为起点）
     private func currentIndex(on u: String) -> Int? {
         if let i = state.items.firstIndex(where: { if case .scene(let c) = $0 { return model.sceneShowing(c) == u }; return false }) { return i }
-        if let prev = model.lastSceneBeforeTemp[u] {
+        if let prev = model.stage.tempSoloSessions[u]?.prevSceneID {
             return state.items.firstIndex { if case .scene(let c) = $0 { return c.id == prev }; return false }
         }
         return nil
@@ -192,7 +192,7 @@ final class SceneSwitcher {
             panel?.makeKeyAndOrderFront(nil)
             return
         }
-        if case .scene(let c) = state.selected, model.sceneShowing(c) == state.display { hide(); return }
+        if case .scene(let c) = state.selected, model.sceneShowing(c) == state.display, model.wakingScene[state.display] == nil { hide(); return }
         apply()
     }
 

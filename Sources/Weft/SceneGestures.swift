@@ -38,13 +38,19 @@ final class SceneKeys {
     /// 截取最后一次收到按键的时间
     fileprivate var lastSeen = Date()
     private var watchdog: Timer?
+    private var generation = 0
 
     /// 截取跑了几天后可能「系统说开着、其实一个键都收不到」（⌃←→ 突然没反应，重启 Weft 才好）。
     /// 每 10 秒对一下：系统刚收到过按键，我们却很久没收到 → 拆掉重新接上
     private func watch() {
         watchdog?.invalidate()
         watchdog = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
-            guard let self, self.tap != nil else { return }
+            guard let self else { return }
+            if !self.isRunning {
+                if self.holding { self.cancelHolding() }
+                if AXIsProcessTrusted() { self.stop(); self.start() }
+                return
+            }
             let sys = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown)
             // 输密码时（安全输入）系统本来就不给截取按键，不算坏了
             guard sys < 10, !IsSecureEventInputEnabled(), Date().timeIntervalSince(self.lastSeen) > sys + 20 else { return }
@@ -54,7 +60,9 @@ final class SceneKeys {
     }
 
     func start() {
+        if watchdog == nil { watch() }
         guard tap == nil else { return }
+        generation &+= 1
         let mask = CGEventMask(1 << CGEventType.keyDown.rawValue) | CGEventMask(1 << CGEventType.flagsChanged.rawValue)
         guard let t = CGEvent.tapCreate(tap: .cghidEventTap, place: .headInsertEventTap, options: .defaultTap,
                                         eventsOfInterest: mask, callback: sceneKeysCallback,
@@ -64,16 +72,39 @@ final class SceneKeys {
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         CGEvent.tapEnable(tap: t, enable: true)
         lastSeen = Date()
-        if watchdog == nil { watch() }
     }
 
     func stop() {
+        watchdog?.invalidate(); watchdog = nil
+        cancelHolding()
         if let s = source { CFRunLoopRemoveSource(CFRunLoopGetMain(), s, .commonModes) }
-        if let t = tap { CGEvent.tapEnable(tap: t, enable: false) }
-        tap = nil; source = nil; holding = false
+        if let t = tap { CGEvent.tapEnable(tap: t, enable: false); CFMachPortInvalidate(t) }
+        tap = nil; source = nil
     }
 
-    fileprivate func reenable() { if let t = tap { CGEvent.tapEnable(tap: t, enable: true) } }
+    private func cancelHolding() {
+        generation &+= 1
+        guard holding else { return }
+        holding = false
+        let token = generation
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.generation == token else { return }
+            self.onCancel()
+        }
+    }
+
+    fileprivate func reenable() {
+        cancelHolding()
+        if let t = tap { CGEvent.tapEnable(tap: t, enable: true) }
+    }
+
+    private func enqueue(_ action: @escaping (SceneKeys) -> Void) {
+        let token = generation
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.generation == token, self.enabled() else { return }
+            action(self)
+        }
+    }
 
     /// 返回 true = 这个按键归 Weft，系统看不到
     fileprivate func handle(_ type: CGEventType, _ e: CGEvent) -> Bool {
@@ -82,10 +113,10 @@ final class SceneKeys {
         if type == .flagsChanged {
             if holding && !flags.contains(.maskControl) {
                 holding = false
-                DispatchQueue.main.async { [weak self] in self?.onCommit() }
+                enqueue { $0.onCommit() }
             } else if !holding && flags.contains(.maskControl) {
                 // 刚按下 ⌃：可能马上要按方向键，先在下一轮把窗口列表准备好（不在截取回调里做，免得拖慢按键）
-                DispatchQueue.main.async { [weak self] in MainActor.assumeIsolated { if self?.enabled() == true { self?.onPress() } } }
+                enqueue { $0.onPress() }
             }
             return false
         }
@@ -99,12 +130,11 @@ final class SceneKeys {
         }
         let code = e.getIntegerValueField(.keyboardEventKeycode)
         if holding && code == 53 {   // Esc：不换了
-            holding = false
-            DispatchQueue.main.async { [weak self] in self?.onCancel() }
+            cancelHolding()
             return true
         }
         if holding && code == 48 {   // ⌃Tab：换屏（卡片开着的时候才接管，平时 ⌃Tab 照常给浏览器之类）
-            DispatchQueue.main.async { [weak self] in self?.onTab() }
+            enqueue { $0.onTab() }
             return true
         }
         guard code == 123 || code == 124 else { return false }
@@ -114,9 +144,9 @@ final class SceneKeys {
         let step = code == 124 ? 1 : -1
         holding = true
         // 首步、连按、换屏和松键提交都排到同一主队列，按事件顺序执行。
-        DispatchQueue.main.async { [weak self] in
-            self?.log("⌃方向键 code=\(code)")
-            self?.onStep(step)
+        enqueue { keys in
+            keys.log("⌃方向键 code=\(code)")
+            keys.onStep(step)
         }
         return true
     }
@@ -164,7 +194,8 @@ final class SceneSwipe {
         let register = unsafeBitCast(pReg, to: Register.self)
         let startDev = unsafeBitCast(pStart, to: Start.self)
         guard let list = createList()?.takeRetainedValue() as? [AnyObject] else { return }
-        SwipeState.shared.owner = self
+        guard !list.isEmpty else { return }
+        SwipeState.shared.attach(self)
         for d in list {
             let dev = Unmanaged.passRetained(d).toOpaque()
             register(dev, swipeCallback)
@@ -177,6 +208,15 @@ final class SceneSwipe {
     /// 睡眠唤醒、插拔外接触控板以后，系统会重建触控板设备，之前登记的回调就收不到触点了（四指滑突然没反应）。
     /// 这时整个拆掉重新登记一遍
     func restart() {
+        stop()
+        start()
+    }
+
+    func cancelGesture() { SwipeState.shared.invalidate(owner: self, detach: false) }
+
+    func stop() {
+        // 先使回调失效，再注销设备；注销可能同步等待触控板线程，不能持锁。
+        SwipeState.shared.invalidate(owner: self, detach: true)
         if running, let fw = Self.mtFramework {
             typealias Unregister = @convention(c) (UnsafeMutableRawPointer, MTCallback) -> Void
             typealias Stop = @convention(c) (UnsafeMutableRawPointer) -> Void
@@ -190,30 +230,18 @@ final class SceneSwipe {
         }
         devices.removeAll()
         running = false
-        SwipeState.shared.reset()
-        start()
     }
 
-    /// first：这次手势的第一步（要先问一下现在接不接管；不接管就整个手势都不管）
-    fileprivate func step(_ n: Int, first: Bool) {
+    fileprivate enum Event { case touch, step(Int), commit }
+
+    fileprivate func enqueue(_ event: Event, generation: Int) {
         DispatchQueue.main.async { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                guard self.enabled() else { SwipeState.shared.reset(); return }
-                self.onStep(n)
-            }
-        }
-    }
-
-    fileprivate func touched() {
-        DispatchQueue.main.async { [weak self] in MainActor.assumeIsolated { if self?.enabled() == true { self?.onTouch() } } }
-    }
-
-    fileprivate func commit() {
-        DispatchQueue.main.async { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self, self.enabled() else { return }
-                self.onCommit()
+            guard let self, SwipeState.shared.isCurrent(self, generation: generation) else { return }
+            guard self.enabled() else { self.cancelGesture(); return }
+            switch event {
+            case .touch: self.onTouch()
+            case .step(let n): self.onStep(n)
+            case .commit: self.onCommit()
             }
         }
     }
@@ -224,8 +252,31 @@ typealias MTCallback = @convention(c) (UnsafeMutableRawPointer?, UnsafeMutableRa
 /// 手势进行中的状态（回调在触控板自己的线程上）
 private final class SwipeState {
     static let shared = SwipeState()
-    weak var owner: SceneSwipe?
-    let lock = NSLock()
+    private weak var owner: SceneSwipe?
+    private var generation = 0
+    private var fingers = 4
+    private var stepDistance: Float = 0.08
+    private let lock = NSLock()
+
+    func attach(_ swipe: SceneSwipe) {
+        lock.withLock {
+            resetLocked()
+            owner = swipe
+            fingers = swipe.fingers; stepDistance = swipe.stepDistance
+        }
+    }
+
+    func invalidate(owner swipe: SceneSwipe, detach: Bool) {
+        lock.withLock {
+            guard owner === swipe else { return }
+            resetLocked()
+            if detach { owner = nil }
+        }
+    }
+
+    func isCurrent(_ swipe: SceneSwipe, generation token: Int) -> Bool {
+        lock.withLock { owner === swipe && generation == token }
+    }
     var tracking = false
     /// 方向定了没有：0 还没定，1 横着（归 Weft），-1 竖着（调度中心之类，这次手势不管）
     var axis = 0
@@ -236,53 +287,59 @@ private final class SwipeState {
     /// 手指数掉下去的帧数（手指偶尔被认丢一两帧，不能当成抬手）
     var lowFrames = 0
     var stepped = false
-    func reset() { lock.lock(); tracking = false; stepped = false; axis = 0; lowFrames = 0; lock.unlock() }
+    private func resetLocked() {
+        generation &+= 1
+        tracking = false; stepped = false; axis = 0; lowFrames = 0
+    }
+
+    /// 每帧触点。MTTouch 结构 96 字节，归一化坐标 (x, y) 在偏移 32。
+    func handle(_ touches: UnsafeMutableRawPointer?, _ count: Int32) -> Int32 {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let owner else { return 0 }
+        let n = Int(count)
+        if n >= fingers, let touches {
+            lowFrames = 0
+            var sx: Float = 0, sy: Float = 0
+            for i in 0..<n {
+                let p = touches.advanced(by: i * 96 + 32).assumingMemoryBound(to: Float.self)
+                sx += p[0]; sy += p[1]
+            }
+            let x = sx / Float(n), y = sy / Float(n)
+            if !tracking {
+                tracking = true; axis = 0; stepped = false
+                startX = x; startY = y; baseX = x; lastX = x; lastY = y; lastCount = n
+                owner.enqueue(.touch, generation: generation)
+                return 0
+            }
+            // 手指数变了（多搭了一根 / 少认了一根）：平均位置会跳，从这里重新算，不当成滑动
+            if n != lastCount { lastCount = n; baseX = x - (lastX - baseX); startY = y - (lastY - startY); startX = x - (lastX - startX); lastX = x; lastY = y; return 0 }
+            lastX = x; lastY = y
+            // 先定方向：走出一小段后看横着多还是竖着多，定了这次手势就不再变（以前斜一点就一直不动）
+            if axis == 0 {
+                let ax = abs(x - startX), ay = abs(y - startY)
+                guard max(ax, ay) >= 0.025 else { return 0 }
+                axis = ax >= ay * 0.8 ? 1 : -1
+            }
+            guard axis == 1 else { return 0 }
+            let dx = x - baseX
+            guard abs(dx) >= stepDistance else { return 0 }
+            // 手指往左 = 去右边那个（和切系统桌面一样）
+            owner.enqueue(.step(dx < 0 ? 1 : -1), generation: generation)
+            stepped = true
+            baseX += dx < 0 ? -stepDistance : stepDistance   // 多出来的距离留给下一格，滑得快也不丢格
+        } else if tracking {
+            // 全抬起来了才算结束；只是少认了一两帧的手指，等等看
+            lowFrames += 1
+            guard n == 0 || lowFrames >= 6 else { return 0 }
+            tracking = false
+            axis = 0
+            if stepped { stepped = false; owner.enqueue(.commit, generation: generation) }
+        }
+        return 0
+    }
 }
 
-/// 每帧触点。MTTouch 结构 96 字节，归一化坐标 (x, y) 在偏移 32
 private let swipeCallback: MTCallback = { _, touches, count, _, _ in
-    let st = SwipeState.shared
-    guard let owner = st.owner else { return 0 }
-    let n = Int(count)
-    st.lock.lock()
-    defer { st.lock.unlock() }
-    if n >= owner.fingers, let touches {
-        st.lowFrames = 0
-        var sx: Float = 0, sy: Float = 0
-        for i in 0..<n {
-            let p = touches.advanced(by: i * 96 + 32).assumingMemoryBound(to: Float.self)
-            sx += p[0]; sy += p[1]
-        }
-        let x = sx / Float(n), y = sy / Float(n)
-        if !st.tracking {
-            st.tracking = true; st.axis = 0; st.stepped = false
-            st.startX = x; st.startY = y; st.baseX = x; st.lastX = x; st.lastY = y; st.lastCount = n
-            owner.touched()
-            return 0
-        }
-        // 手指数变了（多搭了一根 / 少认了一根）：平均位置会跳，从这里重新算，不当成滑动
-        if n != st.lastCount { st.lastCount = n; st.baseX = x - (st.lastX - st.baseX); st.startY = y - (st.lastY - st.startY); st.startX = x - (st.lastX - st.startX); st.lastX = x; st.lastY = y; return 0 }
-        st.lastX = x; st.lastY = y
-        // 先定方向：走出一小段后看横着多还是竖着多，定了这次手势就不再变（以前斜一点就一直不动）
-        if st.axis == 0 {
-            let ax = abs(x - st.startX), ay = abs(y - st.startY)
-            guard max(ax, ay) >= 0.025 else { return 0 }
-            st.axis = ax >= ay * 0.8 ? 1 : -1
-        }
-        guard st.axis == 1 else { return 0 }
-        let dx = x - st.baseX
-        guard abs(dx) >= owner.stepDistance else { return 0 }
-        // 手指往左 = 去右边那个（和切系统桌面一样）
-        owner.step(dx < 0 ? 1 : -1, first: !st.stepped)
-        st.stepped = true
-        st.baseX += dx < 0 ? -owner.stepDistance : owner.stepDistance   // 多出来的距离留给下一格，滑得快也不丢格
-    } else if st.tracking {
-        // 全抬起来了才算结束；只是少认了一两帧的手指，等等看
-        st.lowFrames += 1
-        guard n == 0 || st.lowFrames >= 6 else { return 0 }
-        st.tracking = false
-        st.axis = 0
-        if st.stepped { st.stepped = false; owner.commit() }
-    }
-    return 0
+    SwipeState.shared.handle(touches, count)
 }

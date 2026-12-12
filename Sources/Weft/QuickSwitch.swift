@@ -277,7 +277,7 @@ final class QuickSwitchController {
             if current { return }
             if model.stage.raiseInStack(w.id) { model.stageChanged(); model.syncScenes() } else { model.focus(w) }
         case .scene(let c, let current)?:
-            if !current { model.switchScene(c, on: u) }
+            if !current || model.wakingScene[u] != nil { model.switchScene(c, on: u) }
         case nil: break
         }
     }

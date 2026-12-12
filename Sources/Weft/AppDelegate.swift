@@ -68,7 +68,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.hub.hide(); self.shelf.hide()
             if slot == -1 { self.deck.closePicker(); return }
             // 等窗口排好再弹（格子位置要用新的）
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { self.deck.showPicker(display: u, slot: slot) }
+            let generation = self.model.stage.layoutGeneration[u]
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                guard let self, self.model.stageActive, self.model.stage.layoutGeneration[u] == generation,
+                      !self.model.stage.awayDisplays().contains(u) else { return }
+                self.deck.showPicker(display: u, slot: slot)
+            }
         }
         model.onStageRevision = { [weak self] in
             self?.deck.cancelStaleWheel()
@@ -187,6 +192,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        screenDebounce?.cancel(); swipeRearmWork?.cancel()
+        deck.removeWheel()
+        sceneKeys.stop()
+        sceneSwipe.stop()
         curtain.hide(animated: false)
         model.shutdown()
     }
@@ -214,9 +223,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         sceneSwipe.onCommit = { [weak self] in self?.scenes.commitPeek() }
         sceneSwipe.onTouch = { [weak self] in self?.scenes.prewarm() }
         sceneKeys.onPress = { [weak self] in self?.scenes.prewarm() }
-        sceneKeys.start()
-        sceneSwipe.start()
-        model.stageLog.append("场景手势：⌃←→ \(sceneKeys.isRunning ? "已接管" : "没接上（缺辅助功能权限？）") · 四指滑 \(sceneSwipe.running ? "已接上" : "没找到触控板")")
     }
 
     func bindTriggers() {
@@ -279,7 +285,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func stageChanged(_ on: Bool) {
-        if on { deck.installWheel() } else { deck.hideAll() }
+        if on {
+            sceneKeys.start()
+            sceneSwipe.start()
+            deck.installWheel()
+        } else {
+            swipeRearmWork?.cancel(); swipeRearmWork = nil
+            sceneKeys.stop()
+            sceneSwipe.stop()
+            scenes.cancelPeek()
+            deck.removeWheel()
+            deck.hideAll()
+        }
         deck.refreshPlaceholders()
         if on && model.settings.stageCurtain {
             curtain.look = model.settings.curtainLook
@@ -679,24 +696,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: 显示器
 
     func watchDisplays() {
-        let trigger: (Notification) -> Void = { [weak self] _ in
+        let trigger: @Sendable (Notification) -> Void = { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
                 self.screenDebounce?.cancel()
+                let generations = self.model.stage.layoutGeneration
+                let session = self.model.stageGeneration
                 let w = DispatchWorkItem { [weak self] in
                     guard let self else { return }
                     self.screenDebounce = nil
                     // 锁屏 / 合盖睡眠里插拔了屏：这时动不了窗口（舞台那边会直接跳过），也不能把这次变化记成「处理过了」。
                     // 以前这里先记下新的屏幕组合、舞台却什么都没做：拔掉的屏上那几个窗口被系统挪到笔记本左下角，
                     // 插回来也不摆回去，要手动点一下。现在先不记，解锁后（或下面的定时检查）再处理
-                    guard self.model.system.canObserve else { return }
+                    guard self.model.stageGeneration == session, self.model.system.canObserve else { return }
                     // 这个通知很吵：最小化一个窗口（Dock 变长）、Dock 自动隐藏、唤醒都会发。
                     // 屏幕没真的变（还是那几块、位置尺寸一样）就只在舞台里原地重排，不退出舞台
                     let key = Self.screenKey()
                     if self.model.stageActive {
                         // 息屏/唤醒时扩展屏会短暂消失又回来：系统把它上面的无边框窗口（边缘感应条、幕布与灯效层）推到主屏 (0,0)，回来后屏幕「没变」也必须立刻对齐归位
                         if key == self.lastScreenKey {
-                            self.model.stage.relayout()
+                            self.model.stage.relayout(ifUnchanged: generations)
                             self.model.stageChanged()
                             self.shelf.rebuildTriggers()
                             self.curtain.realignIfDrifted()
@@ -707,7 +726,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         // 插回来时那块屏原来的场景自动摆回去
                         self.lastScreenKey = key
                         self.model.refresh(captureThumbs: false)
-                        self.model.stageDisplaysChanged()
+                        self.model.stageDisplaysChanged(ifUnchanged: generations)
                         self.shelf.rebuildTriggers()
                         if self.curtain.isShown { self.curtain.show() }
                         self.deck.refreshPlaceholders()
@@ -727,7 +746,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification,
                                                           object: nil, queue: .main, using: trigger)
         // 唤醒 / 解锁 / 插拔屏（外接触控板常跟着扩展坞一起插拔）后，触控板设备会被系统重建：防抖后统一重登一次
-        let rearm: (Notification) -> Void = { [weak self] _ in
+        let rearm: @Sendable (Notification) -> Void = { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.swipeRearmWork?.cancel()
@@ -735,6 +754,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     MainActor.assumeIsolated {
                         guard let self else { return }
                         self.swipeRearmWork = nil
+                        guard self.model.stageActive else { return }
                         self.sceneSwipe.restart()
                         self.model.stageLog.append(AppModel.clock.string(from: Date()) + " 四指滑重新接上：\(self.sceneSwipe.running ? "好了" : "没找到触控板")")
                     }
@@ -759,6 +779,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // 兜底（挂到统一 2s 心跳，不再单独建定时器）：屏幕组合变了且漏了通知时自动补上；顺便巡检幕布/灯效层是否被系统推歪
         TickCoordinator.shared.register("screenWatchdog") { [weak self] in
             guard let self, self.screenDebounce == nil, self.model.system.canObserve else { return }
+            if self.model.stageActive && Permissions.accessibility { self.deck.installWheel() }
             if self.curtain.isShown { self.curtain.realignIfDrifted() }
             guard Self.screenKey() != self.lastScreenKey else { return }
             self.model.stageLog.append(AppModel.clock.string(from: Date()) + " 屏幕组合变了但没处理过（当时锁屏？），现在补上")

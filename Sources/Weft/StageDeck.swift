@@ -249,6 +249,7 @@ final class StageDeck {
     // MARK: 转轮（⌥ + 滚轮）
 
     private var tap: CFMachPort?
+    private var wheelSource: CFRunLoopSource?
     private var wheel: (target: StageWheelTarget, ring: [WindowInfo], index: Int)?
     /// 这次转轮是在一摞里翻（不换窗口，只选哪个翻到最上面）
     private var fanMode = false
@@ -260,13 +261,18 @@ final class StageDeck {
     let hudState = WheelState()
 
     func installWheel() {
-        guard tap == nil else { return }
+        guard model.stageActive else { return }
+        if let tap, CFMachPortIsValid(tap), CGEvent.tapIsEnabled(tap: tap) { return }
+        removeWheel()
         let mask = (1 << CGEventType.scrollWheel.rawValue) | (1 << CGEventType.flagsChanged.rawValue)
         let cb: CGEventTapCallBack = { _, type, event, refcon in
             guard let refcon else { return Unmanaged.passUnretained(event) }
             let me = Unmanaged<StageDeck>.fromOpaque(refcon).takeUnretainedValue()
             if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-                if let t = MainActor.assumeIsolated({ me.tap }) { CGEvent.tapEnable(tap: t, enable: true) }
+                MainActor.assumeIsolated {
+                    me.cancelWheel()
+                    if let t = me.tap, me.model.stageActive { CGEvent.tapEnable(tap: t, enable: true) }
+                }
                 return Unmanaged.passUnretained(event)
             }
             let swallow = MainActor.assumeIsolated { me.handleTap(type, event) }
@@ -276,8 +282,16 @@ final class StageDeck {
                                         eventsOfInterest: CGEventMask(mask), callback: cb,
                                         userInfo: Unmanaged.passUnretained(self).toOpaque()) else { return }
         tap = t
-        CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, t, 0), .commonModes)
+        wheelSource = CFMachPortCreateRunLoopSource(nil, t, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), wheelSource, .commonModes)
         CGEvent.tapEnable(tap: t, enable: true)
+    }
+
+    func removeWheel() {
+        cancelWheel()
+        if let source = wheelSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
+        if let tap { CGEvent.tapEnable(tap: tap, enable: false); CFMachPortInvalidate(tap) }
+        wheelSource = nil; tap = nil; lastStep = .distantPast
     }
 
     /// 返回 true = 吃掉这个事件

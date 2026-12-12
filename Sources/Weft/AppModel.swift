@@ -51,17 +51,15 @@ final class AppModel: ObservableObject {
     @Published var trash: [WorkContext] = []
     /// 舞台开着时退出 / 重启：下次启动恢复
     var stageWasOn = false
-    /// 刚摆出来、还有窗口没到的场景（App 正在启动）：窗口一出现就补进格子，到时间就不等了
-    var pendingFill: [String: Date] = [:]
-    /// 唤醒中的目标还没落位，不能把眼前的旧窗口同步到它的场景里。
-    var wakingScene: [String: String] = [:]
+    /// 只有真正摆上屏幕后才写 showingScene。等待期间仅用此映射保护目标场景。
+    var wakingScene: [String: String] { stage.pendingScenes.filter(\.value.switching).mapValues(\.sceneID) }
     var launchingApps = Set<String>()
     /// 场景组合（几块屏同时摆）
     @Published var combos: [SceneCombo] = []
     /// 每块屏现在摆着哪个场景（屏幕 → 场景 id）。这块屏上的调整会自动存进这个场景
     @Published var showingScene: [String: String] = [:] {
         didSet {
-            if oldValue != showingScene { stage.clearHistory() }
+            if oldValue != showingScene { sceneAssignCache = nil; stage.clearHistory() }
         }
     }
     /// 每个位置（笔记本 / 扩展屏1…）上次摆的属于它自己的场景：屏插回来 / 换了显示器时照这个摆回去
@@ -73,8 +71,6 @@ final class AppModel: ObservableObject {
     var sceneUsedAt: [String: Date] = [:]
     /// 自动开的单独场景是从哪个场景切过来的：它的 App 退了、场景收掉时回到那个场景
     var soloReturn: [String: String] = [:]
-    /// 临时独享某个未归类窗口前，这块屏原本摆着的场景（供 ⌃←→ 延续位置 / 设成临时悬浮时还原原场景）
-    var lastSceneBeforeTemp: [String: String] = [:]
     /// 动态「临时浮在上面」的 App（会话级，不写死进永久名单：这会儿需要浮着、等会儿一键取消）
     @Published var tempFloatingApps: [String] = []
     /// 空桌面刚开 / 挑窗口的面板刚关：这一小会儿里系统自己换的焦点不算你要把窗口放进空桌面
@@ -88,6 +84,8 @@ final class AppModel: ObservableObject {
     /// 最近一次按下鼠标的位置（判断新窗口是不是点 Dock 开的）
     var lastClick: (at: CGPoint, time: Date)?
     private var clickMonitor: Any?
+    private var unhideObserver: NSObjectProtocol?
+    private(set) var stageGeneration = 0
     /// 切到一个不在任何场景里的窗口：它单独开了新场景，界面问你要不要放进刚才那个场景的某一块
     var onOfferPlacement: (PlacementOffer) -> Void = { _ in }
     /// 点到的窗口还在别的几个场景里：给一排「也在」
@@ -228,7 +226,7 @@ final class AppModel: ObservableObject {
         let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!) > 600
         habits.observe(focused: system.focusedWindow(), away: idle)
         tick += 1
-        if !stageActive && !wakingScene.isEmpty { fillPending() }
+        if !wakingScene.isEmpty && !missionControlPause() { fillPending() }
         if tick % 10 == 5 { freshenThumbs() }
         // 每 4 秒看一眼有没有窗口被关掉（非舞台模式才额外枚举；舞台模式由 stageTimer 顺带对账，避免多定时器重复全量扫窗口）
         if tick % 4 == 0 && !stageActive && system.canObserve {
@@ -266,6 +264,9 @@ final class AppModel: ObservableObject {
     }
 
     func shutdown() {
+        trackTimer?.invalidate(); trackTimer = nil
+        removeStageListeners()
+        stage.restoreHiddenApps()
         habits.persistIfNeeded()
         saveContexts()   // 每块屏上次摆的场景：下次启动 / 开机后照这个摆回去
         stash.restoreAll()
@@ -321,11 +322,13 @@ final class AppModel: ObservableObject {
         stage.tempFloatingBundles = Set(tempFloatingApps)
         // 如果这个窗口现在占着一个临时独享屏，放手并把刚才离开的工作区摆回它下面，让它真正浮在工作区之上
         if let w {
-            if let u = stage.releaseTempSolo(w.id, showingScene: showingScene),
-               let prevID = lastSceneBeforeTemp.removeValue(forKey: u), let prev = contexts.first(where: { $0.id == prevID }) {
-                applyScene(prev, on: u, quiet: true)
+            if let u = stage.locate(w.id)?.display, let session = stage.tempSoloSessions[u],
+               session.windowID == w.id, session.pid == w.pid,
+               stage.releaseTempSolo(w.id, showingScene: showingScene) == u,
+               let prevID = session.prevSceneID, let prev = contexts.first(where: { $0.id == prevID }) {
+                applyScene(prev, on: u, quiet: true, keepOthers: true, restoringTemp: true)
             }
-            if system.isAppHidden(bundleID: bid) { system.unhideApp(bundleID: bid) }
+            stage.unhideWindow(w)
             system.focus(w.id)
         }
         Toast.show("📌 \(name) 临时浮在上面（切场景不藏 · 再按 ⌃⌥F 取消）", seconds: 2.2)
@@ -417,7 +420,10 @@ final class AppModel: ObservableObject {
 
     /// 去某个窗口。v1 自由浮动模式下直接唤醒并聚焦（不抢走当前工作区）；旧版强接管模式下请它上台。
     func focus(_ w: WindowInfo) {
-        if system.isAppHidden(bundleID: w.bundleID) { system.unhideApp(bundleID: w.bundleID) }
+        // 场景切换要先记录隐藏实例；不能在 handleActivation 判断场景之前抢先解隐藏。
+        if stageActive, !stage.companions.contains(w.id), !settings.freeFloatUnassigned,
+           !stage.isOnStage(w.id), handleActivation(w) { return }
+        guard stage.unhideWindow(w) else { return }
         if stageActive {
             // 附属窗口（台上 App 弹出来的看图 / 预览）：就是浮着的，点它 = 切过去
             if stage.companions.contains(w.id) { system.focus(w.id); return }
@@ -429,7 +435,6 @@ final class AppModel: ObservableObject {
                 system.focus(w.id)
                 return
             }
-            if !stage.isOnStage(w.id), handleActivation(w) { return }
             stage.present(w)
             stageChanged()
             return
@@ -596,8 +601,14 @@ final class AppModel: ObservableObject {
     }
 
     func snap(_ w: WindowInfo, _ region: Region) {
-        guard let d = profile.display(uuid: displayable(w).displayUUID) ?? profile.main else { return }
+        let current = system.profile()
+        let uuid = displayable(w).displayUUID ?? current.main?.uuid
+        guard let d = current.display(uuid: uuid) else { return }
         engine.undo.push("分屏", windows: windows)
+        if stageActive {
+            if stage.placeGeometry(w, frame: region.rel.absolute(in: d.visible), on: d.uuid) { stageChanged() }
+            return
+        }
         if stash.isStashed(w.id) { stash.release(w.id); stashed = stash.entries }
         system.setMinimized(w.id, false)
         system.setFrame(w.id, region.rel.absolute(in: d.visible))
@@ -689,6 +700,9 @@ final class AppModel: ObservableObject {
     }
 
     func beginStage() {
+        guard stage.isActive, !stageActive else { return }
+        stageGeneration &+= 1
+        let generation = stageGeneration
         stageActive = true
         if !stageWasOn { stageWasOn = true; saveContexts() }
         lastStageFocus = nil
@@ -699,6 +713,11 @@ final class AppModel: ObservableObject {
         // 焦点变化靠通知即时响应（⌘Tab、点 Dock）；定时器只做兜底和每 2 秒一次的对账
         // 焦点一变（关了窗口、切了 App）就顺手对一次账：关窗后格子能马上补位，平时的对账就可以放慢
         system.onFocusChange = { [weak self] in MainActor.assumeIsolated { self?.stageFocusNotified() } }
+        unhideObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didUnhideApplicationNotification, object: nil, queue: .main) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication, !app.isHidden else { return }
+            MainActor.assumeIsolated { self?.stage.didUnhide(pid: app.processIdentifier) }
+        }
         if launchObserver == nil {
             launchObserver = NSWorkspace.shared.notificationCenter.addObserver(
                 forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] note in
@@ -712,13 +731,17 @@ final class AppModel: ObservableObject {
                 guard let model = self else { return }
                 // App 激活后它的焦点窗口要过一小会儿才稳定
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak model] in
-                    model?.stageFocusNotified()
+                    if model?.stageGeneration == generation { model?.stageFocusNotified() }
                 }
             }
         }
         stageTimer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, !self.missionControlPause() else { return }
+                guard let self, self.stageGeneration == generation else { return }
+                if self.missionControlPause() {
+                    if self.wasDown { self.cancelDrag(); self.wasDown = false; self.stage.resetDrag() }
+                    return
+                }
                 n += 1
                 // 鼠标按着、刚松开 2 秒内：每 0.35 秒看一次（拖窗口归位要跟手）；平时放慢：
                 // 焦点变化有系统通知即时处理，这里约 1 秒兜底一次；App 自己跑偏约 1.4 秒内归位
@@ -737,15 +760,18 @@ final class AppModel: ObservableObject {
                     self.reconcileSoon = false
                     // 对账：真有窗口进出格子 / 藏起放回才通知界面（以前每 2 秒无条件刷新一遍，开着工作台时空闲也占 20% CPU）
                     let before = (self.stage.stages, self.stash.entries)
-                    self.stage.reconcile(mru: self.habits.mru)
-                    self.restoreAfterTempEmpty()
-                    // 顺手检查窗口关闭（复用本轮缓存，不再在 trackTick 里额外扫一遍全量窗口）
-                    let live = self.system.cachedWindows().filter { $0.pid != self.me }
+                    guard self.system.canObserve else { return }
+                    let live = (self.stage.pendingSnapshot() ?? self.system.windows()).filter { $0.pid != self.me }
+                    // 匹配和对账共享同一轮快照，赋值同时使 sceneAssignCache 失效。
+                    if self.windows != live { self.windows = live }
+                    self.seenWindows.formUnion(live.map(\.id))
+                    self.stage.reconcile(mru: self.habits.mru, live: live)
                     if !self.closeWatch.isEmpty && !live.isEmpty { self.noteClosedWindows(before: self.closeWatch, live: live) }
                     if !live.isEmpty { self.closeWatch = live }
                     if self.stage.stages != before.0 || self.stash.entries != before.1 { self.stageChanged() }
                     self.reapAutoSolos(live: live)
                     self.fillPending(live: live)
+                    self.restoreAfterTempEmpty()
                 }
             }
         }
@@ -760,10 +786,13 @@ final class AppModel: ObservableObject {
             clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] _ in
                 let p = NSEvent.mouseLocation
                 MainActor.assumeIsolated {
+                    guard self?.stageGeneration == generation else { return }
                     self?.lastClick = (p, Date())
                     // 仅在旧版强接管模式下点 Dock 才弹「也在这些场景里」；v1 显式工作区模式零弹窗打扰
                     if self?.settings.freeFloatUnassigned == false, self?.clickedDock() == true {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { MainActor.assumeIsolated { self?.offerAltsAfterDock() } }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                            if self?.stageGeneration == generation { self?.offerAltsAfterDock() }
+                        }
                     }
                 }
             }
@@ -801,9 +830,17 @@ final class AppModel: ObservableObject {
     var onDragSnapFinish: ((WindowInfo) -> Bool)?
     var onDragSnapCancel: (() -> Void)?
     private var dragWin: WindowInfo?
-    private var dragFrom: (frame: CGRect, display: String?)?
-    private var dragPlan: StageManager.InsertPlan?
-    private var dragStack: (display: String, slot: Int)?
+    private var dragFrom: (frame: CGRect, display: String?, screens: Set<String>)?
+    private enum DragTarget: Equatable {
+        case stack(String, Int), snap(String), insert(StageManager.InsertPlan)
+        var display: String {
+            switch self {
+            case .stack(let u, _), .snap(let u): return u
+            case .insert(let plan): return plan.display
+            }
+        }
+    }
+    private var dragTarget: DragTarget?
 
     // MARK: 叠放
 
@@ -848,7 +885,7 @@ final class AppModel: ObservableObject {
         }
         let hadStack = shelfStack != nil
         shelfStack = nil
-        guard let u = profile.display(containing: p)?.uuid, let plan = stage.planInsert(w.id, display: u, at: p) else {
+        guard let u = profile.displays.first(where: { $0.frame.contains(p) })?.uuid, let plan = stage.planInsert(w.id, display: u, at: p) else {
             shelfPlan = nil; onDropPreview(nil, ""); return
         }
         if plan != shelfPlan || hadStack {
@@ -861,10 +898,12 @@ final class AppModel: ObservableObject {
     /// 松手：放进去了返回 true
     func shelfDragEnded(_ w: WindowInfo, cancel: Bool) -> Bool {
         defer { shelfPlan = nil; shelfStack = nil; onDropPreview(nil, "") }
-        guard stageActive, !cancel else { return false }
+        guard stageActive, !cancel, let previous = shelfStack?.display ?? shelfPlan?.display,
+              system.profile().display(uuid: previous) != nil else { return false }
+        shelfDragMoved(w, cancel: false)
         if let (u, i) = shelfStack { stackWindow(w, display: u, slot: i); return true }
         let p = CGEvent(source: nil)?.location ?? .zero
-        guard shelfPlan != nil, let u = profile.display(containing: p)?.uuid, let plan = stage.planInsert(w.id, display: u, at: p) else { return false }
+        guard shelfPlan != nil, let u = system.profile().displays.first(where: { $0.frame.contains(p) })?.uuid, let plan = stage.planInsert(w.id, display: u, at: p) else { return false }
         guard stage.insert(w, plan: plan) else { return false }
         stageChanged(); syncScenes()
         system.focus(w.id)
@@ -904,10 +943,10 @@ final class AppModel: ObservableObject {
     }
 
     private func dragBegan() {
-        dragPlan = nil
+        cancelDrag()
         guard let w = system.focusedWindow() else { dragWin = nil; return }
         dragWin = w
-        dragFrom = (w.frame, profile.display(containing: w.frame.center)?.uuid)
+        dragFrom = (w.frame, profile.display(containing: w.frame.center)?.uuid, Set(profile.displays.map(\.uuid)))
         // 拖动期间预览要跟手：单独开一个快的计时器，松手就停（平时不花这份 CPU）
         dragTimer?.invalidate()
         let t = Timer(timeInterval: 0.06, repeats: true) { [weak self] t in
@@ -921,39 +960,47 @@ final class AppModel: ObservableObject {
     }
     private var dragTimer: Timer?
 
+    private func clearDragTarget() {
+        if dragTarget != nil { onDropPreview(nil, "") }
+        dragTarget = nil
+        onDragSnapCancel?()
+    }
+
+    private func cancelDrag() {
+        clearDragTarget()
+        dragWin = nil; dragFrom = nil
+        dragTimer?.invalidate(); dragTimer = nil
+    }
+
     private func dragMoved() {
-        guard let w = dragWin, let from = dragFrom, let f = system.frames(of: [w.id])[w.id] else { return }
-        let moved = abs(f.minX - from.frame.minX) + abs(f.minY - from.frame.minY) > 30 && abs(f.width - from.frame.width) < 4
-        let p = CGEvent(source: nil)?.location ?? f.center
+        guard let w = dragWin, let from = dragFrom, let f = system.frames(of: [w.id])[w.id],
+              abs(f.minX - from.frame.minX) + abs(f.minY - from.frame.minY) > 30,
+              abs(f.width - from.frame.width) < 4, let p = CGEvent(source: nil)?.location,
+              let d = profile.displays.first(where: { $0.frame.contains(p) }),
+              !stage.awayDisplays().contains(d.uuid) else { clearDragTarget(); return }
         let mods = NSEvent.modifierFlags
-        // 1. 按住 ⇧：叠到落点那一格上（同一块屏也行）
-        if moved, mods.contains(.shift), let (u, i) = stage.slotHit(p), let top = stage.stage(for: u)?.slots[i], top != w.id,
+        if mods.contains(.shift), let (u, i) = stage.slotHit(p), let top = stage.stage(for: u)?.slots[i], top != w.id,
            stage.canStack(display: u, slot: i), let base = stage.baseSlotFrames(u).dropFirst(i).first {
             onDragSnapCancel?()
-            let k = min((stage.stage(for: u)?.depth(i) ?? 0) + 1, DisplayStage.maxStack - 1)
-            if dragStack?.display != u || dragStack?.slot != i || dragPlan != nil {
-                dragStack = (u, i)
-                dragPlan = nil
+            if dragTarget != .stack(u, i) {
+                dragTarget = .stack(u, i)
+                let k = min((stage.stage(for: u)?.depth(i) ?? 0) + 1, DisplayStage.maxStack - 1)
                 onDropPreview(StageManager.layer(base, k, of: k), "叠上去 · 第 \(k + 1) 层")
             }
             return
         }
-        let hadStack = dragStack != nil
-        dragStack = nil
-        if hadStack { onDropPreview(nil, "") }
-        // 2. Tangrid / Loop 风格：同屏/跨屏拖到左/右/顶边或四角，或按住 ⌃ 在屏幕任意位置拖动 → 平滑毛玻璃落点预览
-        if moved, onDragSnapUpdate?(w, p, mods) == true {
-            if dragPlan != nil { dragPlan = nil; onDropPreview(nil, "") }
+        if onDragSnapUpdate?(w, p, mods) == true {
+            if dragTarget != .snap(d.uuid) { onDropPreview(nil, "") }
+            dragTarget = .snap(d.uuid)
             return
         }
-        // 3. 拖到另一块屏的非边缘区域：按跨屏插入规划（版式自动长一格）
-        let u = profile.display(containing: p)?.uuid
-        guard moved, !settings.floatingApps.contains(w.bundleID), let u, u != from.display, let plan = stage.planInsert(w.id, display: u, at: p) else {
-            if dragPlan != nil { dragPlan = nil; onDropPreview(nil, "") }
+        let u = d.uuid
+        guard !settings.floatingApps.contains(w.bundleID), u != from.display, let plan = stage.planInsert(w.id, display: u, at: p) else {
+            clearDragTarget()
             return
         }
-        if plan != dragPlan {
-            dragPlan = plan
+        if dragTarget != .insert(plan) {
+            dragTarget = .insert(plan)
             let n = plan.slots.compactMap { $0 }.count
             let label = plan.replaces != nil ? (plan.replaces.flatMap { stage.locate($0) }.map { stage.canStack(display: $0.0, slot: $0.1) } == true ? "换掉这一格 · 按住 ⇧ 叠上去" : "换掉这一格") : (n > (stage.stage(for: u)?.windows.count ?? 0) ? "插到这里 · \(plan.spec.layout.title)" : "放这里")
             onDropPreview(plan.frame, label)
@@ -961,25 +1008,32 @@ final class AppModel: ObservableObject {
     }
 
     private func dragEnded() {
-        defer { dragWin = nil; dragFrom = nil; dragPlan = nil; dragStack = nil; dragTimer?.invalidate(); dragTimer = nil }
-        if let w = dragWin, let (u, i) = dragStack {
-            onDropPreview(nil, "")
-            onDragSnapCancel?()
+        defer { cancelDrag() }
+        guard let w = dragWin, let from = dragFrom else { return }
+        let current = system.profile()
+        // 拔屏后系统会把鼠标挪到主屏，此时不能在新位置重新命中。
+        guard from.screens.isSubset(of: Set(current.displays.map(\.uuid))) else {
+            stage.resetDrag(committed: true)
+            return
+        }
+        if let old = dragTarget?.display, current.display(uuid: old) == nil || stage.awayDisplays().contains(old) {
+            stage.resetDrag(committed: true)
+            return
+        }
+        if profile != current { profile = current }
+        dragMoved()   // 统一以松手时的窗口位置、光标和修饰键决定最终落点
+        guard let target = dragTarget else { return }
+        stage.resetDrag(committed: true)
+        switch target {
+        case .stack(let u, let i):
             if stage.stackOnto(w, display: u, slot: i) { stageChanged(); syncScenes() }
-            return
+        case .snap:
+            _ = onDragSnapFinish?(w)
+        case .insert(let plan):
+            if stage.insert(w, plan: plan) { stageChanged(); syncScenes() }
         }
-        if let w = dragWin, onDragSnapFinish?(w) == true {
-            onDropPreview(nil, "")
-            return
-        }
-        onDragSnapCancel?()
-        guard let w = dragWin, dragPlan != nil else { return }
-        onDropPreview(nil, "")
-        // 按松手那一刻的位置重新算一次
-        let p = CGEvent(source: nil)?.location ?? .zero
-        guard let u = profile.display(containing: p)?.uuid, let plan = stage.planInsert(w.id, display: u, at: p) else { return }
-        if stage.insert(w, plan: plan) { stageChanged(); syncScenes() }
     }
+
     private var reconcileSoon = false
     private var lastStuckCheck = Date.distantPast
 
@@ -1004,18 +1058,29 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func exitStage() {
-        guard stageActive else { return }
-        guard stage.exit() else { Toast.show("屏幕锁着，解锁后再退出舞台"); return }
+    private func removeStageListeners() {
+        stageGeneration &+= 1
         stageTimer?.invalidate(); stageTimer = nil
         system.onFocusChange = {}
         if let o = activationObserver { NSWorkspace.shared.notificationCenter.removeObserver(o); activationObserver = nil }
         if let o = launchObserver { NSWorkspace.shared.notificationCenter.removeObserver(o); launchObserver = nil }
+        if let o = unhideObserver { NSWorkspace.shared.notificationCenter.removeObserver(o); unhideObserver = nil }
+        if let monitor = clickMonitor { NSEvent.removeMonitor(monitor); clickMonitor = nil }
+        cancelDrag()
+        shelfPlan = nil; shelfStack = nil; onDropPreview(nil, "")
+        wasDown = false; reconcileSoon = false; lastStageFocus = nil; lastMouseDown = .distantPast
+        stage.resetDrag()
+        stage.onRelayout = { _ in }; stage.activationHandler = nil; stage.isSceneMember = nil
+        stage.refillAllowed = { _, _ in true }; stage.onMovedAway = { _, _ in }
+    }
+
+    func exitStage() {
+        guard stageActive else { stage.exit(); return }
+        guard stage.exit() else { Toast.show("屏幕锁着，解锁后再退出舞台"); return }
+        removeStageListeners()
         stageActive = false
         stageWasOn = false
         lastClick = nil
-        pendingFill.removeAll()
-        wakingScene.removeAll()
         for id in Set(showingScene.values) { dropIfBlank(id) }
         handMoved.removeAll(); pendingLeft.removeAll()
         showingScene.removeAll()
@@ -1101,7 +1166,7 @@ final class AppModel: ObservableObject {
     func refocusStage() {
         guard stageActive else { return }
         if let f = system.focusedWindowID(), stage.isOnStage(f) || !stash.isStashed(f) { return }
-        guard let u = stage.currentDisplay(), let st = stage.stage(for: u), let id = st.slots[st.active] ?? st.windows.first else { return }
+        guard let u = stage.currentDisplay(), !stage.awayDisplays().contains(u), let st = stage.stage(for: u), let id = st.slots[st.active] ?? st.windows.first else { return }
         system.focus(id)
         lastStageFocus = id
     }
