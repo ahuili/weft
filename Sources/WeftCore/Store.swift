@@ -102,7 +102,6 @@ public final class UndoStack {
     }
 
     public var canUndo: Bool { !items.isEmpty }
-    public var lastLabel: String? { items.last?.label }
 
     @discardableResult
     public func undo(using actions: WindowActions) -> String? {

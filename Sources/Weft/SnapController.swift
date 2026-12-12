@@ -21,8 +21,6 @@ final class SnapController {
 
     init(model: AppModel) { self.model = model }
 
-    var hasActivePreview: Bool { activeZone != nil }
-
     // MARK: 拖拽落点预览
 
     /// 拖动窗口期间每帧更新（返回 true 表示已接管为落点预览，调用方无需再走旧版跨屏预览）

@@ -17,7 +17,7 @@ extension DisplaySceneEntry.Availability {
         case .wakeable(false): return "未开"
         case .elsewhere: return "已在他屏或窗口被占用"
         case .otherSpace: return "在其他系统桌面"
-        case .emptyTemplate: return "空模板 · 请先在工作台添加窗口"
+        case .emptyTemplate: return "空模板 · 请先在场景工坊添加窗口"
         case .unavailable: return "暂无可控窗口"
         case .changed: return "场景或屏幕已变化，请重新打开"
         }
@@ -156,7 +156,7 @@ extension AppModel {
         }
     }
 
-    /// 侧栏、最近使用和往返沿用各自的筛选规则。
+    /// 最近使用和往返沿用各自的筛选规则。
     func switcherScenes(for u: String) -> [WorkContext] {
         displayScenes(for: u).entries.map(\.scene)
     }
@@ -174,7 +174,7 @@ extension AppModel {
         sceneSlots(c).contains { $0.window?.axAvailable == true } || sceneHasHiddenRunningApp(c)
     }
 
-    /// 场景里的窗口一个都没开着（App 退了 / 窗口全关了，且没有隐藏中的运行 App）：切换器里不列，场景工作台里还在
+    /// 场景里的窗口一个都没开着（App 退了 / 窗口全关了，且没有隐藏中的运行 App）：切换器里不列，场景工坊里还在
     func sceneDormant(_ c: WorkContext) -> Bool {
         if sceneHasHiddenRunningApp(c) { return false }
         let slots = sceneSlots(c).filter { !$0.member.bundleID.isEmpty }
@@ -269,7 +269,7 @@ extension AppModel {
         guard n > 0 else {
             if quiet { return false }
             let blank = c.plan?.first?.members.allSatisfy(\.bundleID.isEmpty) ?? true
-            Toast.show(blank ? "「\(c.name)」还没放窗口 · 在场景工作台里拖几个窗口进去" : away > 0 ? "「\(c.name)」的窗口在别的系统桌面上" : "「\(c.name)」暂时无法在这块屏上摆出", seconds: 2.5)
+            Toast.show(blank ? "「\(c.name)」还没放窗口 · 在场景工坊里拖几个窗口进去" : away > 0 ? "「\(c.name)」的窗口在别的系统桌面上" : "「\(c.name)」暂时无法在这块屏上摆出", seconds: 2.5)
             return false
         }
         let name = profile.displays.count > 1 ? (profile.display(uuid: u).map { $0.isBuiltin ? " → 笔记本" : " → \($0.name.prefix(10))" } ?? "") : ""
@@ -330,31 +330,43 @@ extension AppModel {
     @discardableResult
     func saveScene(from u: String, name: String? = nil) -> WorkContext? {
         guard let pl = currentPlacement(u) else { Toast.show("这块屏上还没有摆窗口"); return nil }
-        let apps = pl.members.compactMap { m in windows.first { $0.bundleID == m.bundleID }?.appName }
-        var seen = Set<String>()
-        let auto = apps.filter { seen.insert($0).inserted }.prefix(2).joined(separator: " + ")
-        var c = WorkContext(name: name ?? (auto.isEmpty ? "新场景" : auto), emoji: "🎬", color: contexts.count, members: pl.members.filter { !$0.bundleID.isEmpty })
-        c.plan = [pl]
-        c.home = role(of: u)
+        let c = sceneSnapshot(pl, name: name)
         contexts.append(c)
         guard saveContexts(order: sceneOrder) else { contexts.removeLast(); return nil }
         Toast.show("🎬 存成场景「\(c.name)」", seconds: 1.4)
         return c
     }
 
-    /// 几块屏现在各自的样子存成一个组合（没对应场景的屏顺手存成新场景）
+    private func sceneSnapshot(_ pl: ScenePlacement, name: String? = nil) -> WorkContext {
+        let apps = pl.members.compactMap { m in windows.first { $0.bundleID == m.bundleID }?.appName }
+        var seen = Set<String>()
+        let auto = apps.filter { seen.insert($0).inserted }.prefix(2).joined(separator: " + ")
+        var c = WorkContext(name: name ?? (auto.isEmpty ? "新场景" : auto), emoji: "🎬", color: contexts.count, members: pl.members.filter { !$0.bundleID.isEmpty })
+        c.plan = [pl]
+        c.home = pl.displayUUID.flatMap { role(of: $0) }
+        return c
+    }
+
+    /// 旧组合保存兼容路径。只有完整校验通过才新增场景及组合，整批只写一次。
     func saveComboFromScreens() {
-        var parts: [SceneCombo.Part] = []
-        for (i, d) in profile.displays.enumerated() {
-            guard let st = stage.stage(for: d.uuid), !st.windows.isEmpty else { continue }
-            let sc = scenes.first { sceneShowing($0) == d.uuid } ?? saveScene(from: d.uuid)
-            if let sc { parts.append(.init(sceneID: sc.id, displayUUID: d.uuid, displayIndex: i)) }
+        guard let placements = SceneBook.comboPlacements(profile, current: { currentPlacement($0) }) else {
+            Toast.show("至少两块屏上都摆了窗口，才能存成组合")
+            return
         }
-        guard parts.count >= 2 else { Toast.show("至少两块屏上都摆了窗口，才能存成组合"); return }
-        let names = parts.compactMap { p in contexts.first { $0.id == p.sceneID }?.name }
-        combos.append(SceneCombo(name: names.joined(separator: " + "), emoji: "🖥", parts: parts))
-        saveContexts()
-        Toast.show("🖥 存成组合「\(names.joined(separator: " + "))」", seconds: 1.6)
+        let old = contexts
+        var parts: [SceneCombo.Part] = []
+        var names: [String] = []
+        for pl in placements {
+            let saved = scenes.first { sceneShowing($0) == pl.displayUUID }
+            let sc = saved ?? sceneSnapshot(pl)
+            if saved == nil { contexts.append(sc) }
+            names.append(sc.name)
+            parts.append(.init(sceneID: sc.id, displayUUID: pl.displayUUID, displayIndex: pl.displayIndex))
+        }
+        let name = names.joined(separator: " + ")
+        combos.append(SceneCombo(name: name, emoji: "🖥", parts: parts))
+        guard saveContexts(order: sceneOrder) else { contexts = old; combos.removeLast(); return }
+        Toast.show("🖥 存成组合「\(name)」", seconds: 1.6)
     }
 
     private func currentPlacement(_ u: String, preserving scene: WorkContext? = nil) -> ScenePlacement? {
@@ -396,26 +408,6 @@ extension AppModel {
         let under = piles.map { Array($0.dropLast()) }
         pl.stacks = under.contains { !$0.isEmpty } ? under : nil
         return pl
-    }
-
-    func renameScene(_ id: String, _ name: String) {
-        let t = name.trimmingCharacters(in: .whitespaces)
-        guard !t.isEmpty else { return }
-        if let i = contexts.firstIndex(where: { $0.id == id }) {
-            let old = contexts[i]
-            // 名字开头是 emoji 的，拆出来当图标
-            if let f = t.first, f.unicodeScalars.first?.properties.isEmoji == true, f.unicodeScalars.first!.value > 0x2000 {
-                contexts[i].emoji = String(f)
-                let rest = t.dropFirst().trimmingCharacters(in: .whitespaces)
-                if !rest.isEmpty { contexts[i].name = rest }
-            } else { contexts[i].name = t }
-            contexts[i].autoSolo = nil
-            if !saveContexts(order: old.autoSolo == true ? sceneOrder.filter { $0 != id } : sceneOrder) { contexts[i] = old }
-        } else if let i = combos.firstIndex(where: { $0.id == id }) {
-            let old = combos[i].name
-            combos[i].name = t
-            if !saveContexts(order: sceneOrder) { combos[i].name = old }
-        }
     }
 
     func deleteSceneOrCombo(_ id: String) {
@@ -557,6 +549,7 @@ extension AppModel {
     /// 你在某块屏上调整了窗口（换窗口、换版式、拉比例、拖动换位）：自动存进这块屏正摆着的场景，不用另外「保存」
     func syncScenes() {
         var changed = false
+        let before = contexts, oldRoles = roleShowing
         var promoted = Set<String>()
         // 拖走的窗口又回到原来那块屏了：不算拖走
         for (id, u) in handMoved where stage.locate(id)?.display == u || stage.stackLocate(id)?.display == u { handMoved[id] = nil }
@@ -564,29 +557,21 @@ extension AppModel {
         let waiting = wakingScene
         for (u, id) in showingScene where waiting[u] == nil && !away.contains(u) && !pausedSceneWrites.contains(u) {
             guard let i = contexts.firstIndex(where: { $0.id == id }), let st = stage.stage(for: u),
-                  !sceneMembers(contexts[i]).contains(where: { isFloating($0.bundleID) }),
                   let pl = currentPlacement(u, preserving: contexts[i]) else { continue }
-            let old = contexts[i].plan?.first
-            if old?.members.map(\.bundleID) != pl.members.map(\.bundleID) || old?.members.map(\.lastWindowID) != pl.members.map(\.lastWindowID)
-                || old?.layout != pl.layout || abs((old?.ratio ?? 0) - pl.ratio) > 0.005 || old?.mirrored != pl.mirrored
-                || old?.stacks?.map({ $0.map(\.bundleID) }) != pl.stacks?.map({ $0.map(\.bundleID) })
-                || old?.stacks?.map({ $0.map(\.lastWindowID) }) != pl.stacks?.map({ $0.map(\.lastWindowID) }) {
-                contexts[i].plan = [pl]
-                contexts[i].members = pl.members.filter { !$0.bundleID.isEmpty }
-                // 你往里加了第二个窗口：是你自己搭的场景了，不再跟着 App 退出收掉（只换版式 / 比例不算）
-                if contexts[i].members.count + (pl.stacks ?? []).reduce(0, { $0 + $1.count }) >= 2 {
-                    if contexts[i].autoSolo == true { promoted.insert(id) }
-                    contexts[i].autoSolo = nil
-                }
-                // 空桌面里放进了第一个窗口：名字跟着它叫
-                else if contexts[i].autoSolo == true, contexts[i].name == Self.blankName, let w = st.windows.first.flatMap({ window($0) }) {
-                    contexts[i].name = soloName(w); contexts[i].emoji = "🪟"
-                }
-                changed = true
+            let name = contexts[i].autoSolo == true && contexts[i].members.isEmpty
+                ? st.windows.first.flatMap(window).map(soloName) : nil
+            switch contexts[i].syncPlacement(pl, firstWindowName: name, floatingApps: stage.floatingApps) {
+            case .unchanged: continue
+            case .updated: break
+            case .promoted:
+                promoted.insert(id)
+                if let r = role(of: u), contexts[i].home == r { roleShowing[r] = id }
             }
+            changed = true
         }
         if changed, !saveContexts(order: sceneOrder.filter { !promoted.contains($0) }) {
-            for i in contexts.indices where promoted.contains(contexts[i].id) { contexts[i].autoSolo = true }
+            contexts = before
+            roleShowing = oldRoles
         }
         settleMovedAway()
     }
@@ -662,28 +647,37 @@ extension AppModel {
     /// 在这块屏上开一张空桌面：台上的窗口退到后台（原来的场景原样留着），马上弹出挑窗口的面板。
     /// 放进第一个窗口它就成了一个场景；什么都没放就切走，它自己消失
     func newDesk(on display: String? = nil) {
+        guard !store.isReadOnly("contexts.json") else { Toast.show("场景库只读，无法新建空桌面"); return }
         guard Permissions.accessibility else { Toast.show("需要先授予辅助功能权限"); return }
         if !stageActive { enterStage() }
         guard stageActive, let u = display ?? stage.currentDisplay() ?? profile.main?.uuid, profile.display(uuid: u) != nil else { return }
         guard !stage.awayDisplays().contains(u) else { return }
-        stage.cancelSelection(on: u)
-        if let cur = showingScene[u], isBlank(cur), stage.stage(for: u)?.windows.isEmpty != false { onPickSlot(u, 0); return }
+        if let cur = showingScene[u], isBlank(cur), stage.stage(for: u)?.windows.isEmpty != false {
+            stage.cancelSelection(on: u)
+            pausedSceneWrites.remove(u)
+            onPickSlot(u, 0)
+            return
+        }
         syncScenes()
         var c = WorkContext(name: Self.blankName, emoji: "🫙", color: contexts.count, members: [])
         let idx = profile.displays.firstIndex { $0.uuid == u } ?? 0
         c.plan = [ScenePlacement(displayUUID: u, displayIndex: idx, spec: StageSpec(.focus), members: [])]
         c.home = role(of: u)
         c.autoSolo = true
+        let previous = contexts
+        let blank = showingScene[u].flatMap { isBlank($0) ? $0 : nil }
+        if let blank { contexts.removeAll { $0.id == blank } }
         contexts.append(c)
-        let prev = showingScene[u]
-        if let prev { dropIfBlank(prev); soloReturn[c.id] = prev }
+        guard saveContexts(order: sceneOrder) else { contexts = previous; return }
+        if let blank { sceneUsedAt[blank] = nil }
+        stage.cancelSelection(on: u)
+        pausedSceneWrites.remove(u)
         // 先换成新场景再清屏：不然原来的场景会被当成「你把窗口都请走了」
         showingScene[u] = c.id
         sceneUsedAt[c.id] = Date()
         deskQuietUntil = Date().addingTimeInterval(1.5)
         deskSkip = system.focusedWindowID()
         stage.clearAll(display: u)
-        saveContexts()
         stageChanged()
         Toast.show("🫙 空桌面 · 挑一个窗口放进来，或者直接点 Dock 里的 App", seconds: 2)
         onPickSlot(u, 0)
@@ -722,14 +716,9 @@ extension AppModel {
         return scored.sorted { $0.1 > $1.1 }.map(\.0)
     }
 
-    /// 你点了 Dock / ⌘Tab / 通知，切到一个没在台上的窗口：
-    /// - 它在某个场景里 → 切到那个场景（在它正摆着的屏，或你正在用的屏）
-    /// - 不在任何场景里 → 单独开一个新场景给它，然后问你要不要把它放进刚才那个场景的某一块
-    /// 不再悄悄换掉你右边的窗口
+    /// 按 Dock 或切换 App 时，优先回到已存场景。只有未归类的窗口才按设置浮动或临时独享。
     @discardableResult
     func handleActivation(_ w: WindowInfo) -> Bool {
-        // 如果用户显式开启了「未归类窗口自由叠放」，则不接管
-        if settings.freeFloatUnassigned { return false }
         guard stageActive, stage.stageable(w) else { return false }
         if stage.wakingBundles.contains(w.bundleID) { return true }
         // 刚开的 App 冒出来的新窗口：窗口列表还是上一次刷新的，里面没有它，认不出它属于哪个场景
@@ -742,80 +731,34 @@ extension AppModel {
         let here = (fromDock ? (stage.currentDisplay() ?? validWinDisplay) : (validWinDisplay ?? stage.currentDisplay()))
             ?? profile.main?.uuid ?? ""
         // 这块屏是一张空桌面：你就是来拉窗口的，直接放进来（不跳去它原来的场景）
-        if let sid = showingScene[here], isBlank(sid), stage.stage(for: here)?.windows.isEmpty != false {
+        if let sid = showingScene[here], isBlank(sid), !pausedSceneWrites.contains(here), stage.stage(for: here)?.windows.isEmpty != false {
             if !fromDock, Date() < deskQuietUntil || deskSkip == w.id {
                 deskSkip = w.id
                 return true
             }
             deskSkip = nil
+            guard stage.present(w, on: here, slot: 0) else { return true }
             onPickSlot(here, -1)
-            stage.present(w, on: here, slot: 0)
             stageChanged()
             syncScenes()
             system.focus(w.id)
             return true
         }
-        let hits = scenesContaining(w)
-        if let sc = hits.first {
+        if let sc = bestScene(containing: w) {
             // 场景正摆在某块屏上就去那块屏；不然回到它所属的那块屏；那块屏没接才摆在你正在用的屏
             let u = showingOn(sc.id) ?? homeDisplay(sc) ?? here
             guard applyScene(sc, on: u), wakingScene[u] == nil, stage.isOnStage(w.id) else { return true }
             if stage.stackLocate(w.id) != nil { stage.raiseInStack(w.id) }
             system.focus(w.id)
-            // 旧版角落停靠模式才弹「也在这些场景里」；v1 保持安静零打扰
-            if settings.hideStrategy == .offscreenPark, sceneShowing(sc) != nil, hits.count > 1,
-               !hits.dropFirst().contains(where: { sceneShowing($0) != nil }) {
-                lastAltOffer = Date()
-                onOfferScenes(w, Array(hits.dropFirst().prefix(4)), u)
-            }
             return true
         }
-        // v1 干净聚焦：不在任何场景里的窗口 → 在确定屏幕以统一 .full（铺满留 10px 呼吸边）临时独享，
-        // 大小与落屏完全确定（不再在宽屏缩成 62% 窄条、也不再建垃圾 autoSolo 场景或弹 5 秒倒计时卡）
-        if settings.hideStrategy != .offscreenPark {
-            let previous = showingScene[here].flatMap { isBlank($0) ? nil : $0 }
-            guard stage.beginTempSolo(w, on: here, previousSceneID: previous) else { return true }
-            showingScene[here] = nil
-            stageChanged()
-            system.focus(w.id)
-            return true
-        }
-        let prevStage = stage.stage(for: here)
-        let prevScene = showingScene[here]
-        var solo = WorkContext(name: soloName(w), emoji: "🪟", color: contexts.count, members: [ContextResolver.member(w)])
-        let idx = profile.displays.firstIndex { $0.uuid == here } ?? 0
-        solo.plan = [ScenePlacement(displayUUID: here, displayIndex: idx, spec: StageSpec(.focus), members: solo.members)]
-        solo.autoSolo = true
-        solo.home = role(of: here)
-        contexts.append(solo)
-        if let prevScene { soloReturn[solo.id] = prevScene }
-        pruneAutoSolos(keeping: solo.id)
-        saveContexts()
-        guard applyScene(solo, on: here) else {
-            contexts.removeAll { $0.id == solo.id }
-            saveContexts()
-            return false
-        }
+        guard !settings.freeFloatUnassigned else { return false }
+        let previous = showingScene[here].flatMap { isBlank($0) ? nil : $0 }
+        guard stage.beginTempSolo(w, on: here, previousSceneID: previous) else { return true }
+        showingScene[here] = nil
+        stageChanged()
         system.focus(w.id)
-        // 点 Dock 开的、又接着不止一块屏：Weft 不知道你想让它去哪块屏，卡片上让你挑
-        let askScreen = fromDock && profile.displays.count > 1
-        let had = prevStage.map { !$0.windows.isEmpty } ?? false
-        if had || askScreen {
-            onOfferPlacement(PlacementOffer(display: here, window: w, previous: prevStage ?? DisplayStage(spec: StageSpec(.focus), slots: []),
-                                            previousScene: prevScene, soloScene: solo.id, askScreen: askScreen))
-        }
         return true
-    }
-
-    /// 点了 Dock 里的 App，它的窗口本来就在台上（不会走上面切场景那条路）：
-    /// 它还在别的场景里、那些场景都没摆着 → 顶上同样给一排「也在」
-    func offerAltsAfterDock() {
-        guard stageActive, Date().timeIntervalSince(lastAltOffer) > 1.5, let w = system.focusedWindow(),
-              let u = stage.locate(w.id)?.display ?? stage.stackLocate(w.id)?.display else { return }
-        let alts = scenesContaining(w).filter { sceneShowing($0) == nil }
-        guard !alts.isEmpty else { return }
-        lastAltOffer = Date()
-        onOfferScenes(w, Array(alts.prefix(4)), u)
     }
 
     /// 场景其实在别的屏上：正摆在另一块屏，或者它开着的窗口全在别的屏的台上。
@@ -830,19 +773,7 @@ extension AppModel {
         }
     }
 
-    /// 点 Dock 自动开的单独场景最多留 \(Self.maxAutoSolos) 个：再多就收掉最久没用、没摆着、你也没动过的
-    static let maxAutoSolos = 6
-    func pruneAutoSolos(keeping id: String) {
-        let protected = Set(showingScene.values).union(wakingScene.values).union([id])
-        let autos = contexts.enumerated().filter { $0.element.autoSolo == true && !protected.contains($0.element.id) }
-        let extra = autos.count - (Self.maxAutoSolos - 1)
-        guard extra > 0 else { return }
-        let old = autos.sorted { (sceneUsedAt[$0.element.id]?.timeIntervalSince1970 ?? Double($0.offset)) < (sceneUsedAt[$1.element.id]?.timeIntervalSince1970 ?? Double($1.offset)) }
-            .prefix(extra).map(\.element.id)
-        trashScenes(Array(old))
-    }
-
-    /// 自动场景的名字：用 App 名，不用窗口标题（Claude、浏览器的标题一直在变，场景名跟着就对不上了）
+    /// 空桌面放入首窗时，用 App 名和同应用的窗口序号命名。
     func soloName(_ w: WindowInfo) -> String {
         let same = windows.filter { $0.bundleID == w.bundleID }.sorted { $0.id < $1.id }
         guard same.count > 1, let i = same.firstIndex(where: { $0.id == w.id }) else { return w.appName }
@@ -910,7 +841,7 @@ extension AppModel {
         system.focus(o.window.id)
         syncScenes()
         saveContexts()
-        Toast.show("🪶 \(o.window.appName) 以后是随手窗口：开了就浮在上面，不进场景、不再问 · 场景工作台左下角可以改回来", seconds: 2.6)
+        Toast.show("🪶 \(o.window.appName) 以后是随手窗口：开了就浮在上面，不进场景、不再问 · 场景工坊左下角可以改回来", seconds: 2.6)
     }
 
     /// 卡片上点了另一块屏：这块屏摆回刚才的，新窗口的单独场景搬到那块屏
@@ -1014,10 +945,12 @@ extension AppModel {
         guard !ids.isEmpty else { return 0 }
         let liveNow = system.cachedWindows()
         let showing = includeShowing ? [] : Set(showingScene.values).union(wakingScene.values)
+        let protected = protectedAutoSolos
         var trash: [String] = []
         var changed = false
         var touched = 0
         for i in contexts.indices where !showing.contains(contexts[i].id) {
+            if contexts[i].autoSolo == true && protected.contains(contexts[i].id) { continue }
             guard var pl = contexts[i].plan?.first else { continue }
             let empty = WorkContext.Member(bundleID: "", title: "")
             var piles: [[WorkContext.Member]] = pl.members.indices.map { j in
@@ -1027,7 +960,7 @@ extension AppModel {
             for j in piles.indices {
                 let keep = piles[j].filter { m in
                     // 带声明式规则的成员永不因单次关窗被误删
-                    if m.hasRule { return true }
+                    if m.hasRule || isFloating(m.bundleID) { return true }
                     guard !m.bundleID.isEmpty, let id = m.lastWindowID, ids.contains(id) else { return true }
                     // 同一个 App 还有一个标题对得上的窗口（关了又开了一个一样的）：留着
                     if liveNow.contains(where: { $0.bundleID == m.bundleID && WindowMatcher.similarity($0.title, m.title) > 0.6 }) { return true }
@@ -1090,34 +1023,49 @@ extension AppModel {
 
     /// 已退出或没有活窗口的旧自动场景，切走后才送进回收站。
     func reapAutoSolos(live: [WindowInfo]) {
-        guard contexts.contains(where: { $0.autoSolo == true }), system.canObserve else { return }
-        let protected = Set(showingScene.values).union(wakingScene.values)
+        guard contexts.contains(where: { $0.autoSolo == true }), system.canObserve, !store.isReadOnly("contexts.json") else { return }
+        let protected = protectedAutoSolos
         let gone = SceneBook.expiredAutoSolos(contexts, live: live, showing: protected, seen: &autoSeen,
                                               usedAt: sceneUsedAt, isHidden: system.isAppHidden, exists: system.exists)
-        guard !gone.isEmpty else { return }
-        trashScenes(gone)
-        for id in gone {
+        if !gone.isEmpty { _ = recycleAutoSolos(gone) }
+    }
+
+    private var protectedAutoSolos: Set<String> {
+        SceneBook.protectedScenes(showing: showingScene, waking: stage.pendingScenes.mapValues(\.sceneID), combos: combos)
+    }
+
+    var autoSoloCleanup: (ids: [String], skipped: Int) {
+        SceneBook.autoSoloCleanup(contexts, protecting: protectedAutoSolos)
+    }
+
+    /// 执行时重新核对保护名单，保存失败时不从内存中移除原场景。
+    @discardableResult
+    func clearAllAutoSolos() -> Int {
+        let (ids, skipped) = autoSoloCleanup
+        guard !ids.isEmpty else {
+            Toast.show("没有可清理的旧临时场景 · 已保护 \(skipped) 个")
+            return 0
+        }
+        guard recycleAutoSolos(ids) else { return 0 }
+        Toast.show("已清理 \(ids.count) 个旧临时场景 · 已保护 \(skipped) 个", seconds: 2)
+        return ids.count
+    }
+
+    private func recycleAutoSolos(_ ids: [String]) -> Bool {
+        let previous = contexts, previousTrash = trash
+        trashScenes(ids)
+        guard saveContexts(order: sceneOrder) else {
+            contexts = previous
+            trash = previousTrash
+            return false
+        }
+        for id in ids {
             autoSeen.remove(id)
             sceneUsedAt[id] = nil
             soloReturn[id] = nil
         }
-        saveContexts()
         stageChanged()
-    }
-
-    /// 一键清理所有旧版遗留的 autoSolo 自动临时场景（收进回收站，7 天内可找回）
-    @discardableResult
-    func clearAllAutoSolos() -> Int {
-        let ids = contexts.filter { $0.autoSolo == true }.map(\.id)
-        guard !ids.isEmpty else { return 0 }
-        trashScenes(ids)
-        for id in ids {
-            sceneUsedAt[id] = nil
-            for (u, s) in showingScene where s == id { showingScene[u] = nil }
-        }
-        saveContexts()
-        stageChanged()
-        return ids.count
+        return true
     }
 
     /// 设置某场景第 slot 格的声明式匹配规则（标题关键词 / 只按 App 匹配）
@@ -1137,7 +1085,7 @@ extension AppModel {
 }
 
 
-// MARK: - 场景工作台用的编辑
+// MARK: - 场景工坊用的编辑
 
 extension AppModel {
     /// 改一个场景；它正摆在某块屏上时，屏幕上立刻跟着变（所见即所得）
@@ -1527,7 +1475,7 @@ extension AppModel {
 // MARK: - 随手窗口
 //
 // 有的窗口适合固定在场景里（编辑器、Claude），有的随开随关（访达、预览、系统设置）。
-// 随手 App 的窗口不进场景、不占格子、切场景时不藏、不弹「放进哪一块」，原样浮在上面；关掉就没了，不留痕迹。
+// 随手 App 由用户手动指定。窗口不占格子，切场景时也不藏，已保存的计划仍保留。
 
 extension AppModel {
     func isFloating(_ bundleID: String) -> Bool { settings.floatingApps.contains(bundleID) }
@@ -1538,23 +1486,20 @@ extension AppModel {
             ?? bundleID.split(separator: ".").last.map(String.init) ?? bundleID
         if on {
             settings.floatingApps.append(bundleID)
+            stage.setFloating(bundleID, true, live: windows)
             saveSettings()
-            // 现在台上 / 藏着的这个 App 的窗口：放出来，原地浮着
-            for w in windows where w.bundleID == bundleID {
-                if stage.isOnStage(w.id) { stage.letGo(w.id) }
-                if stash.isStashed(w.id) { _ = stash.unstash(w.id, focus: false) }
-            }
             // 只改显示策略。保留全部计划、匹配规则和叠层，取消随手后原场景可再次使用。
             if stageActive { stageChanged() }
             if !quiet { Toast.show("🪶 \(name) 变成随手窗口，原有场景计划保留", seconds: 2.6) }
         } else {
             // 取消随手仅改变策略，屏上仍少着刚释放的成员。再次切入原场景前，不把缺窗的布局写回。
             for (u, id) in showingScene {
-                if let scene = contexts.first(where: { $0.id == id }), sceneMembers(scene).contains(where: { $0.bundleID == bundleID }) {
+                if let scene = contexts.first(where: { $0.id == id }), scene.includesFloatingApp([bundleID]) {
                     pausedSceneWrites.insert(u)
                 }
             }
             settings.floatingApps.removeAll { $0 == bundleID }
+            stage.setFloating(bundleID, false, live: windows)
             saveSettings()
             if !quiet { Toast.show("\(name) 不再是随手窗口，重新切入原场景可恢复布局", seconds: 2.2) }
         }

@@ -4,7 +4,7 @@ import WeftAI
 import WeftCore
 
 // 首次安装的引导 + 之后的设置窗口：同一套页面。
-// 引导模式按步骤走（欢迎 → 权限 → 快捷键 → AI → 舞台与侧栏 → 完成），设置模式用顶部标签页切换。
+// 引导按 SetupPage 顺序展示，设置窗口只展示 settingsTabs。
 
 enum SetupPage: String, CaseIterable, Identifiable {
     case welcome, permissions, keys, ai, stage, memory, done
@@ -15,7 +15,7 @@ enum SetupPage: String, CaseIterable, Identifiable {
         case .permissions: return "权限"
         case .keys: return "快捷键"
         case .ai: return "AI 模型"
-        case .stage: return "舞台与侧栏"
+        case .stage: return "舞台与抽屉"
         case .memory: return "记忆"
         case .done: return "完成"
         }
@@ -25,24 +25,36 @@ enum SetupPage: String, CaseIterable, Identifiable {
 
 @MainActor
 final class PermissionState: ObservableObject {
-    @Published var ax = Permissions.accessibility
-    @Published var screen = Permissions.screenCapture
+    @Published var ax = false
+    @Published var screen = false
     private var timer: Timer?
 
-    init() {
-        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.ax = Permissions.accessibility
-                self?.screen = Permissions.screenCapture
-            }
+    func setPolling(_ enabled: Bool) {
+        guard enabled else {
+            timer?.invalidate()
+            timer = nil
+            return
         }
+        guard timer == nil else { return }
+        refresh()
+        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refresh() }
+        }
+    }
+
+    private func refresh() {
+        let nextAX = Permissions.accessibility, nextScreen = Permissions.screenCapture
+        if ax != nextAX { ax = nextAX }
+        if screen != nextScreen { screen = nextScreen }
     }
 }
 
 @MainActor
 final class SetupState: ObservableObject {
+    var pageChanged: () -> Void = {}
     @Published var page: SetupPage = .welcome {
         didSet {
+            pageChanged()
             if page == .ai { fetchModels() }
             else if oldValue == .ai { cancelAIRequests() }
         }
@@ -237,9 +249,9 @@ struct WelcomePane: View {
                     Text("Weft 是织布的「纬线」：它在经线间穿梭，把散乱的线织成一块布。").font(.system(size: 11)).foregroundStyle(.tertiary)
                 }
             }
-            idea("theatermasks.fill", "舞台模式", "每块屏幕只「上台」1~3 个窗口，按版式排好；其余退到后台（不关闭、瞬间叫回）。你切到哪个窗口，它就上台。")
-            idea("sidebar.left", "边缘后台", "鼠标碰屏幕边缘，滑出所有窗口：直接打字搜、按 App 叠放、悬停看大图，一点就上台。")
-            idea("sparkle.magnifyingglass", "总控", "一个触发键打开全屏总控：拼音搜索、按「事情」分组、习惯推荐、AI 排布建议。")
+            idea("theatermasks.fill", "舞台模式", "每屏可放 1 到 4 格窗口。切场景时，其他 App 按你的设置退到后台。")
+            idea("sparkle.magnifyingglass", "命令栏", "搜窗口和 App，找回「稍后处理」或固定的窗口。输入 #序号 直达本屏场景。")
+            idea("square.grid.2x2", "场景工坊", "给场景选版式和窗口，排列本屏顺序，或让不同屏幕上的场景联动切换。")
             idea("brain", "会学习的 AI", "本机学习切换习惯。主动调用 AI 时，会向所选模型发送窗口信息，开启记忆还会发送相关统计和笔记。")
             Text("接下来 1 分钟：授权、选快捷键、选 AI 模型（可跳过）。").font(.system(size: 12)).foregroundStyle(.secondary)
         }
@@ -331,10 +343,11 @@ struct KeysPane: View {
                     .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             tester
-            TriggerPicker(state: state, title: "总控", desc: "命令栏：搜窗口 / App / 场景 / 动作。不设也行：舞台开着时按舞台的键就是它", trigger: binding(\.hubTrigger), allowDoubleTap: true)
-            TriggerPicker(state: state, title: "舞台模式 开 / 关", desc: "只留当前要用的窗口", trigger: binding(\.stageTrigger), allowDoubleTap: true)
+            TriggerPicker(state: state, title: "命令栏", desc: "搜索窗口、App、场景和动作", trigger: binding(\.hubTrigger), allowDoubleTap: true,
+                          offLabel: model.settings.stageTrigger == .off ? "从菜单栏打开" : "舞台中用\(model.settings.stageTrigger.display)")
+            TriggerPicker(state: state, title: "舞台模式", desc: "进入舞台并打开版式盘，在版式盘中再按一次退出", trigger: binding(\.stageTrigger), allowDoubleTap: true)
             TriggerPicker(state: state, title: "快速切换", desc: "舞台模式下切的是看不见的东西：先翻叠着的窗口，再按最近用过的顺序切场景；没开舞台时按窗口切", trigger: binding(\.quickSwitch), allowDoubleTap: false)
-            TriggerPicker(state: state, title: "侧栏", desc: "打开后按数字直达，鼠标停在窗口上按 ⇧数字 编号", trigger: binding(\.shelfTrigger), allowDoubleTap: true)
+            TriggerPicker(state: state, title: "窗口抽屉", desc: model.settings.slotModifier == .off ? "按数字打开常用 App 或搜索结果" : "按数字直达，指向窗口后按 ⇧数字 钉选", trigger: binding(\.shelfTrigger), allowDoubleTap: true)
             TriggerPicker(state: state, title: "场景切换", desc: "场景截图卡片，左右滑选、回车摆到鼠标所在的屏；再按一次 = 下一个", trigger: binding(\.sceneTrigger), allowDoubleTap: true)
             slotPicker
             ForEach(model.settings.conflicts(), id: \.self) { c in
@@ -343,15 +356,15 @@ struct KeysPane: View {
             ForEach(state.bindFailures, id: \.self) { c in
                 Label("\(c) 已被别的 App 占用，换一个吧", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange).font(.system(size: 12))
             }
-            Text("不想记任何快捷键也行：鼠标碰屏幕边缘就能打开后台，菜单栏图标里也有所有功能。")
+            Text("菜单栏可打开命令栏、切换场景和使用窗口工具。可在「舞台与抽屉」中开启屏幕边缘感应。")
                 .font(.system(size: 11)).foregroundStyle(.secondary)
             HStack(spacing: 10) {
                 Button("换成精简键位") {
                     model.settings.simplifyKeys(); model.settings.save(); model.onSettingsChanged()
                 }
-                .disabled(model.settings.sceneTrigger == .off && model.settings.slotModifier == .off && model.settings.hubTrigger == .off)
+                .disabled(model.settings.sceneTrigger == .off && model.settings.slotModifier == .off && model.settings.hubTrigger == .off && model.settings.sceneSwipe)
                 Button("快捷键速查") { NotificationCenter.default.post(name: .init("WeftOpenCheatSheet"), object: nil) }
-                Text("精简 = 总控并进舞台的键（舞台开着时按它就是总控，换版式、退出舞台都在里面）、场景切换器不单独占键（⌃←/→ 就是它）、数字槽位关掉。之后随时能在这页改回来")
+                Text("精简后启用 ⌃← / → 切场景，关闭独立命令栏键、场景切换键和数字槽位。")
                     .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -363,7 +376,7 @@ struct KeysPane: View {
             Image(systemName: fresh ? "checkmark.seal.fill" : "keyboard").font(.system(size: 18))
                 .foregroundStyle(fresh ? .green : .secondary)
             if fresh, let k = state.detected {
-                let used = [("总控", model.settings.hubTrigger), ("舞台模式", model.settings.stageTrigger), ("侧栏", model.settings.shelfTrigger), ("场景切换", model.settings.sceneTrigger)].first { $0.1 == .doubleTap(k) }
+                let used = [("命令栏", model.settings.hubTrigger), ("舞台模式", model.settings.stageTrigger), ("窗口抽屉", model.settings.shelfTrigger), ("场景切换", model.settings.sceneTrigger)].first { $0.1 == .doubleTap(k) }
                 Text("检测到「双击 \(k.symbol)」" + (used.map { " → 会打开\($0.0)" } ?? "（还没分配功能）"))
                     .font(.system(size: 13, weight: .semibold))
             } else {
@@ -411,6 +424,7 @@ struct TriggerPicker: View {
     let desc: String
     @Binding var trigger: Trigger
     let allowDoubleTap: Bool
+    var offLabel = "不用"
     @State private var monitor: Any?
 
     static let tapChoices: [ModKey] = [.rightOption, .rightCommand, .leftOption, .leftControl, .rightShift]
@@ -421,7 +435,7 @@ struct TriggerPicker: View {
                 Text(title).font(.system(size: 14, weight: .semibold))
                 Text(desc).font(.system(size: 11)).foregroundStyle(.secondary)
                 Spacer()
-                Text(trigger.display).font(.system(size: 12, weight: .bold, design: .rounded))
+                Text(trigger == .off ? offLabel : trigger.display).font(.system(size: 12, weight: .bold, design: .rounded))
                     .padding(.horizontal, 8).padding(.vertical, 3)
                     .background(Capsule().fill(trigger == .off ? Color.secondary.opacity(0.15) : Color.purple.opacity(0.2)))
             }
@@ -491,7 +505,7 @@ struct AIPane: View {
                 Text("选一个 AI 模型").font(.system(size: 18, weight: .bold))
                 HStack(spacing: 6) {
                     Image(systemName: "checkmark.seal.fill").foregroundStyle(.green)
-                    Text("选填。不配 AI 也能用全部核心功能：舞台、搜索、⌥Tab、侧栏、习惯推荐、规则整理。以后随时在设置里加。")
+                    Text("AI 模型可选。舞台、场景切换、搜索和本地窗口整理都可离线使用。")
                         .font(.system(size: 12, weight: .medium)).fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(10).background(RoundedRectangle(cornerRadius: 8).fill(Color.green.opacity(0.10)))
@@ -588,7 +602,7 @@ struct AIPane: View {
     }
 }
 
-// MARK: - 舞台与侧栏
+// MARK: - 舞台与抽屉
 
 struct StagePane: View {
     @ObservedObject var model: AppModel
@@ -605,17 +619,18 @@ struct StagePane: View {
                     }
                 }
             }
-            Text("工作区模式：眼前永远只留当前工作区的窗口，其余 App 用系统原生方式隐藏（⌘H）。点 Dock 打开未归类的软件时临时独享当前屏，不造垃圾场景、不弹倒计时；想让某个 App 这会儿一直浮在上面，按 ⌃⌥F 随时开关；小弹窗被盖住按 ⌃⌥↑ 一键弹出。")
+            Text("点 Dock 或按 ⌘Tab 时优先回到窗口所属的场景。⌃⌥F 切换当前 App 临时悬浮，⌃⌥↑ 弹出被挡住的小窗口。")
                 .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Text("后台隔离")
-                    Picker("", selection: bind(\.hideStrategy)) {
-                        ForEach(HideStrategy.allCases, id: \.self) { s in Text(s.title).tag(s) }
+                    Picker("", selection: Binding(get: { model.settings.hideStrategy.effective },
+                                                  set: { model.settings.hideStrategy = $0; model.saveSettings() })) {
+                        ForEach(HideStrategy.available, id: \.self) { s in Text(s.title).tag(s) }
                     }
                     .pickerStyle(.segmented).labelsHidden().frame(width: 340)
                 }
-                Text(model.settings.hideStrategy.note)
+                Text(model.settings.hideStrategy.effective.note)
                     .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             Toggle("点 Dock / ⌘Tab 打开未归类窗口时直接叠在当前屏上（关 = 临时独享当前屏，保持眼前干净）", isOn: bind(\.freeFloatUnassigned))
@@ -660,23 +675,24 @@ struct StagePane: View {
                 Text("\(Int(model.settings.stageGap)) pt").monospacedDigit().foregroundStyle(.secondary)
             }
             Divider()
-            Text("边缘后台").font(.system(size: 18, weight: .bold))
+            Text("窗口抽屉").font(.system(size: 18, weight: .bold))
             HStack {
                 Picker("鼠标碰到", selection: bind(\.shelfEdge)) {
                     Text("左边缘").tag(ShelfEdge.left)
                     Text("右边缘").tag(ShelfEdge.right)
                     Text("关闭").tag(ShelfEdge.off)
                 }.pickerStyle(.segmented).frame(width: 300)
-                Button("试一下", action: tryShelf).disabled(model.settings.shelfEdge == .off)
+                Button("试一下", action: tryShelf).disabled(!model.settings.shelfEnabled)
             }
             HStack {
                 Text("停留多久弹出")
                 Slider(value: bind(\.shelfDelay), in: 0.05...0.8, step: 0.05).frame(width: 200)
                 Text(String(format: "%.2f 秒", model.settings.shelfDelay)).monospacedDigit().foregroundStyle(.secondary)
             }
-            Toggle("屏幕边上露一个小把手", isOn: bind(\.shelfHandle)).disabled(model.settings.shelfEdge == .off)
-            Text("鼠标滑到把手上或点一下就打开侧栏，上下拖可以挪位置。旁边紧挨着另一块屏、鼠标一滑就过去碰不到边缘时，用它。")
-                .font(.system(size: 11)).foregroundStyle(.secondary)
+            .disabled(model.settings.shelfEdge == .off)
+            if model.settings.shelfEdge != .off {
+                Toggle("显示可上下拖动的窗口抽屉把手", isOn: bind(\.shelfHandle))
+            }
         }
     }
 
@@ -739,7 +755,7 @@ struct MemoryPane: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text("常见摆法（本机统计）").font(.system(size: 13, weight: .bold))
                 if ps.isEmpty {
-                    Text("舞台上同一组窗口摆满 3 分钟会记一笔；同一种摆法在两天里出现过，就会出现在这里，侧栏也会在合适的时间提醒你。")
+                    Text("舞台上同一组窗口摆满 3 分钟会记一笔；同一种摆法在两天里出现过，就会列在这里，可手动存成场景。")
                         .font(.system(size: 12)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
                 }
                 ForEach(Array(ps.prefix(6).enumerated()), id: \.offset) { _, p in
@@ -771,16 +787,19 @@ struct DonePane: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("好了，就这些").font(.system(size: 22, weight: .heavy, design: .rounded))
-            row(model.settings.hubTrigger.display, "打开总控", "搜索拼音直达、按事情分组、排布建议")
-            row(model.settings.stageTrigger.display, "舞台模式 开 / 关", "只留现在要用的窗口")
-            row(model.settings.quickSwitch.display, "快速切换", "先翻叠着的，再切场景；松开即切")
-            row(model.settings.shelfTrigger.display, "侧栏", "按数字直达，⇧数字 编号")
-            row(model.settings.sceneTrigger.display, "场景切换", "截图卡片左右滑，每块屏各自换场景")
-            if model.settings.sceneSwipe { row("⌃← →  四指滑", "切场景", "像切系统桌面：按住 ⌃ 连按 / 滑动选，松开就摆") }
-            row(model.settings.shelfEdge == .off ? "已关闭" : "鼠标碰\(model.settings.shelfEdge == .left ? "左" : "右")边缘", "后台", "所有窗口，一点就上台")
+            let s = model.settings
+            row(s.commandTrigger == .off ? "菜单栏" : s.commandTrigger.display, "命令栏",
+                s.hubTrigger == .off && s.stageTrigger != .off ? "进入舞台，版式盘收起后再按打开命令栏" : "搜窗口、场景和动作")
+            if s.hubTrigger != .off && s.stageTrigger != .off { row(s.stageTrigger.display, "舞台模式", "进入舞台并打开版式盘") }
+            if s.quickSwitch != .off { row(s.quickSwitch.display, "快速切换", "先翻叠着的窗口，再切场景，松开即切") }
+            if s.shelfTrigger != .off { row(s.shelfTrigger.display, "窗口抽屉", "搜索窗口、找回稍后处理") }
+            if s.sceneTrigger != .off { row(s.sceneTrigger.display, "场景切换", "选中场景，回车切换") }
+            if s.sceneSwipe { row("⌃← →  四指滑", "切场景", "舞台中按住 ⌃ 连选或横滑，松开切换") }
+            if s.shelfEdge != .off { row("鼠标碰\(s.shelfEdge == .left ? "左" : "右")边缘", "窗口抽屉", "按 App 浏览窗口") }
+            row("⌃⌥Tab", "回到上个工作区", "只切换当前屏")
             row(model.aiConfig.isConfigured ? model.aiConfig.providerName : "未配置", "AI", model.aiConfig.isConfigured ? model.aiConfig.model : "随时可以在设置里加")
-            Button("试一下总控", action: tryHub)
-            Text("以后改设置：菜单栏 Weft 图标 → 设置，或者在侧栏底部点齿轮。").font(.system(size: 11)).foregroundStyle(.secondary)
+            Button("试一下命令栏", action: tryHub)
+            Text("以后可从菜单栏的 Weft 图标打开设置。").font(.system(size: 11)).foregroundStyle(.secondary)
         }
     }
 
@@ -805,7 +824,20 @@ final class SetupController {
     var tryHub: () -> Void = {}
     var tryShelf: () -> Void = {}
 
-    init(model: AppModel) { self.model = model }
+    init(model: AppModel) {
+        self.model = model
+        state.pageChanged = { [weak self] in self?.updatePermissionPolling() }
+    }
+
+    private func updatePermissionPolling() {
+        let visible = window?.isVisible == true && window?.occlusionState.contains(.visible) == true
+        perms.setPolling(visible && state.page == .permissions)
+    }
+
+    private func hide() {
+        perms.setPolling(false)
+        window?.orderOut(nil)
+    }
 
     func show(wizard: Bool, page: SetupPage? = nil) {
         state.wizard = wizard
@@ -823,11 +855,17 @@ final class SetupController {
             w.contentView = NSHostingView(rootView: SetupView(
                 model: model, state: state, perms: perms,
                 finish: { [weak self] in self?.finish() },
-                tryHub: { [weak self] in self?.window?.orderOut(nil); DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { self?.tryHub() } },
+                tryHub: { [weak self] in self?.hide(); DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { self?.tryHub() } },
                 tryShelf: { [weak self] in DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { self?.tryShelf() } },
                 relaunch: { Self.relaunch() }))
             NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.state.cancelAIRequests() }
+                MainActor.assumeIsolated {
+                    self?.perms.setPolling(false)
+                    self?.state.cancelAIRequests()
+                }
+            }
+            NotificationCenter.default.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: w, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.updatePermissionPolling() }
             }
             w.setContentSize(NSSize(width: 720, height: 640))
             w.center()
@@ -836,13 +874,14 @@ final class SetupController {
         window?.title = wizard ? "欢迎使用 Weft" : "Weft 设置"
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
+        updatePermissionPolling()
     }
 
     private func finish() {
         model.settings.setupDone = true
         model.saveSettings()
-        window?.orderOut(nil)
-        Toast.show("Weft 已就绪 · \(model.settings.hubTrigger.display) 打开总控", seconds: 3)
+        hide()
+        Toast.show("Weft 已就绪 · \(model.settings.commandHint)", seconds: 3)
     }
 
     static func relaunch() {

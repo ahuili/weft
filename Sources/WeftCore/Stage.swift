@@ -85,7 +85,7 @@ public struct StageSpec: Codable, Equatable {
 }
 
 public enum StageGeometry {
-    /// AI 排布用：给的窗口数不够时退化成合适的版式（三栏只剩两个 → 左右；只剩一个 → 专注）。舞台本身不再自动退化
+    /// 按实际窗口数选择紧凑版式，供自动排布和拖离后收紧格子使用。
     public static func effective(_ spec: StageSpec, filled n: Int) -> StageSpec {
         guard n > 0, n < spec.layout.slots else { return spec }
         if n == 1 { return spec.layout == .full ? spec : StageSpec(.focus) }
@@ -228,7 +228,7 @@ public struct StageWheelTarget {
 // MARK: - 舞台
 //
 // 模型只有一条：每块屏幕 = 一个版式 + 几个格子，每个格子放一个窗口或空着。
-// 不猜测、不自动降级版式。所有操作都只是「改某个格子放谁」，然后把窗口摆到格子的位置。
+// 每屏独立管理格子和叠层。拖走窗口时按需收紧，显式保留的空位不自动填满。
 
 public final class StageManager {
     public private(set) var isActive = false
@@ -320,8 +320,8 @@ public final class StageManager {
     // MARK: 附属窗口
     //
     // 台上的 App 自己弹出来的新窗口（微信看图、预览、设置面板、对话框……）：不当成新窗口，
-    // 不进格子、不问「放进哪一块」、不单独开场景，就在 App 放的位置浮着；它的 App 下台时一起退到后台。
-    // 想把它放进格子：从侧栏 / 总控点它的「放进舞台」。
+    // 不进格子、不单独开场景，就在 App 放的位置浮着；它的 App 下台时一起退到后台。
+    // 想把它放进格子：从侧栏 / 命令栏点它的「放进舞台」。
 
     /// 现在浮着的附属窗口
     public var companions = Set<UInt32>()
@@ -656,12 +656,6 @@ public final class StageManager {
             for (k, id) in m.enumerated() { out[id] = Self.layer(base[i], k, of: m.count) }
         }
         return out
-    }
-
-    /// 某块屏上压在下面的窗口的位置（界面画缩略图 / 调试用）
-    public func stackFrames(_ u: String) -> [UInt32: CGRect] {
-        guard let st = stages[u], let d = actions.profile().display(uuid: u) else { return [:] }
-        return stackTargets(st, in: d.visible)
     }
 
     // MARK: 进出
@@ -1013,6 +1007,42 @@ public final class StageManager {
         if st.stacks[id] != nil { layout(u) }
     }
 
+    /// 手动稍后处理先复核窗口身份，停靠成功后才释放格子，不按整个 App 隐藏。
+    package func putAside(_ w: WindowInfo) -> Bool {
+        guard actions.canObserve,
+              let live = actions.windows(refreshing: [w.bundleID]).first(where: { $0.id == w.id }),
+              live.pid == w.pid, live.bundleID == w.bundleID,
+              stash.entry(w.id).map({ $0.bundleID == w.bundleID }) ?? true,
+              stash.stash(live) else { return false }
+        if isOnStage(w.id) { letGo(w.id) }
+        return true
+    }
+
+    /// 暂时没有 AX 权限、切换了系统桌面或放回失败时，保留原条目供再次取回。
+    package func restoreLater(_ entry: StashEntry, expectedPID: Int32? = nil) -> Bool {
+        guard actions.canObserve, entry.isManual, stash.entry(entry.windowID) == entry,
+              let w = actions.windows(refreshing: [entry.bundleID]).first(where: { $0.id == entry.windowID }),
+              w.bundleID == entry.bundleID, expectedPID == nil || expectedPID == w.pid else { return false }
+        // ⌘H 后有些 App 只留缓存句柄。先唤醒同一个进程，再复核窗口，取不到就保留条目。
+        if actions.isHidden(w) {
+            guard unhideWindow(w), actions.windows(refreshing: [w.bundleID]).contains(where: {
+                $0.id == w.id && $0.pid == w.pid && $0.bundleID == w.bundleID && $0.axAvailable
+            }) else { return false }
+        } else if !w.axAvailable { return false }
+        return stash.unstash(w.id)
+    }
+
+    /// 永久随手只释放当前格子及旧版舞台停靠，不改手动「稍后处理」记录。
+    package func setFloating(_ bundleID: String, _ on: Bool, live: [WindowInfo]) {
+        guard !bundleID.isEmpty else { return }
+        guard on else { floatingApps.remove(bundleID); return }
+        floatingApps.insert(bundleID)
+        for w in live where w.bundleID == bundleID {
+            if isOnStage(w.id) { letGo(w.id) }
+            if stash.entry(w.id)?.byStage == true { stash.unstash(w.id, focus: false) }
+        }
+    }
+
     /// 放手：从格子里拿下来，但不藏（变成随手窗口时用）
     public func letGo(_ id: UInt32) {
         if stackLocate(id) != nil { unstack(id); return }
@@ -1156,7 +1186,7 @@ public final class StageManager {
         swap(display: u, 0, 1)
     }
 
-    /// 直接摆出一整套场景（AI 排布、事情的摆放）
+    /// 直接摆出一套紧凑布局，按填充顺序分配格子。
     public func apply(scene: [(display: String, spec: StageSpec, windows: [UInt32])]) {
         applySlots(scene.map { ($0.display, $0.spec, $0.windows.map { Optional($0) }) }, compact: true)
     }
@@ -1316,7 +1346,7 @@ public final class StageManager {
         onRelayout(u)
     }
 
-    /// 用户切到了某个窗口（⌘Tab、点 Dock、通知……）：不在台上就换进当前格子
+    /// 用户切到了某个窗口（⌘Tab、点 Dock、通知……）：优先查场景归属
     @discardableResult
     public func onFocus(_ id: UInt32) -> Bool { focusChanged(id) == .promoted }
 
@@ -1338,8 +1368,6 @@ public final class StageManager {
         }
         // 切到了一个跟着 App 收起来的附属窗口（设置、对话框）：它回到原来的位置浮着，不用去找
         if sleeping[id] != nil, stash.isStashed(id) { wake(id, keep: true); return .promoted }
-        // v1 Opt-in 显式工作区：未归类/临时点开的窗口自由浮动，不自动上台、不抢走当前工作区
-        if freeFloatUnassigned { return .ignored }
         guard autoPromote else { return .ignored }
         guard Date().timeIntervalSince(lastOwnAction) >= promoteDelay else { return .later }
         let w = actions.windows().first(where: { $0.id == id })
@@ -1347,8 +1375,9 @@ public final class StageManager {
         if adoptCompanion(w, live: actions.windows()) { return .ignored }
         // 你在别的系统桌面上用窗口：那是舞台以外的地方，不管
         if let u = w.displayUUID, awayDisplays().contains(u) { return .ignored }
-        // 界面层接管（场景模式：切到这个窗口所在的场景，或单独开一个新场景）
+        // 先让场景层处理归属和主动新建的空桌面，未接管的窗口才遵守自由浮动偏好。
         if let h = activationHandler, h(w) { touch(); return .promoted }
+        if freeFloatUnassigned { return .ignored }
         guard present(w, focus: false) else { return .ignored }
         log("自动上台：\(w.appName) #\(w.id)")
         return .promoted

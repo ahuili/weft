@@ -33,7 +33,7 @@ final class Curtain {
     private var reduceMotion = false
     private var dragging = false
 
-    var hint = ""
+    var hint = "" { didSet { if hint != oldValue && isShown { refreshReactive(animated: false) } } }
     var look: CurtainLook = .auto
     weak var model: AppModel?
 
@@ -73,11 +73,16 @@ final class Curtain {
         if !dragging { refreshReactive(animated: false) }
     }
 
+    /// 在主线程事件截取回调里只查已有状态，不扫描窗口，也不给静态幕布排队。
+    var acceptsTypingPulse: Bool {
+        guard let u = focusedDisplayUUID, entries[u] != nil,
+              !pausedDisplays.contains(u), let effective = lastEffectiveLook[u] else { return false }
+        return effective.effectsEnabled(reduceMotion: reduceMotion)
+    }
+
     /// 收到一次全局敲字节奏（仅作能量累加，绝不读取任何按键内容）
     func pulseTyping() {
-        guard !reduceMotion, let u = focusedDisplayUUID, entries[u] != nil, !pausedDisplays.contains(u) else { return }
-        let eff = lastEffectiveLook[u] ?? look
-        guard eff != .wallpaper && eff != .glass else { return }
+        guard acceptsTypingPulse, let u = focusedDisplayUUID else { return }
         let cur = energyByDisplay[u] ?? 0
         // 连续敲字时能量快速攀升，停手后 1.4 秒平滑回落
         let next = min(1.0, cur + (cur < 0.4 ? 0.24 : 0.14))
@@ -351,63 +356,7 @@ struct LayoutIcon: View {
     }
 }
 
-/// 舞台控制条：换版式、调比例、主副互换、退出
-struct StageBar: View {
-    @ObservedObject var model: AppModel
-    var compact = false
-
-    var body: some View {
-        let cur = model.currentStage
-        let _ = model.stageRevision
-        VStack(alignment: .leading, spacing: 6) {
-        if model.stageDisplays.count > 1 {
-            let u = model.stage.currentDisplay()
-            HStack(spacing: 4) {
-                Image(systemName: "display.2").font(.system(size: 11)).foregroundStyle(.secondary)
-                ForEach(model.stageDisplays, id: \.uuid) { d in
-                    Button { model.selectStageDisplay(d.uuid) } label: {
-                        Text(d.name).font(.system(size: 11, weight: d.uuid == u ? .bold : .regular))
-                            .padding(.horizontal, 8).padding(.vertical, 3)
-                            .background(Capsule().fill(d.uuid == u ? Color.purple.opacity(0.3) : Color.white.opacity(0.06)))
-                    }.buttonStyle(.plain).help("下面的版式只作用于这块屏幕，每块屏的舞台互不影响")
-                }
-                Text("各屏独立").font(.system(size: 10)).foregroundStyle(.tertiary)
-            }
-        }
-        HStack(spacing: compact ? 4 : 8) {
-            ForEach(StageLayout.allCases, id: \.self) { l in
-                let sel = cur?.spec.layout == l
-                Button { model.setStageLayout(l) } label: {
-                    LayoutIcon(spec: sel ? cur!.spec : StageSpec(l), selected: sel,
-                               size: compact ? CGSize(width: 24, height: 16) : CGSize(width: 30, height: 20))
-                        .padding(5)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(sel ? Color.purple.opacity(0.22) : Color.clear))
-                }
-                .buttonStyle(.plain).help(l.title)
-            }
-            if let spec = cur?.spec, !spec.ratioChoices.isEmpty {
-                Divider().frame(height: 18)
-                Button { model.cycleStageRatio() } label: {
-                    Text(spec.ratioLabel).font(.system(size: 11, weight: .semibold, design: .rounded)).frame(minWidth: 30)
-                }.buttonStyle(.bordered).controlSize(.small).help("切换比例")
-                if spec.layout != .triple {
-                    Button { model.mirrorStage() } label: { Image(systemName: "arrow.left.and.right") }
-                        .buttonStyle(.bordered).controlSize(.small).help("主窗口换到另一边")
-                }
-                Button { model.swapStage() } label: { Image(systemName: "arrow.triangle.swap") }
-                    .buttonStyle(.bordered).controlSize(.small).help("主位和副位互换")
-            }
-            if !compact {
-                Spacer(minLength: 8)
-                Button { model.exitStage() } label: { Label("退出舞台", systemImage: "xmark.circle") }
-                    .buttonStyle(.bordered).controlSize(.small)
-            }
-        }
-        }
-    }
-}
-
-/// 侧栏里的舞台面板（侧栏只有 276 宽，一行放不下就分行；每个格子一行，看得清、点得到）
+/// 窗口抽屉内按屏列出舞台格子，每格一行。
 struct ShelfStagePanel: View {
     @ObservedObject var model: AppModel
 
@@ -416,7 +365,7 @@ struct ShelfStagePanel: View {
         let u = model.stage.currentDisplay() ?? ""
         let st = model.currentStage
         VStack(alignment: .leading, spacing: 8) {
-            // 第一行：哪块屏 · 撤销 · 归位
+            // 只选目标屏和窗口，版式由命令栏的版式盘管理。
             HStack(spacing: 4) {
                 if model.stageDisplays.count > 1 {
                     ForEach(model.stageDisplays, id: \.uuid) { d in
@@ -429,41 +378,6 @@ struct ShelfStagePanel: View {
                 } else {
                     Text("🎭 舞台").font(.system(size: 11, weight: .bold)).foregroundStyle(.secondary)
                 }
-                Spacer(minLength: 4)
-                Button { model.undoStage() } label: { Image(systemName: "arrow.uturn.backward").font(.system(size: 11, weight: .semibold)) }
-                    .buttonStyle(.plain).foregroundStyle(model.stage.canUndo ? .primary : .tertiary).disabled(!model.stage.canUndo)
-                    .help("撤销上一步（换了谁、换了版式、拖了位置）")
-                Button { model.healStage() } label: {
-                    Label("归位", systemImage: "sparkles").font(.system(size: 11, weight: .semibold))
-                        .padding(.horizontal, 7).padding(.vertical, 3)
-                        .background(Capsule().fill(Color.white.opacity(0.1)))
-                }.buttonStyle(.plain).help("乱了就点：每个窗口回自己的格子，跑出来的后台窗口藏回去")
-            }
-            // 第二行：版式
-            HStack(spacing: 0) {
-                ForEach(StageLayout.allCases, id: \.self) { l in
-                    let sel = st?.spec.layout == l
-                    Button { model.setStageLayout(l) } label: {
-                        LayoutIcon(spec: sel ? st!.spec : StageSpec(l), selected: sel, size: CGSize(width: 26, height: 17))
-                            .padding(5)
-                            .background(RoundedRectangle(cornerRadius: 6).fill(sel ? Color.purple.opacity(0.22) : Color.clear))
-                    }
-                    .buttonStyle(.plain).help(l.title).frame(maxWidth: .infinity)
-                }
-            }
-            // 第三行：比例 · 翻转 · 互换（有的版式才有）
-            if let spec = st?.spec, !spec.ratioChoices.isEmpty {
-                HStack(spacing: 6) {
-                    Button { model.cycleStageRatio() } label: {
-                        Label(spec.ratioLabel, systemImage: "rectangle.split.2x1").font(.system(size: 11, weight: .semibold, design: .rounded))
-                    }.help("换比例（也可以直接拉两个窗口中间的边）")
-                    if spec.layout != .triple {
-                        Button { model.mirrorStage() } label: { Image(systemName: "arrow.left.and.right") }.help("主窗口换到另一边")
-                    }
-                    Button { model.swapStage() } label: { Image(systemName: "arrow.triangle.swap") }.help("主位和副位互换")
-                    Spacer(minLength: 0)
-                }
-                .buttonStyle(.bordered).controlSize(.small)
             }
             // 每个格子一行
             VStack(spacing: 3) {

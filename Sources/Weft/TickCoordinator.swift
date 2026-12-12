@@ -1,6 +1,6 @@
 import Foundation
 
-/// 统一低频心跳协调器：把原本分散在 DockPresence、CoveredHint、ParkVeil、AppDelegate 屏幕兜底里的
+/// 统一低频心跳协调器：把原本分散在 DockPresence、CoveredHint、AppDelegate 屏幕兜底里的
 /// 多个独立 Timer 合并为一个对齐的 2 秒主线程节拍，减少 CPU 唤醒与状态竞态。
 @MainActor
 final class TickCoordinator {

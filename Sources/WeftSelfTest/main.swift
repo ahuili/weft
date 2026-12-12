@@ -822,6 +822,9 @@ do {
     re[0].id = 111   // GitHub PR 新 ID
     re[3].id = 121   // 微信新 ID
     let st2 = SlotStore(store: Store(dir: dir))
+    check(st2.resolve(1, windows: re, updateBinding: false) == .window(re[0])
+          && st2.bindings[1]?.windowID == 11 && SlotStore(store: Store(dir: dir)).bindings[1]?.windowID == 11,
+          "预览重开的槽位只读，内存和磁盘绑定均保持原窗口 ID")
     if case .window(let w) = st2.resolve(1, windows: re) { check(w.id == 111, "重启后按标题认回 GitHub PR") } else { check(false, "重启后认回 GitHub PR") }
     if case .window(let w) = st2.resolve(5, windows: re) { check(w.id == 121, "重启后认回微信") } else { check(false, "重启后认回微信") }
     check(st2.bindings[1]?.windowID == 111, "认领后记住新 ID")
@@ -2179,6 +2182,170 @@ do {
           "20 卡首批仅当前及前后两张，下一批优先滑动方向")
     check(forward.count == 20 && Set(forward) == Set(0..<20) && DisplaySceneList.previewOrder(count: 2, index: 1, direction: -1) == [1, 0]
           && DisplaySceneList.previewOrder(count: 0, index: 0, direction: 1).isEmpty, "预取环绕去重，小列表无越界")
+}
+
+// MARK: - Wave 3 日用入口与旧数据兼容
+
+do {
+    var s = WeftSettings()
+    s.shelfHandle = true
+    check(s.commandTrigger == s.stageTrigger && s.commandHint.contains(s.stageTrigger.display)
+          && !s.commandHint.contains("未设置"), "默认命令栏提示采用舞台键")
+    check(!s.shelfEnabled && !s.curtainHint.contains("边缘"), "只有残留把手设置不启用抽屉，不提示碰边")
+    s.shelfTrigger = .combo(.optionTab)
+    check(s.shelfEnabled && s.curtainHint.contains(s.shelfTrigger.display) && !s.curtainHint.contains("边缘"),
+          "只启用抽屉快捷键时按键提示可见")
+    s.shelfEdge = .right
+    check(s.curtainHint.contains("右边缘"), "抽屉热区位于右侧时提示右边缘")
+    s.stageTrigger = .off
+    check(s.commandHint.contains("菜单栏") && !s.curtainHint.contains("未设置"), "两个键都关闭时可从菜单栏打开命令栏")
+    s.hubTrigger = .combo(.optionTab)
+    check(s.commandTrigger == s.hubTrigger && s.commandHint.contains(s.hubTrigger.display), "自定义命令栏键优先")
+    let old = Data(#"{"setupDone":true,"v1Migrated":true,"hideStrategy":"offscreenPark","stageGap":17}"#.utf8)
+    let loaded = try! JSONDecoder().decode(WeftSettings.self, from: old)
+    let reloaded = try! JSONDecoder().decode(WeftSettings.self, from: JSONEncoder().encode(loaded))
+    check(loaded.hideStrategy == .offscreenPark && reloaded == loaded && loaded.stageGap == 17,
+          "保留旧自动角落停靠配置和其他自定义值")
+    check(loaded.hideStrategy.effective == .hybridFocus && HideStrategy.available == [.hybridFocus, .raiseOnly],
+          "旧值运行时走原生隐藏，设置只提供两种日用策略")
+    check(!CurtainLook.wallpaper.effectsEnabled(reduceMotion: false) && !CurtainLook.glass.effectsEnabled(reduceMotion: false),
+          "壁纸和毛玻璃不接收打字动效")
+    check(CurtainLook.grid.effectsEnabled(reduceMotion: false) && CurtainLook.allCases.allSatisfy { !$0.effectsEnabled(reduceMotion: true) },
+          "减弱动态或低电量时所有风格都停止打字动效")
+}
+
+do {
+    func first(_ n: Int, _ d: Int, current: Bool = true) -> Int {
+        QuickSwitchSelection.first(count: n, hasCurrent: current, direction: d)
+    }
+    check(first(5, 1) == 1 && first(5, -1) == 4, "从当前窗口首次正反向切换分别落在下一个和上一个")
+    check(first(5, 1, current: false) == 0 && first(5, -1, current: false) == 4, "无当前项时从两端进入")
+    check(first(1, -1) == 0 && first(2, -1) == first(2, 1), "少量窗口时反向首步不越界")
+}
+
+do {
+    let f = FakeWindows(sampleWindows(both), both)
+    let st = batchStage(f, "wave3-activation")
+    let u = laptop.uuid
+    st.freeFloatUnassigned = true
+    st.applySlots([(u, StageSpec(.focus), [21], [:])])
+    st.isSceneMember = { $0.id == 31 }
+    var checked: [UInt32] = []
+    st.activationHandler = { [weak st] w in
+        checked.append(w.id)
+        guard let st, w.id == 31 else { return false }
+        return st.applySlots([(u, StageSpec(.focus), [31], [:])], switchingScene: true).contains(u)
+    }
+    check(st.focusChanged(31) == .promoted && checked == [31] && st.isOnStage(31),
+          "开启未归类自由浮动后，点击已保存成员仍按归属切换场景")
+    check(st.focusChanged(41) == .ignored && checked == [31, 41] && !st.isOnStage(41) && st.isOnStage(31),
+          "查过归属仍未分类的窗口才留在舞台外")
+    st.freeFloatUnassigned = false
+    check(st.focusChanged(41) == .promoted && st.isOnStage(41), "关闭自由浮动后未分类窗口仍可上台")
+}
+
+do {
+    let local = ContextResolver.member(ws.first { $0.id == 21 }!)
+    let remote = ContextResolver.member(ws.first { $0.id == 11 }!)
+    let one = ScenePlacement(displayUUID: laptop.uuid, displayIndex: 0, spec: StageSpec(.focus), members: [local])
+    let two = ScenePlacement(displayUUID: external.uuid, displayIndex: 1, spec: StageSpec(.focus), members: [remote])
+    var blank = WorkContext(id: "blank", name: "空桌面", emoji: "🫙", color: 0, members: [])
+    blank.autoSolo = true
+    blank.plan = [ScenePlacement(displayUUID: laptop.uuid, displayIndex: 0, spec: StageSpec(.focus), members: [])]
+    check(blank.syncPlacement(one, firstWindowName: "微信", floatingApps: []) == .promoted
+          && blank.autoSolo == nil && blank.name == "微信" && blank.members == [local] && blank.plan == [one],
+          "主动新建空桌面放入首窗即转正式，保留原场景 ID 和计划")
+    check(blank.syncPlacement(one, firstWindowName: nil, floatingApps: []) == .unchanged,
+          "同一格局不重复回写")
+    var historical = blank
+    historical.autoSolo = true
+    var split = one
+    split.layout = .split
+    check(historical.syncPlacement(split, firstWindowName: nil, floatingApps: []) == .updated && historical.autoSolo == true,
+          "历史单窗只改变版式不冒充主动新桌")
+    split.stacks = [[remote]]
+    check(historical.syncPlacement(split, firstWindowName: nil, floatingApps: []) == .promoted && historical.autoSolo == nil,
+          "历史单窗增加叠放成员也能成为正式场景")
+    let linked = SceneCombo(name: "联动", emoji: "", parts: [.init(sceneID: "link", displayUUID: laptop.uuid, displayIndex: 0)], linked: true)
+    let legacy = SceneCombo(name: "旧组合", emoji: "", parts: [.init(sceneID: "legacy", displayUUID: nil, displayIndex: 1)])
+    let protected = SceneBook.protectedScenes(showing: [laptop.uuid: "show"], waking: [external.uuid: "wake"], combos: [linked, legacy])
+    let oldScenes = ["show", "wake", "link", "legacy", "unused"].map { id -> WorkContext in
+        var c = WorkContext(id: id, name: id, emoji: "", color: 0, members: [local])
+        c.autoSolo = true
+        return c
+    }
+    let cleanup = SceneBook.autoSoloCleanup(oldScenes + [blank], protecting: protected)
+    check(cleanup.ids == ["unused"] && cleanup.skipped == 4,
+          "只清理闲置旧临时场景，显示中、唤醒中、联动和历史组合受保护，正式首窗不计入")
+    check(SceneBook.comboPlacements(solo) { _ in one } == nil, "单屏保存组合在写入前被拒绝")
+    check(SceneBook.comboPlacements(both) { $0 == laptop.uuid ? one : nil } == nil, "双屏只有一屏有内容时拒绝组合")
+    var empty = two
+    empty.members = [.init(bundleID: "", title: "")]
+    check(SceneBook.comboPlacements(both) { $0 == laptop.uuid ? one : empty } == nil, "占位空格不算有内容的第二块屏")
+    check(SceneBook.comboPlacements(both) { $0 == laptop.uuid ? one : two } == [one, two], "两屏都有窗口时可生成完整组合快照")
+}
+
+do {
+    let f = FakeWindows(sampleWindows(both), both)
+    let store = Store(dir: tmp.appendingPathComponent("wave3-stash"))
+    let stash = StashManager(actions: f, store: store)
+    let st = StageManager(actions: f, stash: stash)
+    st.verifyDelay = 0; st.promoteDelay = 0; st.settleDelay = 0
+    st.applySlots([(laptop.uuid, StageSpec(.split), [21, 31], [:])])
+    let w = f.wins.first { $0.id == 21 }!
+    f.failFrame.insert(21)
+    check(!st.putAside(w) && st.isOnStage(21) && !stash.isStashed(21), "手动停靠失败时不提前释放格子")
+    f.failFrame.remove(21)
+    check(st.putAside(w) && !st.isOnStage(21) && st.isOnStage(31) && !f.isHidden(w),
+          "稍后处理仅释放所选窗口，不隐藏整个应用")
+    let entry = stash.entry(21)!
+    check(entry.isManual && StashManager(actions: f, store: store).entry(21) == entry,
+          "手动稍后处理按原格式持久化，抽屉关闭时仍可找回")
+    check(!st.restoreLater(entry, expectedPID: w.pid + 1) && stash.entry(21) == entry, "窗口进程变化时拒绝误恢复")
+    f.failFrame.insert(21)
+    check(!st.restoreLater(entry) && stash.entry(21) == entry, "恢复原位失败仍保留取回入口")
+    f.failFrame.remove(21)
+    check(st.restoreLater(entry, expectedPID: w.pid) && !stash.isStashed(21)
+          && f.wins.first(where: { $0.id == 21 })?.frame == w.frame && f.log.last == "focus 21",
+          "同一稍后条目重试后恢复原位并聚焦")
+    check(!st.restoreLater(entry), "过期稍后条目不能再次取回")
+    check(st.putAside(w) && f.hideApp(pid: w.pid, bundleID: w.bundleID) != nil, "稍后窗口可能随同应用被原生隐藏")
+    let hiddenEntry = stash.entry(w.id)!
+    let index = f.wins.firstIndex { $0.id == w.id }!
+    f.wins[index].axAvailable = false
+    check(!st.restoreLater(hiddenEntry) && !f.isHidden(w) && stash.entry(w.id) == hiddenEntry,
+          "隐藏应用唤醒后尚无 AX 句柄时保留原记录")
+    f.wins[index].axAvailable = true
+    check(st.restoreLater(hiddenEntry) && !stash.isStashed(w.id), "AX 恢复后仍可取回手动稍后窗口")
+}
+
+do {
+    let f = FakeWindows(sampleWindows(both), both)
+    let stash = StashManager(actions: f, store: Store(dir: tmp.appendingPathComponent("wave3-floating")))
+    let st = StageManager(actions: f, stash: stash)
+    st.verifyDelay = 0; st.promoteDelay = 0; st.settleDelay = 0
+    st.hideStrategy = .raiseOnly
+    let chrome = ws.first { $0.id == 11 }!, later = ws.first { $0.id == 12 }!
+    let chat = ContextResolver.member(ws.first { $0.id == 21 }!)
+    let top = ContextResolver.member(chrome)
+    var plan = ScenePlacement(displayUUID: external.uuid, displayIndex: 1, spec: StageSpec(.focus), members: [top])
+    plan.stacks = [[chat]]
+    var scene = WorkContext(name: "浏览", emoji: "", color: 0, members: [top])
+    scene.plan = [plan]
+    st.applySlots([(external.uuid, plan.spec, [11], [11: [21]])])
+    check(stash.stash(later), "同应用另一个窗口可以手动稍后处理")
+    st.setFloating(chrome.bundleID, true, live: f.wins)
+    check(!st.isOnStage(11) && st.locate(21) != nil && st.floatingApps.contains(chrome.bundleID),
+          "手动开启永久随手仅释放当前窗口，底层窗口接住格子")
+    check(stash.entry(later.id)?.isManual == true, "开启永久随手不会丢掉同应用的手动稍后记录")
+    let visible = ScenePlacement(displayUUID: external.uuid, displayIndex: 1, spec: plan.spec, members: [chat])
+    check(scene.syncPlacement(visible, firstWindowName: nil, floatingApps: st.floatingApps) == .unchanged
+          && scene.plan == [plan] && scene.members == [top], "永久随手造成的缺席不改写原场景计划和叠放")
+    check(scene.includesFloatingApp([chat.bundleID]), "压在栈底的永久随手成员同样受保护")
+    st.setFloating(chrome.bundleID, false, live: f.wins)
+    st.applySlots([(external.uuid, plan.spec, [11], [11: [21]])], switchingScene: true)
+    check(!st.floatingApps.contains(chrome.bundleID) && st.locate(11) != nil && st.stackLocate(21) != nil,
+          "取消永久随手后原场景仍能按计划恢复")
 }
 
 print("\n离线测试：\(passes) 通过，\(failures) 失败")

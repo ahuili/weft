@@ -1,5 +1,14 @@
 import Foundation
 
+/// 当前项存在时以它为锚点，否则从列表两端进入。窗口和舞台卡片共用此规则。
+package enum QuickSwitchSelection {
+    package static func first(count: Int, hasCurrent: Bool, direction: Int) -> Int {
+        guard count > 1 else { return 0 }
+        if direction < 0 { return count - 1 }
+        return hasCurrent ? 1 : 0
+    }
+}
+
 // MARK: - 数字槽位
 //
 // 像给窗口编号：⌥⇧3 把当前窗口钉到 3 号，以后 ⌥3 一下直达，零查找。
@@ -56,7 +65,7 @@ public final class SlotStore {
     public func slot(of id: UInt32) -> Int? { bindings.first { $0.value.windowID == id }?.key }
 
     /// 找到槽位对应的窗口：同一个 ID → 同 App 同标题 → 同 App 标题最像的 → 只剩 App
-    public func resolve(_ n: Int, windows: [WindowInfo]) -> SlotTarget {
+    public func resolve(_ n: Int, windows: [WindowInfo], updateBinding: Bool = true) -> SlotTarget {
         guard let b = bindings[n] else { return .empty }
         if let w = windows.first(where: { $0.id == b.windowID }) { return .window(w) }
         let same = windows.filter { $0.bundleID == b.bundleID }
@@ -65,10 +74,12 @@ public final class SlotStore {
         let pick = free.first { $0.title == b.title }
             ?? free.max { Self.similarity($0.title, b.title) < Self.similarity($1.title, b.title) }
         guard let pick else { return .app(bundleID: b.bundleID, name: b.appName) }
-        // 认领新窗口，下次直接按 ID 命中
-        bindings[n]?.windowID = pick.id
-        bindings[n]?.title = pick.title
-        persist()
+        // 侧栏预览只读。主动跳转已钉选的槽位时才记录重开的窗口。
+        if updateBinding {
+            bindings[n]?.windowID = pick.id
+            bindings[n]?.title = pick.title
+            persist()
+        }
         return .window(pick)
     }
 

@@ -2,9 +2,7 @@ import AppKit
 import SwiftUI
 import WeftCore
 
-/// 边缘侧栏 = 「后台」：鼠标贴到屏幕边缘就滑出。
-/// 一打开就能打字搜；上面是舞台控制和「事情」，下面是固定 / 推荐 / 按 App 叠放的所有窗口。
-/// 悬停任何一行，旁边浮出大预览；点一下就切过去（舞台模式下 = 请上台），◧ ◨ 直接放到主位 / 副位。
+/// 按需打开的窗口抽屉，支持搜索、预览、固定、稍后处理和拖放。
 @MainActor
 final class ShelfState: ObservableObject {
     @Published var query = ""
@@ -48,65 +46,6 @@ struct ShelfView: View {
     }
 }
 
-/// 「此刻」：这个时间你通常在用的场景 / 常这样摆、要不要存成场景
-struct MomentCard: View {
-    @ObservedObject var model: AppModel
-    var close: () -> Void
-
-    var body: some View {
-        let _ = model.memoryRevision
-        if let m = model.moment() {
-            HStack(alignment: .center, spacing: 8) {
-                Text("🧠").font(.system(size: 16))
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title(m)).font(.system(size: 10, weight: .bold)).foregroundStyle(.secondary)
-                    HStack(spacing: -3) {
-                        ForEach(Array(members(m).prefix(5).enumerated()), id: \.offset) { _, b in
-                            if let w = model.windows.first(where: { $0.bundleID == b }) { Image(nsImage: appIcon(w.pid)).resizable().frame(width: 16, height: 16) }
-                        }
-                    }
-                    Text(subtitle(m)).font(.system(size: 12, weight: .medium)).lineLimit(1)
-                }
-                Spacer(minLength: 0)
-                Button(action: { act(m) }) { Text(actionTitle(m)) }.controlSize(.small)
-                Button { model.dismissMoment(m) } label: { Image(systemName: "xmark").font(.system(size: 9, weight: .bold)) }
-                    .buttonStyle(.plain).foregroundStyle(.secondary).help("这周不再提这个")
-            }
-            .padding(9)
-            .background(RoundedRectangle(cornerRadius: 10).fill(LinearGradient(colors: [.purple.opacity(0.18), .blue.opacity(0.10)], startPoint: .leading, endPoint: .trailing)))
-        }
-    }
-
-    func title(_ m: AppModel.Moment) -> String {
-        switch m {
-        case .scene(_, let p), .routine(let p): return "这个时间（\(p.typicalHour) 点左右）你通常在用"
-        case .save(let p): return "你常这样摆（\(p.count) 次）"
-        }
-    }
-    func subtitle(_ m: AppModel.Moment) -> String {
-        switch m {
-        case .scene(let c, _): return "\(c.emoji) \(c.name)"
-        case .routine(let p), .save(let p):
-            return p.sample.parts.flatMap(\.members).compactMap { m in model.windows.first { $0.bundleID == m.bundleID }?.appName }.prefix(3).joined(separator: " + ")
-        }
-    }
-    func members(_ m: AppModel.Moment) -> [String] {
-        switch m {
-        case .scene(_, let p), .routine(let p), .save(let p): return p.sample.parts.flatMap(\.members).map(\.bundleID)
-        }
-    }
-    func actionTitle(_ m: AppModel.Moment) -> String {
-        switch m { case .scene, .routine: return "摆出来"; case .save: return "存成场景" }
-    }
-    func act(_ m: AppModel.Moment) {
-        switch m {
-        case .scene(let c, _): close(); model.enter(c)
-        case .routine(let p): close(); model.applyPattern(p)
-        case .save(let p): model.savePattern(p)
-        }
-    }
-}
-
 // MARK: - 侧栏的各个部分
 
 extension ShelfView {
@@ -115,19 +54,9 @@ extension ShelfView {
 
     var header: some View {
         HStack(spacing: 8) {
-            Text("Weft").font(.system(size: 16, weight: .heavy, design: .rounded))
+            Text("窗口抽屉").font(.system(size: 16, weight: .bold))
             Spacer()
-            Button { model.toggleStage() } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "theatermasks.fill").font(.system(size: 11))
-                    Text(model.stageActive ? "舞台 开" : "舞台 关").font(.system(size: 11, weight: .semibold))
-                }
-                .padding(.horizontal, 9).padding(.vertical, 5)
-                .background(Capsule().fill(model.stageActive ? AnyShapeStyle(LinearGradient(colors: [.purple, .blue], startPoint: .leading, endPoint: .trailing)) : AnyShapeStyle(Color.white.opacity(0.1))))
-                .foregroundStyle(model.stageActive ? .white : .primary)
-            }
-            .buttonStyle(.plain)
-            .help(model.stageActive ? "退出舞台模式（\(model.settings.stageTrigger.display)）" : "舞台模式：只留你现在要用的窗口，其余退到后台（\(model.settings.stageTrigger.display)）")
+            Button(action: close) { Image(systemName: "xmark") }.buttonStyle(.plain).help("关闭")
         }
     }
 
@@ -151,57 +80,28 @@ extension ShelfView {
         let _ = model.stageRevision
         if model.stageActive {
             ShelfStagePanel(model: model)
-            .padding(10)
-            .background(RoundedRectangle(cornerRadius: 12).fill(Color.purple.opacity(0.10)))
+                .padding(10)
+                .background(RoundedRectangle(cornerRadius: 12).fill(Color.purple.opacity(0.10)))
         }
-        sceneCards
         topApps
         if model.settings.slotModifier != .off {
-            SlotBar(model: model, compact: true, after: close).frame(maxWidth: .infinity, alignment: .leading)
+            SlotBar(model: model, after: close).frame(maxWidth: .infinity, alignment: .leading)
         }
 
         let onStage = model.stageActive ? model.stage.onStage : []
-        let pinned = model.pinnedWindows()
         let manual = model.windows.filter { model.isManuallyStashed($0.id) }
         let manualIDs = Set(manual.map(\.id))
+        let pinned = model.pinnedWindows().filter { !manualIDs.contains($0.id) }
+        let listed = onStage.union(manualIDs).union(pinned.map(\.id))
 
         later(manual)
-        if !pinned.isEmpty { grid("📌 固定", pinned) }
-        appGroups(model.windows.filter { !onStage.contains($0.id) && !manualIDs.contains($0.id) })
-    }
-
-    /// 这块屏的场景：点一下就切
-    @ViewBuilder var sceneCards: some View {
-        let u = model.stage.currentDisplay() ?? ""
-        let list = model.switcherScenes(for: u).filter { !model.sceneDormant($0) }
-        if !list.isEmpty {
-            VStack(alignment: .leading, spacing: 6) {
-                title("🎬 这块屏的场景", list.count)
-                VStack(spacing: 3) {
-                    ForEach(list) { c in
-                        let on = model.showingScene[u] == c.id
-                        Button { close(); model.switchScene(c, on: u) } label: {
-                            HStack(spacing: 7) {
-                                Text(c.emoji).font(.system(size: 13))
-                                Text(c.name).font(.system(size: 12, weight: on ? .bold : .medium)).lineLimit(1)
-                                Spacer(minLength: 0)
-                                HStack(spacing: -4) {
-                                    ForEach(Array(model.resolved(c).prefix(4)), id: \.id) { w in
-                                        Image(nsImage: appIcon(w.pid)).resizable().frame(width: 15, height: 15)
-                                    }
-                                }
-                            }
-                            .padding(.horizontal, 9).padding(.vertical, 6)
-                            .background(RoundedRectangle(cornerRadius: 8).fill(on ? Color.purple.opacity(0.28) : Color.white.opacity(0.06)))
-                            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(on ? Color.purple.opacity(0.8) : .clear, lineWidth: 1))
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .help(on ? "现在摆着的就是它" : "切到这个场景")
-                    }
-                }
+        if !pinned.isEmpty {
+            title("📌 固定窗口", pinned.count)
+            LazyVGrid(columns: [GridItem(.fixed(132), spacing: 12), GridItem(.fixed(132))], alignment: .leading, spacing: 12) {
+                ForEach(pinned) { w in MiniCard(model: model, window: w, activate: activate, peek: peek) }
             }
         }
+        appGroups(model.windows.filter { !listed.contains($0.id) })
     }
 
     /// 常用 App：按你最近的使用时间排（一周前的只算一半），不是写死的；用键盘打开侧栏时按数字直达
@@ -240,27 +140,11 @@ extension ShelfView {
         VStack(alignment: .leading, spacing: 4) {
             title("⏳ 稍后处理", ws.isEmpty ? nil : ws.count)
             if ws.isEmpty {
-                Text("等会儿要回的消息、要看的文档：右键窗口 →「稍后处理」。它先退到后台，屏幕边的把手上会亮一个点提醒你。")
+                Text("等会儿要回的消息、要看的文档：右键窗口 →「稍后处理」。可在这里或命令栏找回。")
                     .font(.system(size: 11)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
             }
             ForEach(ws) { w in WindowRow(model: model, window: w, showApp: true, activate: activate, peek: peek, drag: drag) }
         }
-    }
-
-    func pairCard(_ a: WindowInfo, _ b: WindowInfo) -> some View {
-        HStack(spacing: 8) {
-            Image(nsImage: appIcon(a.pid)).resizable().frame(width: 18, height: 18)
-            Image(systemName: "plus").font(.system(size: 9, weight: .bold)).foregroundStyle(.secondary)
-            Image(nsImage: appIcon(b.pid)).resizable().frame(width: 18, height: 18)
-            VStack(alignment: .leading, spacing: 1) {
-                Text("常一起用").font(.system(size: 10, weight: .bold)).foregroundStyle(.secondary)
-                Text(model.short(b)).font(.system(size: 12)).lineLimit(1)
-            }
-            Spacer()
-            Button("并排") { close(); model.pairUp(a, b) }.controlSize(.small)
-        }
-        .padding(9)
-        .background(RoundedRectangle(cornerRadius: 10).fill(.white.opacity(0.06)))
     }
 
     // MARK: 分组
@@ -269,20 +153,6 @@ extension ShelfView {
         HStack(spacing: 6) {
             Text(t).font(.system(size: 12, weight: .bold)).foregroundStyle(.secondary)
             if let count { Text("\(count)").font(.system(size: 10, weight: .semibold)).foregroundStyle(.tertiary) }
-        }
-    }
-
-    @ViewBuilder func grid(_ t: String, _ ws: [WindowInfo], empty: String? = nil) -> some View {
-        if !ws.isEmpty || empty != nil {
-            VStack(alignment: .leading, spacing: 8) {
-                title(t, ws.isEmpty ? nil : ws.count)
-                if ws.isEmpty, let empty {
-                    Text(empty).font(.system(size: 11)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
-                }
-                LazyVGrid(columns: [GridItem(.fixed(132), spacing: 12), GridItem(.fixed(132))], alignment: .leading, spacing: 12) {
-                    ForEach(ws) { w in MiniCard(model: model, window: w, activate: activate, peek: peek) }
-                }
-            }
         }
     }
 
@@ -351,11 +221,7 @@ extension ShelfView {
     var footer: some View {
         HStack(spacing: 8) {
             Button { model.stashFocused() } label: { Label("当前窗口稍后处理", systemImage: "hourglass") }
-                .help("当前窗口先退到后台，记在「稍后处理」里；把手上亮一个点提醒你")
-            Button {
-                close()
-                NotificationCenter.default.post(name: .init("WeftOpenArrange"), object: nil)
-            } label: { Label("排布建议", systemImage: "sparkles") }
+                .help("将窗口放入「稍后处理」，可从命令栏找回")
             Spacer()
             Button { close(); NotificationCenter.default.post(name: .init("WeftOpenSettings"), object: nil) } label: { Image(systemName: "gearshape") }
                 .help("设置")
@@ -598,6 +464,7 @@ final class ShelfController {
 
     /// 每块屏幕边缘放一条 1px 的透明感应条
     func rebuildTriggers() {
+        pending?.cancel(); pending = nil
         triggers.forEach { $0.orderOut(nil) }
         triggers.removeAll(); triggerFrames.removeAll()
         triggerGuard?.invalidate(); triggerGuard = nil
@@ -655,7 +522,10 @@ final class ShelfController {
         DispatchQueue.main.asyncAfter(deadline: .now() + model.settings.shelfDelay, execute: w)
     }
 
-    func toggle() { panel == nil ? (mouseScreen().map { show(on: $0) }) : hide() }
+    func toggle() {
+        if isVisible { hide() }
+        else if let screen = mouseScreen() { show(on: screen, byKey: true) }
+    }
 
     var isVisible: Bool { panel != nil }
     private var resignObserver: Any?
@@ -693,15 +563,17 @@ final class ShelfController {
             guard let self else { return e }
             return self.handleKey(e)
         }
-        // 快捷键打开的：在别的 App 里点了一下就收起（不跟着鼠标位置收）
-        resignObserver = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            MainActor.assumeIsolated { if self?.state.byKey == true { self?.hide() } }
-        }
-        // 鼠标离开边栏一段距离后自动收起
-        watch = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self, let p = self.panel, !self.stayOpen, !self.state.byKey, !self.dragging else { return }
-                if !p.frame.insetBy(dx: -24, dy: -24).contains(NSEvent.mouseLocation) { self.hide() }
+        // 菜单和快捷键主动打开时，鼠标通常还在抽屉外，等点到别处再收起。
+        if byKey {
+            resignObserver = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+                MainActor.assumeIsolated { self?.hide() }
+            }
+        } else {
+            watch = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, let p = self.panel, !self.stayOpen, !self.dragging else { return }
+                    if !p.frame.insetBy(dx: -24, dy: -24).contains(NSEvent.mouseLocation) { self.hide() }
+                }
             }
         }
     }
@@ -721,7 +593,7 @@ final class ShelfController {
         }
     }
 
-    /// 侧栏里的按键：数字 = 直达（没在搜时是数字槽位，在搜时是第 n 个结果）；⇧数字 = 把鼠标停着的窗口钉到这个数字
+    /// 数字选择搜索结果，空栏时直达槽位或常用 App。启用槽位后才响应 ⇧数字 钉选。
     private func handleKey(_ e: NSEvent) -> NSEvent? {
         if e.keyCode == 53 { // esc
             if !state.query.isEmpty { state.query = "" } else { hide() }
@@ -730,6 +602,7 @@ final class ShelfController {
         let mods = e.modifierFlags.intersection([.command, .control, .option])
         guard mods.isEmpty, let n = Self.digit(e.keyCode), n >= 1 else { return e }
         if e.modifierFlags.contains(.shift) {
+            guard model.settings.slotModifier != .off else { return e }
             let w = state.hovered ?? (state.query.isEmpty ? nil : FuzzyMatcher.rank(model.windows, query: state.query).first)
             if let w { model.pinSlot(n, window: w) } else { Toast.show("把鼠标停在一个窗口上，再按 ⇧\(n) 钉到 \(n) 号", seconds: 1.6) }
             return nil
@@ -746,7 +619,7 @@ final class ShelfController {
             return nil
         }
         hide()
-        if case .empty = model.slotTarget(n), model.slotSuggestions()[n] != nil { model.acceptSlotSuggestion(n) } else { model.jumpSlot(n) }
+        model.jumpSlot(n)
         return nil
     }
 
@@ -759,6 +632,7 @@ final class ShelfController {
     func hide() {
         if let o = resignObserver { NSEvent.removeMonitor(o); resignObserver = nil }
         state.byKey = false
+        state.hovered = nil
         watch?.invalidate(); watch = nil
         if let m = keyMonitor { NSEvent.removeMonitor(m); keyMonitor = nil }
         peek(nil, .zero)

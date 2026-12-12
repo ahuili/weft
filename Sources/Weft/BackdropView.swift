@@ -206,7 +206,7 @@ struct BackdropState: Equatable {
     var hint: String
     var reduceMotion: Bool
 
-    var effectsEnabled: Bool { !reduceMotion && look != .wallpaper && look != .glass }
+    var effectsEnabled: Bool { look.effectsEnabled(reduceMotion: reduceMotion) }
     var animatedLook: CurtainLook? { effectsEnabled ? look : nil }
     var staticAura: Bool { reduceMotion && look != .wallpaper && look != .glass }
 }

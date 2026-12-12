@@ -3,8 +3,7 @@ import Carbon
 import SwiftUI
 import WeftCore
 
-/// 总控 = 屏幕中间的一条命令栏：打字就搜窗口、App、场景和动作；不打字时只给「接下来可能要去」和这块屏的场景。
-/// （以前是一整屏的窗口墙，和调度中心重复，用的人少。）整理桌面 / 排布建议还是在这里盖一层打开。
+/// 命令栏按窗口、场景和动作搜索。# 查询和数字直达始终使用打开时的本屏编号。
 struct BarAction: Identifiable {
     let id: String
     let title: String
@@ -49,17 +48,38 @@ final class HubState: ObservableObject {
     var display: String { scenes.display }
     private(set) var builtQuery = ""
     var directMode: Bool { query.trimmingCharacters(in: .whitespaces).hasPrefix("#") }
-    var close: () -> Void = {}
 
     func rebuild(_ m: AppModel, refreshScenes: Bool = false) {
         if refreshScenes { scenes = scenes.refreshed(from: m.displayScenes(for: display)) }
         let q = query.trimmingCharacters(in: .whitespaces)
         var out: [BarGroup] = []
+        let later = m.stashed.filter(\.isManual)
+        let laterIDs = Set(later.map(\.windowID))
+        let pinned = m.pinnedWindows()
+        let saved = laterIDs.union(pinned.map(\.id))
+        func savedGroups(showLater: Bool = true, showPinned: Bool = true) {
+            if showLater, !later.isEmpty {
+                let items = later.map { e -> BarItem in
+                    if let w = m.window(e.windowID), w.bundleID == e.bundleID { return .window(w) }
+                    // AX 暂时看不到窗口时也保留找回入口，等待权限或系统桌面恢复。
+                    return .action(BarAction(id: "later-\(e.windowID)", title: m.appName(bundleID: e.bundleID),
+                                             detail: "窗口暂不可用 · 回车重新检查", symbol: "hourglass") {
+                        m.restoreLater(e)
+                    })
+                }
+                out.append(BarGroup(id: "later", title: "稍后处理 · 回车取回", items: items))
+            }
+            if showPinned {
+                let pins = showLater ? pinned.filter { !laterIDs.contains($0.id) } : pinned
+                if !pins.isEmpty { out.append(BarGroup(id: "pinned", title: "固定窗口", items: pins.map(BarItem.window))) }
+            }
+        }
         if let matches = scenes.directMatches(q) {
             if !matches.isEmpty {
                 out.append(BarGroup(id: "direct", title: "本屏场景 · 回车仅切本屏", items: matches.map { .scene($0, list: scenes, direct: true) }))
             }
         } else if q.isEmpty {
+            savedGroups()
             let formal = scenes.entries.filter { $0.number != nil }
             let guests = scenes.entries.filter { $0.number == nil }
             if !formal.isEmpty {
@@ -68,11 +88,16 @@ final class HubState: ObservableObject {
             if !guests.isEmpty {
                 out.append(BarGroup(id: "guests", title: "借住、未归屏和自动场景", items: guests.map { .scene($0, list: scenes, direct: false) }))
             }
-            let pred = m.predicted(5)
+            let pred = m.predicted(5).filter { !saved.contains($0.id) }
             if !pred.isEmpty { out.append(BarGroup(id: "next", title: "最近 / 常用窗口", items: pred.map { .window($0) })) }
             out.append(BarGroup(id: "actions", title: "动作", items: actions(m).map { .action($0) }))
         } else {
-            let ws = Array(FuzzyMatcher.rank(m.windows, query: q).prefix(8))
+            let showLater = ["稍后", "稍后处理", "stash", "shaohou"].contains(q.lowercased())
+            let showPinned = ["固定", "固定窗口", "pin", "pinned", "guding"].contains(q.lowercased())
+            savedGroups(showLater: showLater, showPinned: showPinned)
+            let ws = Array(FuzzyMatcher.rank(m.windows, query: q).filter { w in
+                !(showLater && laterIDs.contains(w.id)) && !(showPinned && pinned.contains { $0.id == w.id })
+            }.prefix(8))
             if !ws.isEmpty { out.append(BarGroup(id: "windows", title: "窗口", items: ws.map { .window($0) })) }
             let sc = m.orderedScenes.scenes.compactMap { c in FuzzyMatcher.score(query: q, candidates: [c.name]).map { (c, $0) } }
                 .sorted { $0.1 > $1.1 }.prefix(4)
@@ -107,18 +132,18 @@ final class HubState: ObservableObject {
         let u = display
         let post = { (name: String) in NotificationCenter.default.post(name: .init(name), object: nil) }
         var a: [BarAction] = []
-        a.append(BarAction(id: "blank", title: "空桌面", detail: "这块屏清空（现在的场景原样留着），马上挑一个窗口放进来", symbol: "macwindow.badge.plus", key: "⌘N",
+        a.append(BarAction(id: "blank", title: "空桌面", detail: "保留当前场景。放入首个窗口后，空桌面会存为新场景", symbol: "macwindow.badge.plus", key: "⌘N",
                            keywords: "new desk blank empty kong xinjian 新建 新场景 空 桌面") { m.newDesk(on: u.isEmpty ? nil : u) })
         if m.stageActive {
-            a.append(BarAction(id: "previous", title: "↩︎ 回到上个工作区", detail: "只切换这块屏，再按一次切回来", symbol: "arrow.uturn.backward", key: "⌃⌥Tab",
+            a.append(BarAction(id: "previous", title: "回到上个工作区", detail: "只切换这块屏，再按一次切回来", symbol: "arrow.uturn.backward", key: "⌃⌥Tab",
                                keywords: "back previous workspace shangge 上一个 场景 往返") { m.togglePreviousScene(on: u) })
-            a.append(BarAction(id: "rescue", title: "弹出被挡住的小窗口", detail: "把被工作区窗口压在后面的对话框、弹窗一键提到最前面", symbol: "macwindow.on.rectangle", key: "⌃⌥↑",
+            a.append(BarAction(id: "rescue", title: "弹出被挡住的小窗口", detail: "将被遮挡的对话框和弹窗提到最前面", symbol: "macwindow.on.rectangle", key: "⌃⌥↑",
                                keywords: "popup dialog covered tanchuang xiaochuang 弹窗 小窗 挡住 弹出") { post("WeftRescuePopups") })
-            a.append(BarAction(id: "temp-float", title: "当前 App 临时浮在上面 / 取消", detail: "动态开关：这会儿切场景不藏它，不需要时再按 ⌃⌥F 取消（不写死）", symbol: "pin", key: "⌃⌥F",
+            a.append(BarAction(id: "temp-float", title: "切换当前 App 临时悬浮", detail: "切场景时保留当前 App，再按 ⌃⌥F 取消", symbol: "pin", key: "⌃⌥F",
                                keywords: "float pin top linshi xuanfu 临时 悬浮 浮在上面 置顶") { m.toggleTempFloatFocused() })
             a.append(BarAction(id: "bg-cycle", title: "切换背景氛围（当前：\(m.settings.stageCurtain ? m.settings.curtainLook.title : "已关闭")）",
-                               detail: "循环切换：自动适配 → 氛围光晕 → 聚光灯 → 科技点阵 → 场景极光 → 纯净壁纸 → 毛玻璃", symbol: "sparkles.rectangle.stack",
-                               keywords: "bg backdrop curtain look beijing guangyun dianzhen 背景 幕布 光晕 点阵 聚光灯 极光") {
+                               detail: CurtainLook.allCases.map(\.title).joined(separator: " → "), symbol: "sparkles.rectangle.stack",
+                               keywords: "bg backdrop curtain look beijing guangyun dianzhen 背景 幕布 赛博 脉冲 流星 光晕 点阵 聚光灯 极光 壁纸 毛玻璃") {
                 let all = CurtainLook.allCases
                 let cur = all.firstIndex(of: m.settings.curtainLook) ?? -1
                 m.setBackdropLook(all[(cur + 1) % all.count])
@@ -129,13 +154,15 @@ final class HubState: ObservableObject {
                                keywords: "heal reset align guiwei 归位 对齐 重排 复位") { m.healStage() })
             a.append(BarAction(id: "layout", title: "换版式…", detail: "这块屏分成 1~4 格，空格子里直接挑窗口", symbol: "rectangle.split.2x1", keywords: "layout banshi 版式 分屏 格子") { post("WeftOpenLayoutPicker") })
             a.append(BarAction(id: "save", title: "把这块屏存成场景", detail: "现在的窗口和版式记下来，以后一键摆回来", symbol: "square.and.arrow.down", keywords: "save scene baocun 保存 场景") {
-                if let c = m.saveScene(from: u) { Toast.show("🎬 已存成场景「\(c.name)」· 场景工作台里可以改名", seconds: 2.2) }
+                m.saveScene(from: u)
             })
         }
-        a.append(BarAction(id: "tidy", title: "整理桌面", detail: "删空桌面、清理空窗口和重复窗口、AI 归成场景", symbol: "wand.and.rays", key: "⌘K", keywords: "tidy zhengli clean 清理", closes: false) { m.tidy() })
-        a.append(BarAction(id: "arrange", title: "排布建议", detail: "AI 按你的窗口、屏幕和习惯给几套摆法", symbol: "sparkles", key: "⌘J", keywords: "arrange paibu ai 摆放", closes: false) { m.arrange() })
-        a.append(BarAction(id: "studio", title: "场景工作台", detail: "建场景、改场景、绑定另一块屏", symbol: "square.grid.2x2", keywords: "studio scene changjing 编辑") { post("WeftOpenStudio") })
-        a.append(BarAction(id: "later", title: "当前窗口稍后处理", detail: "先退到后台，记在侧栏的「稍后处理」里", symbol: "hourglass", keywords: "later shaohou stash 停靠 待办") { m.stashFocused() })
+        a.append(BarAction(id: "draft", title: "生成场景草案", detail: "前往场景工坊，确认发送后由 AI 生成，可先试摆再保存", symbol: "sparkles", key: "⌘I", keywords: "ai 草案 生成 归类 排布 整理场景") {
+            NotificationCenter.default.post(name: .init("WeftOpenStudio"), object: "draft")
+        })
+        a.append(BarAction(id: "tidy", title: "本地窗口整理（不联网）", detail: "检查空窗口、重复窗口和闲置 App，手动选择后执行", symbol: "wand.and.rays", key: "⌘K", keywords: "tidy zhengli clean 清理", closes: false) { m.tidy() })
+        a.append(BarAction(id: "studio", title: "场景工坊", detail: "新建、编辑、排序和设置多屏联动", symbol: "square.grid.2x2", keywords: "studio scene changjing 工作台 编辑") { post("WeftOpenStudio") })
+        a.append(BarAction(id: "later", title: "当前窗口稍后处理", detail: "先退到后台，在命令栏的「稍后处理」中找回", symbol: "hourglass", keywords: "later shaohou stash 停靠 待办") { m.stashFocused() })
         a.append(BarAction(id: "stage", title: m.stageActive ? "退出舞台模式" : "进入舞台模式", detail: m.stageActive ? "所有窗口回到原来的位置" : "只留现在要用的窗口，其余退到后台",
                            symbol: "theatermasks", key: "⌘E", keywords: "stage wutai exit quit 退出 舞台") { m.toggleStage() })
         a.append(BarAction(id: "undo", title: "撤销上一步", detail: "", symbol: "arrow.uturn.backward", key: "⌘Z", keywords: "undo chexiao") { m.stageActive ? m.undoStage() : m.undo() })
@@ -159,7 +186,6 @@ struct HubView: View {
             GeometryReader { g in
                 VStack(spacing: 10) {
                     bar
-                    if model.organizing || (model.aiMessage != nil && !model.tidyVisible) { aiBanner }
                 }
                 .frame(width: min(700, g.size.width - 80))
                 .frame(maxWidth: .infinity)
@@ -189,6 +215,8 @@ struct HubView: View {
         .onChange(of: model.windows) { _, _ in state.rebuild(model, refreshScenes: true) }
         .onChange(of: model.showingScene) { _, _ in state.rebuild(model, refreshScenes: true) }
         .onChange(of: model.profile) { _, _ in state.rebuild(model, refreshScenes: true) }
+        .onChange(of: model.stashed) { _, _ in state.rebuild(model) }
+        .onChange(of: model.pinned) { _, _ in state.rebuild(model) }
         .onChange(of: model.hubOverlay) { _, overlay in searchFocused = overlay == nil }
     }
 
@@ -333,22 +361,6 @@ struct HubView: View {
         }
     }
 
-    @ViewBuilder var aiBanner: some View {
-        HStack(spacing: 12) {
-            if model.organizing {
-                ProgressView().controlSize(.small)
-                Text("AI 正在根据窗口标题和你的切换习惯归类…（\(model.modelLabel())）").foregroundStyle(.secondary)
-                Spacer()
-            } else if let msg = model.aiMessage {
-                Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
-                Text(msg).foregroundStyle(.secondary).lineLimit(2)
-                Spacer()
-                Button("知道了") { model.aiMessage = nil }
-            }
-        }
-        .padding(.horizontal, 16).padding(.vertical, 10)
-        .background(RoundedRectangle(cornerRadius: 12).fill(.ultraThinMaterial))
-    }
 }
 
 struct BarRow: View {
@@ -400,6 +412,7 @@ struct BarRow: View {
             if !model.windowDetail(w).isEmpty { p.append(String(model.windowDetail(w).prefix(40))) }
             if model.stageActive { p.append(model.stage.isOnStage(w.id) ? "在台上" : "在后台") }
             if model.isManuallyStashed(w.id) { p.append("⏳ 稍后处理") }
+            if model.isPinned(w) { p.append("📌 固定") }
             if let s = model.slotLabel(w.id) { p.append(s) }
             return p.joined(separator: " · ")
         case .app(let a): return a.running ? "开着，但没有窗口 · 新开一个" : "没在运行 · 打开"
@@ -454,7 +467,6 @@ final class HubController: NSObject, NSWindowDelegate {
         model.pinStageDisplay(screen)
         guard let target = model.stage.pinnedDisplay else { Toast.show("目标屏幕已断开，请重新打开命令栏"); return }
         state.scenes = model.displayScenes(for: target)
-        state.close = { [weak self] in self?.hide() }
         state.query = ""
         state.selected = nil
         state.rebuild(model)
@@ -494,7 +506,10 @@ final class HubController: NSObject, NSWindowDelegate {
 
     func run(_ it: BarItem) {
         switch it {
-        case .window(let w): hide(); model.focus(w)
+        case .window(let w):
+            guard let live = model.window(w.id), live.pid == w.pid, live.bundleID == w.bundleID else { return }
+            hide()
+            model.focus(live)
         case .app(let a): hide(); AppCatalog.open(a)
         case .scene(let entry, let list, let direct):
             hide()
@@ -523,7 +538,7 @@ final class HubController: NSObject, NSWindowDelegate {
             NotificationCenter.default.post(name: .init("WeftOpenCheatSheet"), object: nil)
             return nil
         case kVK_Return, kVK_ANSI_KeypadEnter:
-            // 整理页回车只允许输入框提交，不触发按钮或底层搜索结果。
+            // 浮层打开时，回车不能执行清理或触发下方搜索结果。
             if overlay { return input == nil ? nil : e }
             if state.builtQuery != state.query { state.rebuild(model) }
             if let it = state.selectedItem { run(it) }
@@ -542,10 +557,12 @@ final class HubController: NSObject, NSWindowDelegate {
         default: break
         }
         if cmd, let ch = e.charactersIgnoringModifiers?.lowercased() {
-            if overlay { return ["i", "j", "k"].contains(ch) ? nil : e }
+            if overlay { return ["i", "k"].contains(ch) ? nil : e }
             switch ch {
-            case "i": model.tidy(); model.organize(); return nil
-            case "j": model.arrange(); return nil
+            case "i":
+                hide()
+                NotificationCenter.default.post(name: .init("WeftOpenStudio"), object: "draft")
+                return nil
             case "k": model.tidy(); return nil
             case "e": hide(); model.toggleStage(); return nil
             case "n": let u = state.display; hide(); model.newDesk(on: u.isEmpty ? nil : u); return nil

@@ -15,8 +15,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     lazy var deck = StageDeck(model: model)
     lazy var scenes = SceneSwitcher(model: model)
     lazy var chooser = PlacementChooser(model: model)
-    lazy var altCard = SceneAltCard(model: model)
-    lazy var veil = ParkVeil(model: model)
     lazy var studio = SceneStudio(model: model)
     lazy var demo = DemoVeil()
     lazy var covered = CoveredHint(model: model)
@@ -59,7 +57,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // 幕布：开关、样子在设置里一改就生效
             if self.model.stageActive {
                 if self.model.settings.stageCurtain != (self.curtain.isShown || self.curtain.peeking) { self.stageChanged(true) }
-                else { self.curtain.restyle(self.model.settings.curtainLook) }
+                else {
+                    self.curtain.hint = self.model.settings.curtainHint
+                    self.curtain.restyle(self.model.settings.curtainLook)
+                }
             }
         }
         model.onStageChanged = { [weak self] on in self?.stageChanged(on) }
@@ -89,19 +90,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         model.onDragSnapFinish = { [weak self] w in self?.snap.finishDrag(window: w) ?? false }
         model.onDragSnapCancel = { [weak self] in self?.snap.hidePreview() }
-        model.onOfferPlacement = { [weak self] o in self?.altCard.hide(); self?.chooser.show(o) }
-        model.onOfferScenes = { [weak self] w, alts, u in self?.chooser.hide(keep: false); self?.altCard.show(w, alts, on: u) }
         model.onHideHub = { [weak self] in self?.hub.hide(); self?.shelf.hide() }
         deck.onExit = { [weak self] in self?.model.exitStage() }
         setup.tryHub = { [weak self] in self?.hub.show() }
         setup.tryShelf = { [weak self] in self?.shelf.toggle() }
 
         let nc = NotificationCenter.default
+        let motionChanged: @Sendable (Notification) -> Void = { [weak self] _ in
+            MainActor.assumeIsolated { self?.curtain.refreshReactive(animated: false) }
+        }
+        nc.addObserver(forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: .main, using: motionChanged)
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+                                                          object: nil, queue: .main, using: motionChanged)
         nc.addObserver(forName: .init("WeftOpenLayoutPicker"), object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.hub.hide(); self?.deck.closePicker(); self?.deck.showLayoutPicker() }
         }
-        nc.addObserver(forName: .init("WeftOpenStudio"), object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.hub.hide(); self?.studio.show() }
+        nc.addObserver(forName: .init("WeftOpenStudio"), object: nil, queue: .main) { [weak self] note in
+            let draft = note.object as? String == "draft"
+            MainActor.assumeIsolated { self?.hub.hide(); self?.studio.show(draft: draft) }
         }
         nc.addObserver(forName: .init("WeftOpenCheatSheet"), object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.openCheatSheet() }
@@ -109,9 +115,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         nc.addObserver(forName: .init("WeftOpenSettings"), object: nil, queue: .main) { [weak self] n in
             let page = (n.object as? String).flatMap(SetupPage.init(rawValue:))
             MainActor.assumeIsolated { self?.hub.hide(); self?.setup.show(wizard: false, page: page) }
-        }
-        nc.addObserver(forName: .init("WeftOpenGuide"), object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.setup.show(wizard: true) }
         }
         nc.addObserver(forName: .init("WeftOpenArrange"), object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -152,8 +155,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // 上次开着舞台关机 / 退出的：等窗口出来，每块屏摆回上次的场景
         model.restoreSession()
         DockPresence.install()
-        veil.start()
-        // 还没有任何场景：一启动就打开场景工作台，先把场景建好（引导没走完时让引导先来）
+        // 还没有任何场景：一启动就打开场景工坊，先把场景建好（引导没走完时让引导先来）
         if model.settings.setupDone && model.scenes.isEmpty {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in self?.studio.show() }
         }
@@ -167,7 +169,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !model.settings.setupDone || !Permissions.accessibility {
             setup.show(wizard: true, page: model.settings.setupDone ? .permissions : .welcome)
         } else if TriggerCenter.shared.failures.isEmpty {
-            Toast.show("Weft 已就绪 · \(model.settings.hubTrigger.display) 打开总控")
+            Toast.show("Weft 已就绪 · \(model.settings.commandHint)")
         }
         if let show = ProcessInfo.processInfo.environment["WEFT_DEBUG_SHOW"] {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
@@ -202,11 +204,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         sceneKeys.enabled = on
         sceneKeys.log = { [weak self] m in self?.model.stageLog.append(AppModel.clock.string(from: Date()) + " " + m) }
         // 键盘和触控板一样：换鼠标所在的那块屏（以前跟键盘焦点走，焦点常停在笔记本上，想换扩展屏还得再按 Tab）
-        sceneKeys.onOpen = { [weak self] in self?.scenes.peek(0, display: nil) }
         sceneKeys.onStep = { [weak self] d in self?.scenes.peek(d, display: nil) }
         sceneKeys.onTab = { [weak self] in self?.scenes.peekNextDisplay() }
         sceneKeys.onCommit = { [weak self] in self?.scenes.commitPeek() }
         sceneKeys.onCancel = { [weak self] in self?.scenes.cancelPeek() }
+        sceneKeys.acceptsTypingPulse = { [weak self] in self?.curtain.acceptsTypingPulse == true }
         sceneKeys.onKeystroke = { [weak self] in
             MainActor.assumeIsolated { self?.curtain.pulseTyping() }
         }
@@ -224,7 +226,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             jump: { [weak self] n in self?.model.jumpSlot(n) },
             pin: { [weak self] n in
                 guard let self else { return }
-                // 总控开着时钉选中的那个窗口，否则钉当前窗口
+                // 命令栏开着时钉选中的那个窗口，否则钉当前窗口
                 if self.hub.isVisible, let w = self.hub.selectedWindow { self.model.pinSlot(n, window: w) } else { self.model.pinSlot(n) }
             })
         var fails = TriggerCenter.shared.apply(
@@ -237,7 +239,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             onShelf: { [weak self] in
                 guard let self else { return }
                 self.hub.hide()
-                if self.shelf.isVisible { self.shelf.hide() } else if let s = mouseScreen() { self.shelf.show(on: s, byKey: true) }
+                self.shelf.toggle()
             },
             onScene: { [weak self] in
                 guard let self else { return }
@@ -258,15 +260,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// 舞台快捷键：没开 → 进入并弹出版式盘；开着 → 弹出版式盘；版式盘开着时再按 → 退出舞台
+    /// 先进入舞台和版式盘。版式盘收起后，默认复用舞台键打开命令栏。
     func stageKey() {
-        // 总控没有单独的键（精简键位）：舞台开着时，这个键就是总控——换版式、退出舞台都在里面
+        // 命令栏没有单独的键（精简键位）：舞台开着时，这个键就是命令栏——换版式、退出舞台都在里面
         if model.stageActive && model.settings.hubTrigger == .off && !deck.isLayoutPickerVisible {
             hub.toggle()
             return
         }
         hub.hide()
-        deck.trigger = model.settings.stageTrigger.display
+        deck.trigger = model.settings.stageTrigger == .off ? "" : model.settings.stageTrigger.display
         if !model.stageActive {
             model.enterStage()
             if model.stageActive { deck.showLayoutPicker() }
@@ -295,7 +297,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         deck.refreshPlaceholders()
         if on && model.settings.stageCurtain {
             curtain.look = model.settings.curtainLook
-            curtain.hint = "舞台模式 · 鼠标碰\(model.settings.shelfEdge == .right ? "右" : "左")边缘看后台 · 双击空白处看桌面 · \(model.settings.stageTrigger.display) \(model.settings.hubTrigger == .off ? "打开总控" : "退出")"
+            curtain.hint = model.settings.curtainHint
             curtain.show()
         } else {
             curtain.hide()
@@ -334,7 +336,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if let c = model.scenes.first(where: { $0.name == name }) ?? model.scenes.first(where: { $0.name.contains(name) }) { model.switchScene(c, on: ds[n].uuid) }
             }
         case "studio": studio.show(select: a.count > 1 ? model.scenes.first { $0.name.contains(a.dropFirst().joined(separator: " ")) }?.id : nil)
-        case "studio-hide": for w in NSApp.windows where w.title == "Weft 场景" { w.close() }
+        case "studio-hide": studio.close()
         case "hub": hub.show()
         case "quick": if a.count > 1, let n = Int(a[1]) { quick.step(n) }
         case "quick-end": quick.debugClose()
@@ -486,7 +488,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
         case "hubquery":
-            // hubquery <文字>：打开总控并填好搜索词（查搜索结果用）
+            // hubquery <文字>：打开命令栏并填好搜索词（查搜索结果用）
             hub.show(); hub.state.query = a.dropFirst().joined(separator: " "); hub.state.rebuild(model)
             if a.count > 1, a.last == "!run", let it = hub.state.selectedItem { hub.run(it) }
         case "appsearch":
@@ -518,11 +520,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                             previousScene: model.showingScene[u], soloScene: "debug", askScreen: a.count > 1))
             }
         case "dockalts":
-            model.lastAltOffer = .distantPast
             let w = model.system.focusedWindow()
             let out = "focused=\(w?.appName ?? "-") onStage=\(w.map { model.stage.isOnStage($0.id) } ?? false) scenes=\(w.map { model.scenesContaining($0).map { "\($0.name)\(model.sceneShowing($0) != nil ? "*" : "")" } } ?? [])"
             if a.count > 1 { try? out.write(toFile: a[1], atomically: true, encoding: .utf8) }
-            model.offerAltsAfterDock()
         case "flow": quick.debugFlow()
         case "newdesk": model.newDesk(on: nil)
         case "scenekey": scenes.toggleOrNext()
@@ -561,14 +561,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if a.count > 2, let x = Double(a[1]), let y = Double(a[2]) { CGWarpMouseCursorPosition(CGPoint(x: x, y: y)) }
         case "shelfkey":
             hub.hide()
-            if shelf.isVisible { shelf.hide() } else if let s = mouseScreen() { shelf.show(on: s, byKey: true) }
+            shelf.toggle()
         case "shelf-on":
             // shelf-on <屏幕序号>：在指定屏幕上打开侧栏
             if a.count > 1, let n = Int(a[1]), ds.indices.contains(n),
                let s = NSScreen.screens.first(where: { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == ds[n].id }) {
                 shelf.hide(); shelf.stayOpen = a.count > 2; shelf.show(on: s)
             }
-        case "organize": hub.show(); model.tidy(); model.organize()
+        case "organize": studio.show(); model.organize(from: .studio)
         case "tryscene":
             if a.count > 1, let n = Int(a[1]), let p = model.proposal, p.indices.contains(n) { hub.hide(); model.tryProposal(p[n]) }
         case "homes":
@@ -800,91 +800,74 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
-        func add(_ title: String, _ sel: Selector?) -> NSMenuItem {
-            let i = NSMenuItem(title: title, action: sel, keyEquivalent: "")
-            i.target = self
-            menu.addItem(i)
-            return i
+        @discardableResult
+        func add(_ title: String, _ sel: Selector?, to parent: NSMenu? = nil) -> NSMenuItem {
+            let item = NSMenuItem(title: title, action: sel, keyEquivalent: "")
+            item.target = self
+            (parent ?? menu).addItem(item)
+            return item
         }
         let s = model.settings
-        if !Permissions.accessibility || !Permissions.screenCapture {
-            _ = add("⚠️ 权限未完成，点这里设置…", #selector(openPermissions))
-            menu.addItem(.separator())
-        }
-        _ = add("🔎 命令栏（\(s.hubTrigger == .off ? s.stageTrigger.display : s.hubTrigger.display)）", #selector(openHub))
-        _ = add("🎬 场景切换（⌃← / ⌃→）…", #selector(openScenes))
-        if model.stageActive { _ = add("↩︎ 回到上个工作区（⌃⌥Tab）", #selector(previousScene)) }
-        _ = add("🧩 场景工作台（管理固定场景）…", #selector(openStudio))
+        let commandKey = s.commandTrigger == .off ? "" : s.hubTrigger == .off
+            ? "（舞台中 \(s.commandTrigger.display)）" : "（\(s.commandTrigger.display)）"
+        let sceneKey = s.sceneTrigger != .off ? "（\(s.sceneTrigger.display)）"
+            : s.sceneSwipe && model.stageActive ? "（⌃← / ⌃→）" : ""
+        add("命令栏\(commandKey)", #selector(openHub))
+        add("场景切换\(sceneKey)…", #selector(openScenes))
+        if model.stageActive { add("回到上个工作区（⌃⌥Tab）", #selector(previousScene)) }
         menu.addItem(.separator())
-        // 随手排版子菜单（⌃⌥ 家族）
-        let snapSub = NSMenu()
-        func subItem(_ title: String, _ sel: Selector) {
-            let it = NSMenuItem(title: title, action: sel, keyEquivalent: "")
-            it.target = self
-            snapSub.addItem(it)
-        }
-        subItem("◧ 左半屏（连按切比例 · ⌃⌥←）", #selector(snapLeft))
-        subItem("◨ 右半屏（连按切比例 · ⌃⌥→）", #selector(snapRight))
-        subItem("⬜ 铺满 / 居中专注（⌃⌥↩）", #selector(snapMax))
-        subItem("🖥 移到下一块屏（⌃⌥S）", #selector(snapNextDisplay))
-        let snapParent = add("📐 随手排版（⌃⌥ 方向键 / 拖到屏幕边）", nil)
-        snapParent.submenu = snapSub
-        // 背景氛围子菜单：随时切换风格（含按场景自动适配），即切即看
-        let bgSub = NSMenu()
+        add(model.stageActive ? "退出舞台模式" : "进入舞台模式", #selector(toggleStage)).state = model.stageActive ? .on : .off
+        let bg = NSMenu()
         for look in CurtainLook.allCases {
-            let it = NSMenuItem(title: "\(look.emoji) \(look.title)", action: #selector(pickBackdrop(_:)), keyEquivalent: "")
-            it.representedObject = look.rawValue
-            it.target = self
-            it.state = (s.stageCurtain && s.curtainLook == look) ? .on : .off
-            bgSub.addItem(it)
+            let item = add("\(look.emoji) \(look.title)", #selector(pickBackdrop(_:)), to: bg)
+            item.representedObject = look.rawValue
+            item.state = s.stageCurtain && s.curtainLook == look ? .on : .off
         }
-        bgSub.addItem(.separator())
-        let offIt = NSMenuItem(title: "关闭背景幕布", action: #selector(disableBackdrop), keyEquivalent: "")
-        offIt.target = self
-        offIt.state = !s.stageCurtain ? .on : .off
-        bgSub.addItem(offIt)
-        let bgLabel = s.stageCurtain ? "\(s.curtainLook.emoji) 背景氛围：\(s.curtainLook.title)" : "🖼 背景氛围：已关闭"
-        let bgParent = add(bgLabel, nil)
-        bgParent.submenu = bgSub
+        bg.addItem(.separator())
+        add("关闭背景幕布", #selector(disableBackdrop), to: bg).state = s.stageCurtain ? .off : .on
+        add("背景氛围 · \(s.stageCurtain ? s.curtainLook.title : "已关闭")", nil).submenu = bg
+        add("场景工坊…", #selector(openStudio))
+
+        let tools = NSMenu()
+        add("窗口工具", nil).submenu = tools
+        add("左半屏（⌃⌥←）", #selector(snapLeft), to: tools)
+        add("右半屏（⌃⌥→）", #selector(snapRight), to: tools)
+        add("铺满 / 居中专注（⌃⌥↩）", #selector(snapMax), to: tools)
+        add("居中（⌃⌥↓）", #selector(snapCenter), to: tools)
+        add("移到下一块屏（⌃⌥S）", #selector(snapNextDisplay), to: tools)
         if model.stageActive {
-            _ = add("🪟 弹出被挡住的小窗口（⌃⌥↑）", #selector(rescuePopups))
-            _ = add("📌 当前 App 临时浮在上面 / 取消（⌃⌥F）", #selector(toggleTempFloat))
+            tools.addItem(.separator())
+            add("弹出被挡住的小窗口（⌃⌥↑）", #selector(rescuePopups), to: tools)
+            add("切换当前 App 临时悬浮（⌃⌥F）", #selector(toggleTempFloat), to: tools)
             if !model.tempFloatingApps.isEmpty {
-                let sub = NSMenu()
+                let floats = NSMenu()
                 for b in model.tempFloatingApps {
-                    let it = NSMenuItem(title: "取消悬浮：\(model.appName(bundleID: b))", action: #selector(unfloatTempApp(_:)), keyEquivalent: "")
-                    it.representedObject = b
-                    it.target = self
-                    sub.addItem(it)
+                    add("取消悬浮 · \(model.appName(bundleID: b))", #selector(unfloatTempApp(_:)), to: floats).representedObject = b
                 }
-                sub.addItem(.separator())
-                let all = NSMenuItem(title: "全部取消临时悬浮", action: #selector(clearTempFloats), keyEquivalent: "")
-                all.target = self
-                sub.addItem(all)
-                let parent = add("正在临时悬浮（\(model.tempFloatingApps.count)）", nil)
-                parent.submenu = sub
+                floats.addItem(.separator())
+                add("全部取消临时悬浮", #selector(clearTempFloats), to: floats)
+                add("正在临时悬浮（\(model.tempFloatingApps.count)）", nil, to: tools).submenu = floats
             }
         }
+        tools.addItem(.separator())
+        if s.shelfEnabled { add(shelf.isVisible ? "关闭窗口抽屉" : "打开窗口抽屉", #selector(openShelf), to: tools) }
+        add("本地窗口整理（不联网）…", #selector(openTidy), to: tools)
+        add("插拔屏时自动恢复布局", #selector(toggleAutoRestore), to: tools).state = model.engine.autoRestore ? .on : .off
+        tools.addItem(.separator())
+        add("快捷键速查…", #selector(openCheatSheet), to: tools)
+        add("重新运行引导…", #selector(openGuide), to: tools)
+        add("打开数据目录", #selector(openDataDir), to: tools)
         menu.addItem(.separator())
-        let st = add(model.stageActive ? "退出工作区模式（\(s.stageTrigger.display)）" : "进入工作区模式（\(s.stageTrigger.display)）", #selector(toggleStage))
-        st.state = model.stageActive ? .on : .off
-        _ = add("整理窗口 / AI 归类…", #selector(openTidy))
-        if s.shelfEdge != .off || s.shelfHandle { _ = add("打开后台侧栏", #selector(openShelf)) }
-        menu.addItem(.separator())
-        let a = add("插拔屏时自动恢复布局", #selector(toggleAutoRestore))
-        a.state = model.engine.autoRestore ? .on : .off
-        _ = add("AI 模型：\(model.aiConfig.isConfigured ? "\(model.aiConfig.providerName) · \(model.modelLabel())" : "未配置")…", #selector(openAI))
-        _ = add("快捷键速查…", #selector(openCheatSheet))
-        _ = add("设置…", #selector(openSettings))
-        _ = add("重新运行引导…", #selector(openGuide))
-        menu.addItem(.separator())
-        _ = add("打开数据目录", #selector(openDataDir))
-        _ = add("退出 Weft", #selector(quit))
+        if !Permissions.accessibility || !Permissions.screenCapture {
+            add("设置 · 检查权限…", #selector(openPermissions))
+        } else {
+            add("设置…", #selector(openSettings))
+        }
+        add("退出 Weft", #selector(quit))
     }
 
     @objc func openHub() { DispatchQueue.main.async { self.hub.show() } }
     @objc func openShelf() { DispatchQueue.main.async { self.shelf.toggle() } }
-    @objc func openArrange() { DispatchQueue.main.async { self.hub.show(arrange: true) } }
     @objc func openTidy() { DispatchQueue.main.async { self.hub.show(); self.model.tidy() } }
     @objc func toggleStage() { model.toggleStage() }
     @objc func openStudio() { studio.show() }
@@ -898,7 +881,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func toggleAutoRestore() { model.engine.autoRestore.toggle() }
     @objc func openCheatSheet() { DispatchQueue.main.async { self.hub.hide(); self.cheat.show() } }
     @objc func openSettings() { setup.show(wizard: false) }
-    @objc func openAI() { setup.show(wizard: false, page: .ai) }
     @objc func openPermissions() { setup.show(wizard: false, page: .permissions) }
     @objc func openGuide() { setup.show(wizard: true) }
     @objc func openDataDir() { NSWorkspace.shared.open(Store.shared.dir) }
@@ -906,6 +888,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func toggleTempFloat() { model.toggleTempFloatFocused() }
     @objc func snapLeft() { snap.snapFocused(.left) }
     @objc func snapRight() { snap.snapFocused(.right) }
+    @objc func snapCenter() { snap.snapFocused(.center) }
     @objc func snapMax() { snap.snapFocused(.toggleMaximize) }
     @objc func snapNextDisplay() { snap.throwFocusedToNextDisplay() }
     @objc func pickBackdrop(_ sender: NSMenuItem) {

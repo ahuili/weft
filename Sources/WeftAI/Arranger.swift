@@ -174,8 +174,8 @@ public final class Arranger {
                 let d = Int(index)
                 var spec = StageSpec(layout, mirrored: (s["main_on_right"] as? Bool) ?? false)
                 if let r = (s["ratio"] as? Double) ?? (s["ratio"] as? Int).map(Double.init) {
-                    let lo = layout == .triple ? 0.3 : 0.3, hi = layout == .triple ? 0.6 : 0.75
-                    if layout != .focus && layout != .full { spec.ratio = min(hi, max(lo, r)) }
+                    let hi = layout == .triple ? 0.6 : 0.75
+                    if layout != .focus && layout != .full { spec.ratio = min(hi, max(0.3, r)) }
                 }
                 var ids: [UInt32] = []
                 for value in s["window_ids"] as? [Any] ?? [] {

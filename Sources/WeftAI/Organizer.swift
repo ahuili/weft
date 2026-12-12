@@ -1,8 +1,7 @@
 import Foundation
 import WeftCore
 
-/// AI 整理桌面：把窗口分成几个「场景」——每个场景是一次要摆上屏幕的一小组窗口（每块屏最多 4 个，带版式）。
-/// 以前的「分组」只是把窗口归类，分完屏幕上什么都不变；现在每个场景都能一键摆出来。
+/// 场景工坊的 AI 草案。每块屏独立排布，跨屏草案确认保存后按联动分组。
 public struct ContextProposal: Equatable {
     public var name: String
     public var emoji: String
@@ -202,7 +201,7 @@ public final class Organizer {
                           floatingReason: (obj["floating_reason"] as? String) ?? "")
     }
 
-    /// 校验：去掉不存在的窗口 / 屏幕；每个场景每块屏最多放满版式；没有窗口的场景丢掉；最多 8 个
+    /// 整套校验屏幕与窗口，丢弃不完整或重名的草案，最多保留 8 个。
     public static func parse(_ arr: [[String: Any]], valid: Set<UInt32>, displayCount: Int) -> [ContextProposal] {
         var seenNames = Set<String>()
         return arr.compactMap { s -> ContextProposal? in

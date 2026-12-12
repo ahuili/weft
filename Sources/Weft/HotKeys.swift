@@ -9,10 +9,6 @@ final class HotKeys {
     private var nextID: UInt32 = 1
     private var installed = false
 
-    enum Mod {
-        static let cmd = UInt32(cmdKey), opt = UInt32(optionKey), ctrl = UInt32(controlKey), shift = UInt32(shiftKey)
-    }
-
     /// keyCode 用 kVK_* 常量
     @discardableResult
     func register(keyCode: Int, modifiers: UInt32, _ handler: @escaping () -> Void) -> Bool {

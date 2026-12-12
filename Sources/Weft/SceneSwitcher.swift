@@ -5,9 +5,8 @@ import WeftCore
 
 // MARK: - 场景切换器
 //
-// 按快捷键（默认双击右 ⌥），鼠标所在的屏上浮出一排场景卡片：卡片就是场景摆好后的样子（真实窗口截图拼出来）。
-// 两指左右滑 / ← → / 滚轮 选，回车或点一下就摆到这块屏上；再按一次快捷键 = 下一个（像 ⌘Tab）。
-// 每块屏各自换场景、自由组合；Tab 换目标屏。E 改名，U 用这块屏现在的样子更新这个场景，N 存成新场景，⌫ 删除。
+// 普通切换器可从菜单或自定快捷键打开。Tab 换屏，E 到场景工坊编辑，U 更新，N 存场景，D 新建空桌面。
+// 舞台手势只浏览就绪场景，松开 ⌃ 或抬手提交。
 
 enum SceneItem: Identifiable, Equatable {
     case scene(WorkContext)
@@ -33,8 +32,6 @@ final class SceneSwitcherState: ObservableObject {
     @Published var index = 0
     /// 摆到哪块屏
     @Published var display = ""
-    @Published var renaming = false
-    @Published var draft = ""
     @Published var confirmDelete = false
     /// 像切系统桌面那样（⌃← → / 四指滑）调出来的：不抢键盘，松开 ⌃ / 抬手就摆
     @Published var hud = false
@@ -54,7 +51,7 @@ final class SceneSwitcherState: ObservableObject {
 final class SceneSwitcher {
     let model: AppModel
     let state = SceneSwitcherState()
-    /// 打开场景工作台（编辑 / 新建）
+    /// 打开场景工坊（编辑 / 新建）
     var openStudio: (String?, Bool) -> Void = { _, _ in }
     private var panel: KeyPanel?
     private var panelGeneration = 0
@@ -111,7 +108,6 @@ final class SceneSwitcher {
         guard let target = u ?? mouseDisplay() ?? prof.main?.uuid, prof.display(uuid: target) != nil else { return }
         model.assignHomes()
         state.display = target
-        state.renaming = false
         state.confirmDelete = false
         state.hud = false
         rebuild(reset: true)
@@ -132,7 +128,7 @@ final class SceneSwitcher {
         }
     }
 
-    /// 这次浮出来以后挪过没有（⌃ 第一下只浮出来；没挪就松开 ⌃ = 卡片留着，接着用键盘选）
+    /// 手势首步即移动。仅 ctl peek 0 调试预览会停在当前项。
     private var peekMoved = false
 
     /// ⌃← → / 四指滑：卡片浮出来，选中项往 step 方向走一格（step 0 = 只浮出来，停在这块屏现在的场景上）；已经开着就接着走
@@ -151,7 +147,6 @@ final class SceneSwitcher {
         defer { model.stageLog.append(AppModel.clock.string(from: Date()) + " 场景卡片浮出 \(Int(Date().timeIntervalSince(t0) * 1000))ms\(needSync ? "（首次刷新）" : "")") }
         guard let target = u ?? mouseDisplay() ?? model.profile.main?.uuid, model.profile.display(uuid: target) != nil else { return }
         state.display = target
-        state.renaming = false
         state.confirmDelete = false
         state.hud = true
         rebuild(reset: true)
@@ -198,7 +193,7 @@ final class SceneSwitcher {
     }
 
     /// 松开 ⌃ / 抬手：摆出选中的场景，重复选中当前场景不触发往返。
-    /// ⌃ 只是按了一下、没挪：卡片留着，变成普通的场景切换器（方向键 / Tab / 回车 / Esc，点别处也会关）
+    /// ctl peek 0 没有移动时，保留卡片并转为普通切换器。
     func commitPeek() {
         guard isVisible, state.hud else { return }
         if !peekMoved {
@@ -233,7 +228,6 @@ final class SceneSwitcher {
             },
             switchDisplay: { [weak self] in self?.nextDisplay() },
             move: { [weak self] in self?.moveSelected() },
-            merge: { [weak self] in self?.merge() },
             edit: { [weak self] in
                 guard let self else { return }
                 self.hide()
@@ -353,7 +347,7 @@ final class SceneSwitcher {
     }
 
     func move(_ d: Int) {
-        guard !state.items.isEmpty, !state.renaming else { return }
+        guard !state.items.isEmpty else { return }
         state.confirmDelete = false
         state.confirmDirectID = nil
         withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
@@ -417,33 +411,11 @@ final class SceneSwitcher {
         }
     }
 
-    private func merge() {
-        hide()
-        let a = NSAlert()
-        a.messageText = "把每块屏的系统桌面合并成 1 个？"
-        a.informativeText = "有 \(model.scenesElsewhere) 个场景里的窗口在别的系统桌面上，Weft 够不着，所以摆不出来。\n合并后，那些桌面上的窗口会被系统挪到当前桌面（不会关掉任何窗口），以后用 Weft 场景代替系统桌面来回切换。"
-        a.addButton(withTitle: "合并")
-        a.addButton(withTitle: "取消")
-        NSApp.activate(ignoringOtherApps: true)
-        if a.runModal() == .alertFirstButtonReturn { model.mergeDesktops() }
-    }
-
     private func handleKey(_ e: NSEvent) -> NSEvent? {
         guard !state.hud, e.window == panel else { return e }
         let marked = (panel?.firstResponder as? NSTextInputClient)?.hasMarkedText() == true
         if marked { return e }
         let code = Int(e.keyCode)
-        if state.renaming {
-            switch code {
-            case kVK_Escape: state.renaming = false; return nil
-            case kVK_Return:
-                if let id = state.selected?.objectID { model.renameScene(id, state.draft) }
-                state.renaming = false
-                rebuild()
-                return nil
-            default: return e   // 交给输入框
-            }
-        }
         switch code {
         case kVK_Escape: hide(); return nil
         case kVK_LeftArrow, kVK_UpArrow: move(-1); return nil
@@ -478,8 +450,6 @@ final class SceneSwitcher {
             let u = state.display
             hide()
             model.newDesk(on: u)
-        case "c":
-            model.saveComboFromScreens(); rebuild()
         case "m":
             moveSelected()
         default: break
@@ -497,7 +467,6 @@ struct SceneSwitcherView: View {
     var select: (String) -> Void
     var switchDisplay: () -> Void
     var move: () -> Void
-    var merge: () -> Void
     var edit: () -> Void
     var toggleDormant: () -> Void = {}
 
@@ -556,11 +525,8 @@ struct SceneSwitcherView: View {
             }
             Spacer()
             if model.scenesElsewhere > 0 {
-                Button { merge() } label: {
-                    Label("\(model.scenesElsewhere) 个窗口在别的系统桌面上，摆不出来 · 合并桌面…", systemImage: "rectangle.on.rectangle.slash")
-                        .font(.system(size: 11, weight: .medium))
-                }
-                .buttonStyle(.plain).foregroundStyle(.orange)
+                Label("\(model.scenesElsewhere) 个窗口在其他系统桌面，请先在调度中心移回", systemImage: "rectangle.on.rectangle.slash")
+                    .font(.system(size: 11, weight: .medium)).foregroundStyle(.orange)
             }
         }
     }
@@ -582,7 +548,7 @@ struct SceneSwitcherView: View {
                 case .combo(let c):
                     Text("组合 · \(c.parts.count) 块屏一起摆，回到各自上次的屏").font(.system(size: 11)).foregroundStyle(.secondary)
                 case .add:
-                    Text("在场景工作台里拖窗口进格子，建一个新场景").font(.system(size: 11)).foregroundStyle(.secondary)
+                    Text("在场景工坊里拖窗口进格子，建一个新场景").font(.system(size: 11)).foregroundStyle(.secondary)
                 }
             }
             if state.confirmDelete { Text("再按一次 ⌫ 删除").font(.system(size: 11, weight: .bold)).foregroundStyle(.red) }
@@ -616,7 +582,7 @@ struct SceneSwitcherView: View {
                 }
             }
             Button { edit() } label: { Label("编辑场景", systemImage: "square.and.pencil").font(.system(size: 11, weight: .medium)) }
-                .buttonStyle(.bordered).controlSize(.small).help("打开场景工作台（E）")
+                .buttonStyle(.bordered).controlSize(.small).help("打开场景工坊（E）")
         }
     }
 }
@@ -660,12 +626,7 @@ struct SceneCardView: View {
                         .padding(.horizontal, 5).frame(height: 18)
                         .background(Capsule().fill(selected ? Color.purple : Color.white.opacity(0.15)))
                 }
-                if selected && state.renaming {
-                    TextField("名字（开头可以放个 emoji）", text: $state.draft)
-                        .textFieldStyle(.roundedBorder).font(.system(size: 13))
-                } else {
-                    Text(title).font(.system(size: 13, weight: selected ? .bold : .medium)).lineLimit(1)
-                }
+                Text(title).font(.system(size: 13, weight: selected ? .bold : .medium)).lineLimit(1)
             }
         }
     }
@@ -711,7 +672,7 @@ struct SceneCardView: View {
                 RoundedRectangle(cornerRadius: 14).strokeBorder(Color.white.opacity(0.25), style: StrokeStyle(lineWidth: 1.5, dash: [6, 4]))
                 VStack(spacing: 6) {
                     Image(systemName: "plus").font(.system(size: 26, weight: .light))
-                    Text("新建场景\n（打开场景工作台）").font(.system(size: 11)).multilineTextAlignment(.center)
+                    Text("新建场景\n（打开场景工坊）").font(.system(size: 11)).multilineTextAlignment(.center)
                 }.foregroundStyle(.secondary)
             }
         }

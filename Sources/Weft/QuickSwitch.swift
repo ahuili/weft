@@ -19,6 +19,9 @@ enum FlowItem: Identifiable {
         }
     }
     var isScene: Bool { if case .scene = self { return true }; return false }
+    var isCurrent: Bool {
+        switch self { case .window(_, let c), .scene(_, let c): return c }
+    }
 }
 
 @MainActor
@@ -37,13 +40,14 @@ struct FlowView: View {
         let d = model.profile.display(uuid: state.display)
         let aspect = d.map { $0.visible.width / max($0.visible.height, 1) } ?? 1.6
         let piles = state.items.filter { !$0.isScene }.count, scenes = state.items.count - piles
+        let currentIsScene = state.items.first.map { $0.isScene && $0.isCurrent } == true
         let onScene = state.items.indices.contains(state.index) && state.items[state.index].isScene
         GeometryReader { g in
             let ch = g.size.height - 150, cw = min(ch * aspect, g.size.width * 0.5)
             VStack(spacing: 10) {
                 HStack(spacing: 8) {
                     if piles > 1 { tab("这一摞", piles - 1, on: !onScene) }
-                    if scenes > 0 { tab("场景 · 最近用过的在前", piles > 0 ? scenes : scenes - 1, on: onScene) }
+                    if scenes > 0 { tab("场景 · 最近用过的在前", currentIsScene ? scenes - 1 : scenes, on: onScene) }
                 }
                 ZStack {
                     ForEach(Array(state.items.enumerated()), id: \.element.id) { i, it in
@@ -179,7 +183,11 @@ final class QuickSwitchController {
 
     /// 每次 ⌥Tab（或 ⌥⇧Tab）都会调用
     func step(_ d: Int, hold: NSEvent.ModifierFlags = .option) {
-        if !isVisible { self.hold = hold.isEmpty ? .option : hold; if !openFlow() { open() }; return }
+        if !isVisible {
+            self.hold = hold.isEmpty ? .option : hold
+            if !openFlow(direction: d) { open(direction: d) }
+            return
+        }
         if flowMode {
             let n = flow.items.count
             if n > 0 { flow.index = ((flow.index + d) % n + n) % n }
@@ -220,14 +228,14 @@ final class QuickSwitchController {
         return out
     }
 
-    private func openFlow() -> Bool {
+    private func openFlow(direction: Int = 1) -> Bool {
         guard model.stageActive else { return false }
         model.refresh(captureThumbs: false)
         let items = flowItems()
-        guard items.count > 1 || (items.count == 1 && !isCurrent(items[0])) else { return false }
+        guard items.count > 1 || (items.count == 1 && !items[0].isCurrent) else { return false }
         flowMode = true
         flow.items = items
-        flow.index = isCurrent(items[0]) ? 1 : 0
+        flow.index = QuickSwitchSelection.first(count: items.count, hasCurrent: items[0].isCurrent, direction: direction)
         var ids = items.compactMap { it -> UInt32? in if case .window(let w, _) = it { return w.id }; return nil }
         ids += model.sceneWindowIDs.filter { model.thumbs[$0] == nil }
         model.refreshThumbnails(ids, maxWidth: 700)
@@ -255,10 +263,6 @@ final class QuickSwitchController {
     }
     func debugClose() { if isVisible { close() } }
 
-    private func isCurrent(_ it: FlowItem) -> Bool {
-        switch it { case .window(_, let c): return c; case .scene(_, let c): return c }
-    }
-
     private func installMonitors() {
         // 松开 ⌥ 即切换；esc 取消
         monitors.append(NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { [weak self] e in
@@ -284,19 +288,19 @@ final class QuickSwitchController {
         }
     }
 
-    private func open() {
+    private func open(direction: Int) {
         model.refresh(captureThumbs: false)
         all = model.mruOrder()
         guard all.count > 0 else { Toast.show("没有可切换的窗口"); return }
-        model.refreshThumbnails(all.prefix(12).map(\.id), maxWidth: 400)
-        layout(all.count > 1 ? 1 : 0)
+        let hasCurrent = model.system.focusedWindowID() == all.first?.id
+        layout(QuickSwitchSelection.first(count: all.count, hasCurrent: hasCurrent, direction: direction))
         let p = KeyPanel.make(level: .popUpMenu)
         p.contentView = NSHostingView(rootView: QuickSwitchView(model: model, state: state))
         panel = p
         resize()
         p.makeKeyAndOrderFront(nil)
         installMonitors()
-        // 快速点按 ⌥Tab 时 ⌥ 可能已经松开：直接切到上一个窗口
+        // 快速点按时修饰键可能已经松开，直接提交按方向选中的窗口。
         if !NSEvent.modifierFlags.contains(hold) { commit() }
     }
 
@@ -304,7 +308,11 @@ final class QuickSwitchController {
         // 选中项始终在可视窗口内
         if global < offset { offset = global }
         if global >= offset + visible { offset = global - visible + 1 }
-        state.items = Array(all[offset..<min(all.count, offset + visible)])
+        let items = Array(all[offset..<min(all.count, offset + visible)])
+        let previous = panel == nil ? [] : Set(state.items.map(\.id))
+        let fresh = items.map(\.id).filter { !previous.contains($0) }
+        if !fresh.isEmpty { model.refreshThumbnails(fresh, maxWidth: 400) }
+        state.items = items
         state.index = global - offset
         resize()
     }

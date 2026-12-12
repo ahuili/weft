@@ -2,17 +2,16 @@ import AppKit
 import SwiftUI
 import WeftCore
 
-// MARK: - 场景工作台
+// MARK: - 场景工坊
 //
-// 建场景、改场景的地方：左边是你的场景，中间是选中场景的样子（版式 + 每一格放谁），右边是所有窗口。
-// 从右边把窗口拖进中间的格子就行；点一格也能从列表里挑。场景正摆在某块屏上时，这里改了屏幕立刻跟着变。
-// 没有任何场景时，Weft 一启动就打开这里。
+// 场景按屏幕和固定顺序展示。AI 只在用户提交要求后生成草案，试摆与新建独立确认。
 
 @MainActor
 final class StudioState: ObservableObject {
     @Published var selected: String?
     @Published var search = ""
     @Published var organizeRequest = ""
+    @Published var focusDraft = false
     @Published var previewDisplay: String?
     /// 正在给第几格挑窗口（工作台里盖一层挑选面板）
     @Published var pickSlot: Int?
@@ -28,7 +27,10 @@ final class SceneStudio {
 
     init(model: AppModel) { self.model = model }
 
-    func show(select id: String? = nil, new: Bool = false) {
+    func close() { window?.close() }
+
+    func show(select id: String? = nil, new: Bool = false, draft: Bool = false) {
+        if draft { state.pickSlot = nil }
         model.refresh(captureThumbs: false)
         if new, let created = model.createScene() { state.selected = created }
         else if let id { state.selected = id }
@@ -44,7 +46,7 @@ final class SceneStudio {
             let w = NSWindow(contentRect: .zero, styleMask: [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView],
                              backing: .buffered, defer: false)
             w.titlebarAppearsTransparent = true
-            w.title = "Weft 场景"
+            w.title = "Weft 场景工坊"
             w.isReleasedWhenClosed = false
             let h = NSHostingView(rootView: StudioView(model: model, state: state))
             w.contentView = h
@@ -71,6 +73,7 @@ final class SceneStudio {
         thaw()
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
+        state.focusDraft = draft
     }
 
     // MARK: 不在前台时冻住
@@ -307,7 +310,7 @@ struct StudioView: View {
                         Text("🪶 随手窗口（不进场景、切场景不藏）").font(.system(size: 11, weight: .bold)).foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 10).padding(.horizontal, 4)
                         if model.settings.floatingApps.isEmpty {
-                            Text("还没有。右边窗口卡片上右键「设成随手」，或者新窗口弹出「放进哪一块」时点「🪶 以后随手」").font(.system(size: 10)).foregroundStyle(.tertiary)
+                            Text("右键点窗口，手动设为随手窗口。原场景计划会保留，取消随手后可重新切回。").font(.system(size: 10)).foregroundStyle(.tertiary)
                                 .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 10)
                         }
                         ForEach(model.settings.floatingApps, id: \.self) { b in
@@ -346,35 +349,50 @@ struct StudioView: View {
             VStack(spacing: 6) {
                 Button { if let id = model.createScene(on: state.previewDisplay) { state.selected = id } } label: { Label("新场景", systemImage: "plus").frame(maxWidth: .infinity) }
                     .controlSize(.large)
-                let autoCount = model.contexts.filter { $0.autoSolo == true }.count
-                if autoCount > 0 {
-                    Button {
-                        let n = model.clearAllAutoSolos()
-                        Toast.show("🧹 已将 \(n) 个旧版自动临时场景收入回收站", seconds: 2)
-                    } label: {
-                        Label("清理 \(autoCount) 个自动临时场景", systemImage: "sparkles.rectangle.stack").font(.system(size: 11)).frame(maxWidth: .infinity)
+                let cleanup = model.autoSoloCleanup
+                if !cleanup.ids.isEmpty || cleanup.skipped > 0 {
+                    Button { model.clearAllAutoSolos() } label: {
+                        Label("清理 \(cleanup.ids.count) 个旧临时场景", systemImage: "sparkles.rectangle.stack")
+                            .font(.system(size: 11)).frame(maxWidth: .infinity)
                     }
-                    .controlSize(.small)
+                    .controlSize(.small).disabled(cleanup.ids.isEmpty)
+                    if cleanup.skipped > 0 {
+                        Text("已保护 \(cleanup.skipped) 个显示中、唤醒中或组合引用的场景")
+                            .font(.system(size: 10)).foregroundStyle(.secondary)
+                    }
                 }
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(model.organizing ? "AI 正在看你的窗口…" : "AI 帮我建一批").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
-                        .padding(.leading, 2).padding(.top, 4)
-                    AIAskBox(model: model, request: $state.organizeRequest, source: .studio, placeholder: "想怎么分？可以不写")
-                        .help("比如：Claude 有时单独、有时配微信；浏览器几个窗口分开放。AI 会照你的意思来，再看窗口大小和屏幕放不放得下")
+                    HStack {
+                        Text(model.organizing ? "正在生成场景草案…" : "生成场景草案").font(.system(size: 11, weight: .semibold))
+                        Spacer()
+                        Button("AI 排布建议") {
+                            NotificationCenter.default.post(name: .init("WeftOpenArrange"), object: nil)
+                        }.buttonStyle(.link).font(.system(size: 11))
+                        .help("按需向所选模型请求排布建议，可先试摆")
+                    }.padding(.top, 4)
+                    AIAskBox(model: model, request: $state.organizeRequest, focusRequested: $state.focusDraft)
+                        .help("回车或点箭头发送窗口信息和分组要求。生成草案后可试摆，确认新建才会保存。")
                 }
                 if let p = model.proposal, !p.isEmpty {
                     if let sm = model.deskSummary { Text(sm).font(.system(size: 10)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
-                    ForEach(p, id: \.name) { prop in
-                        HStack(spacing: 4) {
-                            Text("\(prop.emoji) \(prop.name)").font(.system(size: 11, weight: .medium)).lineLimit(1)
-                            if prop.scenes.count > 1 { Text("🔗").font(.system(size: 9)).help("跨两块屏：拆成两个场景，绑在一起切") }
-                            Spacer(minLength: 0)
-                            Button { model.tryProposal(prop) } label: { Image(systemName: "eye") }.buttonStyle(.plain).help("先摆出来看看")
-                            Button { model.dropProposal(prop.name) } label: { Image(systemName: "xmark") }.buttonStyle(.plain).foregroundStyle(.secondary).help("这个不要")
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(p, id: \.name) { prop in
+                                HStack(spacing: 4) {
+                                    Text("\(prop.emoji) \(prop.name)").font(.system(size: 11, weight: .medium)).lineLimit(1)
+                                    if prop.scenes.count > 1 { Text("🔗").font(.system(size: 9)).help("保存为多屏联动场景") }
+                                    Spacer(minLength: 0)
+                                    Button { model.tryProposal(prop) } label: { Image(systemName: "eye") }.buttonStyle(.plain).help("试摆草案")
+                                    Button { model.dropProposal(prop.name) } label: { Image(systemName: "xmark") }.buttonStyle(.plain).foregroundStyle(.secondary).help("移除这份草案")
+                                }
+                                .help(prop.reason)
+                            }
+                            FloatingSuggestion(model: model)
                         }
-                        .help(prop.reason)
                     }
-                    FloatingSuggestion(model: model)
+                    .frame(maxHeight: 166)
+                    .scrollBounceBehavior(.basedOnSize)
+                    Button("放弃草案") { model.discardProposal() }.buttonStyle(.link).controlSize(.small)
                     Button { if let id = model.acceptProposal() { state.selected = id } } label: {
                         Text("新建 \(p.flatMap(\.scenes).count) 个场景").frame(maxWidth: .infinity)
                     }.buttonStyle(.borderedProminent)
@@ -469,11 +487,11 @@ struct StudioView: View {
             VStack(spacing: 14) {
                 Text("🎬").font(.system(size: 48))
                 Text("先建几个场景").font(.system(size: 20, weight: .bold))
-                Text("场景 = 一块屏上要一起看的几个窗口。比如「回消息」：微信 + 企业微信；「写代码」：编辑器 + 终端 + 网页。\n建好以后按 \(model.settings.sceneTrigger.display) 左右滑着切，每块屏各自换。")
+                Text("把同屏一起使用的窗口存成场景，例如「写代码」可放编辑器、终端和网页。\n建好后，\(model.settings.sceneHint)。")
                     .font(.system(size: 12)).foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 420)
                 HStack {
                     Button("新建一个") { state.selected = model.createScene(on: state.previewDisplay) }.controlSize(.large)
-                    Button("让 AI 帮我建一批") { model.organize(request: state.organizeRequest, from: .studio) }.controlSize(.large).buttonStyle(.borderedProminent)
+                    Button("生成场景草案") { model.organize(request: state.organizeRequest, from: .studio) }.controlSize(.large).buttonStyle(.borderedProminent)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -859,3 +877,73 @@ private struct BindRow: View {
     }
 }
 
+// MARK: - AI 输入框
+
+/// 命令栏可转到这里输入要求。点击发送或按回车才会请求草案。
+private struct AIAskBox: View {
+    @ObservedObject var model: AppModel
+    @Binding var request: String
+    @Binding var focusRequested: Bool
+    private let placeholder = "输入分组要求（可选），回车发送给 AI"
+    private let fontSize: CGFloat = 11
+    @FocusState private var focused: Bool
+
+    static let tint = LinearGradient(colors: [Color(red: 0.62, green: 0.36, blue: 0.98), Color(red: 0.93, green: 0.38, blue: 0.72)],
+                                     startPoint: .topLeading, endPoint: .bottomTrailing)
+
+    var body: some View {
+        HStack(alignment: .bottom, spacing: 8) {
+            Image(systemName: "sparkles")
+                .font(.system(size: fontSize + 2, weight: .semibold))
+                .foregroundStyle(Self.tint)
+                .padding(.bottom, 1)
+            TextField("", text: $request, prompt: Text(placeholder).foregroundColor(.secondary.opacity(0.8)), axis: .vertical)
+                .textFieldStyle(.plain)
+                .font(.system(size: fontSize))
+                .lineLimit(1...5)
+                .focused($focused)
+                .disabled(model.organizing)
+                .onSubmit { if !model.organizing { model.organize(request: request, from: .studio) } }
+            Button { model.organize(request: request, from: .studio) } label: {
+                ZStack {
+                    Circle().fill(Self.tint).opacity(model.organizing ? 0.5 : 1)
+                    if model.organizing {
+                        ProgressView().controlSize(.mini).tint(.white)
+                    } else {
+                        Image(systemName: "arrow.up").font(.system(size: 11, weight: .heavy)).foregroundStyle(.white)
+                    }
+                }
+                .frame(width: 22, height: 22)
+                .shadow(color: .purple.opacity(0.35), radius: 3, y: 1)
+            }
+            .buttonStyle(.plain).disabled(model.organizing)
+            .help(model.organizing ? "AI 正在看你的窗口…" : "生成场景草案，预览后再保存（回车也行）")
+        }
+        .padding(.leading, 10).padding(.trailing, 6).padding(.vertical, 7)
+        .background(RoundedRectangle(cornerRadius: 13, style: .continuous).fill(Color.primary.opacity(focused ? 0.07 : 0.045)))
+        .overlay(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .strokeBorder(focused ? AnyShapeStyle(Self.tint) : AnyShapeStyle(Color.primary.opacity(0.1)), lineWidth: focused ? 1.5 : 1)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture { focused = true }
+        .onChange(of: focusRequested, initial: true) { _, requested in
+            guard requested else { return }
+            focused = true
+            focusRequested = false
+        }
+        .animation(.easeOut(duration: 0.15), value: focused)
+    }
+}
+
+/// 仅供参考，场景保存不改永久随手名单。
+private struct FloatingSuggestion: View {
+    @ObservedObject var model: AppModel
+    var body: some View {
+        if !model.proposedFloating.isEmpty {
+            let names = model.proposedFloating.map { model.appName(bundleID: $0) }.joined(separator: "、")
+            Text("随手窗口建议 · \(names)（仅供参考，新建场景不会改动随手设置）")
+                .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}

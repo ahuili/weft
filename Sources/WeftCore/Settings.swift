@@ -115,7 +115,7 @@ public enum CurtainLook: String, Codable, CaseIterable {
 
     public var note: String {
         switch self {
-        case .auto: return "代码/终端自动切赛博脉冲（敲字发光）、浏览器/文档切星空流星雨、聊天切流光呼吸、其余切极光剧场；也可在工作台给单场景单独指定"
+        case .auto: return "代码/终端自动切赛博脉冲（敲字发光）、浏览器/文档切星空流星雨、聊天切流光呼吸、其余切极光剧场；也可在场景工坊为单个场景指定背景"
         case .cyber: return "专为编程打造：跟随敲字节奏实时增亮窗口霓虹边框与屏幕边缘流光，手速越快越炽热并迸发细碎电火花（绝不记录按键内容）"
         case .meteor: return "深邃星空 + 轻盈半透明流星斜掠屏幕（100% 穿透不挡点击），切场景或连续打字时触发流星雨爆发"
         case .aura: return "自动提取当前窗口 App 主题色，流动呼吸光晕 + 屏幕四周流光边带，打字时同步脉动"
@@ -125,6 +125,11 @@ public enum CurtainLook: String, Codable, CaseIterable {
         case .wallpaper: return "透出你的原版壁纸，关闭所有前景灯效，最清爽克制"
         case .glass: return "全屏磨砂毛玻璃盖住桌面图标，关闭所有前景灯效，极致安静"
         }
+    }
+
+    /// 在解析单屏实际风格后使用，静态背景和节能模式都无需接收敲字脉冲。
+    package func effectsEnabled(reduceMotion: Bool) -> Bool {
+        !reduceMotion && self != .glass && self != .wallpaper
     }
 
     /// 供「按场景自动适配」根据场景名称/成员 App 智能挑选最搭的实际渲染风格
@@ -160,6 +165,10 @@ public enum HideStrategy: String, Codable, CaseIterable {
     case raiseOnly
     case offscreenPark
 
+    /// 设置仍能原样读写旧值，日用路径用原生隐藏接替自动角落停靠。
+    package static let available: [Self] = [.hybridFocus, .raiseOnly]
+    package var effective: Self { self == .offscreenPark ? .hybridFocus : self }
+
     public var title: String {
         switch self {
         case .hybridFocus: return "原生隐藏（推荐）"
@@ -177,7 +186,6 @@ public enum HideStrategy: String, Codable, CaseIterable {
     }
 }
 
-/// 用户偏好。存 settings.json；新增字段都有默认值，旧文件可直接读。
 /// 数字槽位用哪个修饰键：修饰键+数字 = 跳到那个窗口，修饰键+⇧+数字 = 把当前窗口钉到那里
 public enum SlotModifier: String, Codable, CaseIterable {
     case option, control, controlOption, off
@@ -217,10 +225,38 @@ extension KeyedDecodingContainer {
     }
 }
 
+/// 用户偏好存入 settings.json，新字段有默认值，可读取旧文件。
 public struct WeftSettings: Codable, Equatable {
     public var setupDone = false
-    /// 总控（命令栏）。默认不单独占键：舞台开着时，舞台的键就是它；想要单独的键可以在设置里给一个
+    /// 命令栏。默认不单独占键：舞台开着时，舞台的键就是它；想要单独的键可以在设置里给一个
     public var hubTrigger: Trigger = .off
+    package var commandTrigger: Trigger { hubTrigger == .off ? stageTrigger : hubTrigger }
+    package var shelfEnabled: Bool { shelfEdge != .off || shelfTrigger != .off }
+
+    package var sceneHint: String {
+        if sceneTrigger != .off { return "\(sceneTrigger.display) 打开场景切换器" }
+        return sceneSwipe ? "在舞台中用 ⌃← / ⌃→ 或四指横滑切换" : "从菜单栏打开场景切换器"
+    }
+
+    package var commandHint: String {
+        if hubTrigger != .off { return "\(hubTrigger.display) 打开命令栏" }
+        if stageTrigger != .off { return "\(stageTrigger.display) 进入舞台，收起版式盘后再按打开命令栏" }
+        return "从菜单栏打开命令栏"
+    }
+
+    package var stageCommandHint: String {
+        commandTrigger == .off ? commandHint : "\(commandTrigger.display) 打开命令栏"
+    }
+
+    package var curtainHint: String {
+        var parts = ["舞台模式"]
+        if shelfEdge != .off { parts.append("鼠标碰\(shelfEdge == .right ? "右" : "左")边缘打开窗口抽屉") }
+        else if shelfTrigger != .off { parts.append("\(shelfTrigger.display) 打开窗口抽屉") }
+        parts.append("双击空白处看桌面")
+        parts.append(stageCommandHint)
+        return parts.joined(separator: " · ")
+    }
+
     /// 快速切换（按住修饰键连按）
     public var quickSwitch: Trigger = .combo(.optionTab)
     /// 舞台模式开关
@@ -307,7 +343,7 @@ public struct WeftSettings: Codable, Equatable {
     public static func load(_ store: Store = .shared) -> WeftSettings { store.load(WeftSettings.self, "settings.json") ?? WeftSettings() }
     public func save(_ store: Store = .shared) { store.save(self, "settings.json") }
 
-    /// 精简键位：只留舞台、快速切换、⌃←/→ 三样要记的，侧栏的键留给爱用键盘的人；总控并进舞台的键，场景切换器和数字槽位不占键
+    /// 精简键位：只留舞台、快速切换、⌃←/→ 三样要记的，侧栏的键留给爱用键盘的人；命令栏并进舞台的键，场景切换器和数字槽位不占键
     public mutating func simplifyKeys() {
         let d = WeftSettings()
         sceneTrigger = d.sceneTrigger
@@ -318,7 +354,7 @@ public struct WeftSettings: Codable, Equatable {
 
     /// 同一个触发方式不能给两个功能用
     public func conflicts() -> [String] {
-        let all: [(String, Trigger)] = [("总控", hubTrigger), ("快速切换", quickSwitch), ("舞台模式", stageTrigger), ("侧栏", shelfTrigger), ("场景切换", sceneTrigger)]
+        let all: [(String, Trigger)] = [("命令栏", hubTrigger), ("快速切换", quickSwitch), ("舞台模式", stageTrigger), ("窗口抽屉", shelfTrigger), ("场景切换", sceneTrigger)]
         var out: [String] = []
         for i in all.indices { for j in all.indices where j > i && all[i].1 != .off && all[i].1 == all[j].1 {
             out.append("「\(all[i].0)」和「\(all[j].0)」都用了 \(all[i].1.display)")

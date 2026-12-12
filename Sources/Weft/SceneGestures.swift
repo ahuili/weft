@@ -5,18 +5,13 @@ import Foundation
 
 // MARK: - 像切系统桌面一样切场景
 //
-// Weft 接管以后实际上只有一个系统桌面，所以把切桌面的两个老习惯拿来切场景：
-// - ⌃← / ⌃→：第一下只浮出卡片（停在这块屏现在的场景上），按住 ⌃ 再按方向键才挪；松开 ⌃ 摆出来。
-//   没挪就松开 ⌃：卡片留着，变成普通的场景切换器（方向键 / Tab / 回车）
-// - 四指左右滑：卡片跟着手指走，抬手摆出来
-// 只在舞台模式下接管；没开舞台时原样交给系统。
+// 在舞台中启用手势后，⌃← / ⌃→ 第一下就选相邻场景，连按继续移动，松开 ⌃ 提交。
+// 四指横滑按方向选场景，抬手提交。
 
 /// ⌃← / ⌃→。要抢在系统「切换桌面」快捷键之前拿到按键，只能用事件截取（需要辅助功能权限，Weft 本来就有）
 final class SceneKeys {
     /// 现在要不要接管（舞台开着且用户启用切换手势）
     var enabled: () -> Bool = { false }
-    /// 第一下：只浮出来
-    var onOpen: () -> Void = {}
     /// 刚按下 ⌃
     var onPress: () -> Void = {}
     var onStep: (Int) -> Void = { _ in }
@@ -25,6 +20,7 @@ final class SceneKeys {
     var onCommit: () -> Void = {}
     var onCancel: () -> Void = {}
     /// 敲字节奏脉冲（绝不读取任何按键内容或字符，仅在非安全输入时按节流通知灯效引擎）
+    var acceptsTypingPulse: () -> Bool = { false }
     var onKeystroke: (() -> Void)?
     var log: (String) -> Void = { _ in }
 
@@ -121,7 +117,7 @@ final class SceneKeys {
             return false
         }
         guard type == .keyDown else { return false }
-        if let pulse = onKeystroke, !IsSecureEventInputEnabled() {
+        if let pulse = onKeystroke, acceptsTypingPulse(), !IsSecureEventInputEnabled() {
             let now = CFAbsoluteTimeGetCurrent()
             if now - lastPulseAt >= 0.055 {
                 lastPulseAt = now

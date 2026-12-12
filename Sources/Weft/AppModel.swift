@@ -21,8 +21,6 @@ final class AppModel: ObservableObject {
     @Published var slotRevision = 0
     /// 用槽位跳过去之前在用的窗口：再按一次同一个号码就跳回来
     private var slotFrom: UInt32?
-    /// 按了一次空号码（看到推荐），3 秒内再按一次就钉上
-    private var emptySlotPress: (Int, Date)?
     let thumbnails = ThumbnailService()
 
     @Published var windows: [WindowInfo] = [] { didSet { sceneAssignCache = nil } }
@@ -89,21 +87,14 @@ final class AppModel: ObservableObject {
     private var clickMonitor: Any?
     private var unhideObserver: NSObjectProtocol?
     private(set) var stageGeneration = 0
-    /// 切到一个不在任何场景里的窗口：它单独开了新场景，界面问你要不要放进刚才那个场景的某一块
-    var onOfferPlacement: (PlacementOffer) -> Void = { _ in }
-    /// 点到的窗口还在别的几个场景里：给一排「也在」
-    var onOfferScenes: (WindowInfo, [WorkContext], String) -> Void = { _, _, _ in }
-    /// 上次给「也在」的时间（同一下点击不给两次）
-    var lastAltOffer = Date.distantPast
     @Published var pinned: [WorkContext.Member] = []
     @Published var stashed: [StashEntry] = []
     @Published var proposal: [ContextProposal]?
     @Published var organizing = false
-    enum OrganizerSource { case tidy, studio, control }
+    enum OrganizerSource { case studio, control }
     private var organizerSource: OrganizerSource?
     private let organizerRequest = AIRequest()
     private let arrangerRequest = AIRequest()
-    private let tidyRequest = AIRequest()
     private let digestRequest = AIRequest()
     private var proposalSnapshot: AIWindowSnapshot?
     private var arrangementSnapshot: AIWindowSnapshot?
@@ -119,8 +110,6 @@ final class AppModel: ObservableObject {
             // 不让插拔屏之前的请求在屏幕恢复原序后重新生效。
             if organizing || proposal != nil { discardProposal(); aiMessage = "屏幕已变化，请重新整理" }
             if arranging || arrangeOptions != nil { cancelArrangement(); arrangeMessage = "屏幕已变化，请重新生成" }
-            cancelTidyAdvice()
-            tidyItems.removeAll { $0.kind == .ai }
         }
     }
     /// 同一个 App 有多个窗口时的区分说明
@@ -141,8 +130,6 @@ final class AppModel: ObservableObject {
             switch oldValue {
             case .tidy:
                 cancelTidyCheck()
-                cancelTidyAdvice()
-                cancelOrganizer(from: .tidy)
             case .arrange: cancelArrangement()
             case nil: break
             }
@@ -236,7 +223,7 @@ final class AppModel: ObservableObject {
         engine.log = { msg in
             NSLog("[Weft] %@", msg)
             if msg.contains("自动恢复") || msg.contains("降级") {
-                DispatchQueue.main.async { Toast.show("🖥 " + msg + " · 打开总控后 ⌘Z 可撤销") }
+                DispatchQueue.main.async { Toast.show("🖥 " + msg + " · 打开命令栏后按 ⌘Z 可撤销") }
             }
         }
         stage.log = { [weak self] msg in
@@ -330,7 +317,7 @@ final class AppModel: ObservableObject {
     private func applyStageSettings() {
         stage.gap = CGFloat(settings.stageGap)
         stage.autoPromote = settings.stageAutoPromote
-        stage.hideStrategy = settings.hideStrategy
+        stage.hideStrategy = settings.hideStrategy.effective
         stage.freeFloatUnassigned = settings.freeFloatUnassigned
         stage.autoSnapBack = settings.autoSnapBack
         stage.floatingApps = Set(settings.floatingApps)
@@ -439,7 +426,6 @@ final class AppModel: ObservableObject {
     }
 
     func resolved(_ c: WorkContext) -> [WindowInfo] { ContextResolver.resolve(c.members, in: windows) }
-    func context(of w: WindowInfo) -> WorkContext? { contexts.first { resolved($0).contains { $0.id == w.id } } }
     func isPinned(_ w: WindowInfo) -> Bool { ContextResolver.pinnedIDs(pinned, in: windows).contains(w.id) }
     func pinnedWindows() -> [WindowInfo] {
         ContextResolver.pinnedIDs(pinned, in: windows).compactMap { $0.flatMap(window) }
@@ -457,16 +443,17 @@ final class AppModel: ObservableObject {
 
     // MARK: 动作
 
-    /// 去某个窗口。v1 自由浮动模式下直接唤醒并聚焦（不抢走当前工作区）；旧版强接管模式下请它上台。
+    /// 先按场景归属激活，未归类的窗口再按偏好选择独享或浮动。
     func focus(_ w: WindowInfo) {
+        if let entry = stash.entry(w.id), entry.isManual { restoreLater(entry, expectedPID: w.pid); return }
         // 场景切换要先记录隐藏实例；不能在 handleActivation 判断场景之前抢先解隐藏。
-        if stageActive, !stage.companions.contains(w.id), !settings.freeFloatUnassigned,
+        if stageActive, !stage.companions.contains(w.id),
            !stage.isOnStage(w.id), handleActivation(w) { return }
         guard stage.unhideWindow(w) else { return }
         if stageActive {
             // 附属窗口（台上 App 弹出来的看图 / 预览）：就是浮着的，点它 = 切过去
             if stage.companions.contains(w.id) { system.focus(w.id); return }
-            if settings.freeFloatUnassigned {
+            if settings.freeFloatUnassigned || isFloating(w.bundleID) {
                 // 如果它已经在台上（含叠放里），切到它；否则直接浮上来聚焦，不破坏当前工作区
                 if stage.stackLocate(w.id) != nil { stage.raiseInStack(w.id); stageChanged(); return }
                 if stage.isOnStage(w.id) { system.focus(w.id); return }
@@ -526,6 +513,7 @@ final class AppModel: ObservableObject {
 
     /// ⌥n：跳到 n 号窗口；它已经在最前面时，跳回刚才那个
     func jumpSlot(_ n: Int) {
+        guard settings.slotModifier != .off else { return }
         guard Permissions.accessibility else { Toast.show("需要先授予辅助功能权限"); return }
         // 快速路径：钉住的窗口还在、句柄有缓存 → 不枚举全部窗口，直接过去（约 5ms，完整枚举要 100ms+）
         if let b = slots.bindings[n] {
@@ -573,24 +561,14 @@ final class AppModel: ObservableObject {
                 Toast.show("\(slotKey)\(n) 绑定的「\(name)」找不到了")
             }
         case .empty:
-            if let w = slotSuggestions()[n] {
-                if let (m, t) = emptySlotPress, m == n, Date().timeIntervalSince(t) < 3 {
-                    emptySlotPress = nil
-                    pinSlot(n, window: w)
-                    focus(w)
-                } else {
-                    emptySlotPress = (n, Date())
-                    Toast.show("\(slotKey)\(n) 还空着 · 推荐「\(short(w))」（你最常用的之一）· 再按一次 \(slotKey)\(n) 钉上并打开", seconds: 3)
-                }
-            } else {
-                Toast.show("\(slotKey)\(n) 还是空的 · 按 \(slotKey)⇧\(n) 把当前窗口钉上来", seconds: 2.2)
-            }
+            Toast.show("\(slotKey)\(n) 还是空的 · 按 \(slotKey)⇧\(n) 把当前窗口钉上来", seconds: 2.2)
         }
         slotRevision += 1
     }
 
     /// ⌥⇧n：把窗口（默认是当前窗口）钉到 n 号
     func pinSlot(_ n: Int, window: WindowInfo? = nil) {
+        guard settings.slotModifier != .off else { return }
         guard let w = window ?? system.focusedWindow() ?? currentWindow else { Toast.show("没有可以钉住的窗口"); return }
         let old = slots.assign(n, displayable(w))
         let name = DemoMode.windowLabel(w.appName, title: w.title, limit: 20)
@@ -598,10 +576,17 @@ final class AppModel: ObservableObject {
         slotRevision += 1
     }
 
-    func clearSlot(_ n: Int) { slots.clear(n); slotRevision += 1 }
+    func clearSlot(_ n: Int) {
+        guard settings.slotModifier != .off else { return }
+        slots.clear(n)
+        slotRevision += 1
+    }
 
     /// 槽位条用：n 号现在对应什么
-    func slotTarget(_ n: Int) -> SlotTarget { slots.resolve(n, windows: windows) }
+    func slotTarget(_ n: Int) -> SlotTarget {
+        guard settings.slotModifier != .off else { return .empty }
+        return slots.resolve(n, windows: windows, updateBinding: false)
+    }
 
     /// 放到指定位置：舞台模式下是槽位（0 主位 / 1 副位），否则是左右半屏
     func place(_ w: WindowInfo, slot: Int, on display: String? = nil) {
@@ -617,10 +602,16 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func toggleStash(_ w: WindowInfo) {
-        if stageActive && stage.isOnStage(w.id) { stage.dismiss(w.id); stageChanged() }
-        if isManuallyStashed(w.id) { stash.unstash(w.id) } else { stash.stash(displayable(w), original: stash.entry(w.id)?.originalFrame) }
+    func restoreLater(_ entry: StashEntry, expectedPID: Int32? = nil) {
+        if !stage.restoreLater(entry, expectedPID: expectedPID) {
+            Toast.show("暂时无法取回窗口，请检查辅助功能权限和所在的系统桌面")
+        }
         stashed = stash.entries
+    }
+
+    func toggleStash(_ w: WindowInfo) {
+        if let entry = stash.entry(w.id), entry.isManual { restoreLater(entry, expectedPID: w.pid) }
+        else { putAside(w) }
     }
 
     func stashFocused() {
@@ -628,20 +619,31 @@ final class AppModel: ObservableObject {
         if window(id) == nil { refresh(captureThumbs: false) }
         guard let w = window(id) else { return }
         refreshThumbnails([id])
-        if stageActive && stage.isOnStage(id) { stage.dismiss(id); stageChanged() }
-        stash.stash(w)
-        stashed = stash.entries
-        Toast.show("⏳ 稍后处理：\(w.shownTitle) · 在侧栏里等你", seconds: 1.8)
+        putAside(w)
+    }
+
+    private func putAside(_ w: WindowInfo) {
+        guard stage.putAside(w) else {
+            Toast.show("无法将这个窗口放入稍后处理")
+            return
+        }
+        if stageActive {
+            if system.focusedWindowID() == w.id { lastStageFocus = w.id }
+            stageChanged()
+            refocusStage()
+        } else { stashed = stash.entries }
+        Toast.show("⏳ \(DemoMode.windowLabel(w.appName, title: w.title)) · 在命令栏「稍后处理」中找回", seconds: 1.8)
     }
 
     func togglePin(_ w: WindowInfo) {
         guard let live = window(w.id), live.pid == w.pid, live.bundleID == w.bundleID else { return }
+        let previous = pinned
         if let i = ContextResolver.pinnedIDs(pinned, in: windows).firstIndex(of: w.id) {
             pinned.remove(at: i)
         } else {
             pinned.append(ContextResolver.member(live))
         }
-        saveContexts()
+        if !saveContexts(order: sceneOrder) { pinned = previous }
     }
 
     func snap(_ w: WindowInfo, _ region: Region, on display: String? = nil) {
@@ -749,7 +751,7 @@ final class AppModel: ObservableObject {
         if SystemWindowSettings.stageManagerOn {
             Toast.show("⚠️ 系统的「台前调度」开着，会和 Weft 舞台抢窗口 · 建议在控制中心里关掉台前调度", seconds: 5)
         } else {
-            Toast.show("🎭 舞台模式 · 切到哪个窗口它就上台 · 再按 \(settings.stageTrigger.display) 退出", seconds: 3.5)
+            Toast.show("🎭 已进入舞台 · \(settings.stageCommandHint) · 命令栏中按 ⌘E 退出", seconds: 3.5)
         }
     }
 
@@ -842,16 +844,15 @@ final class AppModel: ObservableObject {
                 MainActor.assumeIsolated {
                     guard self?.stageGeneration == generation else { return }
                     self?.lastClick = (p, Date())
-                    // 仅在旧版强接管模式下点 Dock 才弹「也在这些场景里」；v1 显式工作区模式零弹窗打扰
-                    if self?.settings.freeFloatUnassigned == false, self?.clickedDock() == true {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-                            if self?.stageGeneration == generation { self?.offerAltsAfterDock() }
-                        }
-                    }
                 }
             }
         }
-        stage.isSceneMember = { [weak self] w in self?.bestScene(containing: w) != nil }
+        stage.isSceneMember = { [weak self] w in
+            guard let self else { return false }
+            // 新开的场景成员不能因窗口列表滞后一拍，被同应用的台上窗口认作附属弹窗。
+            if self.window(w.id) == nil { self.refresh(captureThumbs: false) }
+            return self.bestScene(containing: w) != nil
+        }
         stageChanged()
         onStageChanged(true)
     }
@@ -1103,8 +1104,8 @@ final class AppModel: ObservableObject {
 
     private func checkStageFocus() {
         guard stageActive, let id = system.focusedWindow()?.id else { return }
-        // 键盘焦点停在后台（屏幕外）的窗口上 = 一定不对（你打的字进了看不见的窗口）：即使是同一个窗口，也每秒重新判断一次
-        let stuck = id == lastStageFocus && stash.isStashed(id) && !stage.isOnStage(id) && Date().timeIntervalSince(lastStuckCheck) > 1
+        // 旧舞台停靠遗留的焦点需要复查。手动「稍后处理」的原焦点不能触发自动取回。
+        let stuck = id == lastStageFocus && stash.entry(id)?.byStage == true && !stage.isOnStage(id) && Date().timeIntervalSince(lastStuckCheck) > 1
         guard id != lastStageFocus || stuck else { return }
         if stuck { lastStuckCheck = Date() }
         lastStageFocus = id
@@ -1264,51 +1265,6 @@ final class AppModel: ObservableObject {
 
     func dismissFromStage(_ id: UInt32) { stage.dismiss(id); stageChanged(); refocusStage(); syncScenes() }
 
-    // MARK: 事情
-
-    func enter(_ c: WorkContext, focusMode: Bool = false) {
-        if c.plan?.count == 1 { switchScene(c, on: nil); return }
-        if c.plan != nil, applyPlan(c) { return }
-        let members = resolved(c)
-        guard !members.isEmpty else { Toast.show("「\(c.name)」的窗口都已关闭"); return }
-        if stageActive || focusMode {
-            // 舞台：把这件事最近用过的 1~3 个窗口请上台，其余退到后台
-            let order = habits.mru
-            let ranked = members.sorted { (order.firstIndex(of: $0.id) ?? 999) < (order.firstIndex(of: $1.id) ?? 999) }
-            let u = stage.currentDisplay() ?? profile.main?.uuid ?? ""
-            let wide = (profile.display(uuid: u)?.visible.width ?? 0) >= 1800
-            let n = min(ranked.count, wide ? 3 : 2)
-            let spec = n == 1 ? StageSpec(.focus) : n == 2 ? StageSpec(.split, ratio: 0.6) : StageSpec(.mainStack)
-            stage.apply(scene: [(u, spec, ranked.prefix(n).map(\.id))])
-            if !stageActive { beginStage() } else { stageChanged() }
-            Toast.show("\(c.emoji) 舞台：「\(c.name)」· 其余 \(members.count - n) 个在后台")
-            return
-        }
-        engine.undo.push("进入：\(c.name)", windows: windows)
-        for w in members where stash.isStashed(w.id) { stash.unstash(w.id, focus: false) }
-        stashed = stash.entries
-        if let saved = c.layouts[profile.fingerprint] {
-            let layout = Layout(fingerprint: profile.fingerprint, profile: profile, windows: saved, savedAt: Date(), manual: true)
-            Executor.apply(LayoutPlanner.plan(layout: layout, windows: members, profile: profile), using: system)
-        }
-        for w in members.reversed() { system.setMinimized(w.id, false); system.focus(w.id) }
-        Toast.show("\(c.emoji) 进入「\(c.name)」· \(members.count) 个窗口")
-    }
-
-    func rememberLayout(_ c: WorkContext) {
-        guard let i = contexts.firstIndex(where: { $0.id == c.id }) else { return }
-        let members = resolved(c)
-        contexts[i].layouts[profile.fingerprint] = LayoutPlanner.capture(windows: members, profile: profile, manual: true).windows
-        contexts[i].members = members.map(ContextResolver.member)
-        saveContexts()
-        Toast.show("📐 已记住「\(c.name)」在当前屏幕组合下的摆放")
-    }
-
-    func delete(_ c: WorkContext) {
-        trashScenes([c.id])
-        saveContexts()
-    }
-
     /// 展示顺序、组合及往返记录在原子写成功后才发布。读坏的库不参与迁移和写入。
     @discardableResult
     func saveContexts(order: [String]? = nil) -> Bool {
@@ -1365,8 +1321,6 @@ final class AppModel: ObservableObject {
     private func invalidateAI() {
         discardProposal()
         cancelArrangement()
-        cancelTidyAdvice()
-        tidyItems.removeAll { $0.kind == .ai }
         digestRequest.cancel()
         digesting = false
     }
@@ -1407,7 +1361,7 @@ final class AppModel: ObservableObject {
     }
 
     /// 仅发送本次入口里的要求。重新生成先撤销旧提案，失败时也不能保存上一轮。
-    func organize(request: String = "", from source: OrganizerSource = .tidy) {
+    func organize(request: String = "", from source: OrganizerSource) {
         discardProposal()
         guard requireAI() else { return }
         refresh(captureThumbs: false)
@@ -1483,33 +1437,6 @@ final class AppModel: ObservableObject {
         let linked = additions.combos.isEmpty ? "" : "，\(additions.combos.count) 组新绑定"
         Toast.show("✨ 新建了 \(additions.contexts.count) 个场景" + linked, seconds: 3)
         return additions.contexts.first?.id
-    }
-
-    /// 按场景的版式摆上舞台
-    func applyPlan(_ c: WorkContext) -> Bool {
-        guard let plan = c.plan, !plan.isEmpty else { return false }
-        refresh(captureThumbs: false)
-        var scene: [(display: String, spec: StageSpec, windows: [UInt32])] = []
-        var used = Set<UInt32>()
-        for pl in plan {
-            let d = pl.displayUUID.flatMap { profile.display(uuid: $0) }
-                ?? (profile.displays.indices.contains(pl.displayIndex) ? profile.displays[pl.displayIndex] : profile.main)
-            guard let d, !scene.contains(where: { $0.display == d.uuid }) else { continue }
-            var ids: [UInt32] = []
-            for m in pl.members {
-                if let w = ContextResolver.resolve([m], in: windows.filter { !used.contains($0.id) && $0.axAvailable }).first {
-                    ids.append(w.id); used.insert(w.id)
-                }
-            }
-            guard !ids.isEmpty else { continue }
-            scene.append((d.uuid, StageGeometry.effective(pl.spec, filled: ids.count), ids))
-        }
-        guard !scene.isEmpty else { return false }
-        stage.apply(scene: scene)
-        if !stageActive { beginStage() } else { stageChanged() }
-        if let sig = currentCombo()?.signature, contexts.contains(where: { $0.id == c.id }) { sceneBySig[sig] = c.id }
-        Toast.show("\(c.emoji) \(c.name)")
-        return true
     }
 
     /// 去掉 AI 建议里的一个场景
@@ -1627,37 +1554,6 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// 侧栏「此刻」：这个时间你通常在用的摆法 / 常这样摆但还没存成场景
-    enum Moment {
-        case scene(WorkContext, MemoryStore.Pattern)
-        case routine(MemoryStore.Pattern)
-        case save(MemoryStore.Pattern)
-    }
-
-    func moment() -> Moment? {
-        guard memory.enabled else { return nil }
-        let current = currentCombo()?.signature
-        if let r = memory.routine(), r.signature != current {
-            if let id = r.sceneID, let c = contexts.first(where: { $0.id == id }) { return .scene(c, r) }
-            return .routine(r)
-        }
-        let saved = Set(contexts.compactMap { c in c.plan.map { plan in
-            plan.flatMap { $0.members.map { "\($0.bundleID)|\(MemoryStore.normalize($0.title))" } }.sorted().joined(separator: "&")
-        } })
-        if let p = memory.patterns(minCount: 3).first(where: { $0.sceneID == nil && !saved.contains($0.signature) && !memory.isDismissed("save:" + $0.signature) }) {
-            return .save(p)
-        }
-        return nil
-    }
-
-    func dismissMoment(_ m: Moment) {
-        switch m {
-        case .scene(_, let p), .routine(let p): memory.dismiss("routine:" + p.signature)
-        case .save(let p): memory.dismiss("save:" + p.signature)
-        }
-        memoryRevision += 1
-    }
-
     private func plan(from p: MemoryStore.Pattern) -> [ScenePlacement] {
         p.sample.parts.map { part in
             ScenePlacement(displayUUID: profile.displays.indices.contains(part.displayIndex) ? profile.displays[part.displayIndex].uuid : nil,
@@ -1665,14 +1561,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// 按记下来的摆法摆出来
-    func applyPattern(_ p: MemoryStore.Pattern) {
-        var c = WorkContext(name: "上次的摆法", emoji: "🕘", color: 0, members: p.sample.parts.flatMap(\.members))
-        c.plan = plan(from: p)
-        if !applyPlan(c) { Toast.show("这些窗口现在没开") }
-    }
-
-    /// 存成场景（名字先用 App 名，之后可以在总控里改）
+    /// 存成场景，之后可在场景工坊改名。
     func savePattern(_ p: MemoryStore.Pattern) {
         let apps = p.sample.parts.flatMap(\.members).map { $0.bundleID.split(separator: ".").last.map(String.init) ?? "" }
         let names = p.sample.parts.flatMap(\.members).compactMap { m in windows.first { $0.bundleID == m.bundleID }?.appName }
@@ -1690,34 +1579,7 @@ final class AppModel: ObservableObject {
         sceneBySig[p.signature] = c.id
         memory.dismiss("save:" + p.signature)
         memoryRevision += 1
-        Toast.show("📌 存成场景「\(name)」· 在总控里点它一键摆出来")
-    }
-
-    // MARK: 推荐编号
-
-    /// 空着的数字推荐给最常用、还没编号的窗口（每个窗口只推荐一次）
-    func slotSuggestions() -> [Int: WindowInfo] {
-        let taken = Set(windows.compactMap { slots.slot(of: $0.id) != nil ? $0.id : nil })
-        let empty = SlotStore.range.filter { if case .empty = slots.resolve($0, windows: windows) { return true }; return false }
-        let ranked = windows.filter { !taken.contains($0.id) && $0.axAvailable && habits.focusMinutes($0) >= 5 }
-            .sorted { habits.focusMinutes($0) > habits.focusMinutes($1) }
-        var out: [Int: WindowInfo] = [:]
-        var seenApps = Set<String>()
-        var it = ranked.makeIterator()
-        for n in empty {
-            // 同一个 App 只推荐一个窗口（微信一个号码就够）
-            while let w = it.next() {
-                if seenApps.insert(w.bundleID).inserted { out[n] = w; break }
-            }
-        }
-        return out
-    }
-
-    /// 用推荐编号：钉上并切过去
-    func acceptSlotSuggestion(_ n: Int) {
-        guard let w = slotSuggestions()[n] else { return }
-        pinSlot(n, window: w)
-        focus(w)
+        Toast.show("📌 存成场景「\(name)」· 可从命令栏切换")
     }
 
     // MARK: 桌面
@@ -1727,16 +1589,10 @@ final class AppModel: ObservableObject {
 
     func refreshDeskMap() { deskMap = DeskMap.read(profile: system.profile()) }
 
-    /// 删掉空桌面（当前桌面不删）
+    /// 仅供显式 ctl desk-empty 调试，日用面板只读取系统桌面信息。
     func removeEmptyDesktops() {
         refreshDeskMap()
         runDesktopRemoval(deskMap.map { d in d.spaces.filter { $0.isEmpty && !$0.isCurrent }.map(\.index) }, label: "空桌面")
-    }
-
-    /// 每块屏只留当前桌面：其他桌面删掉，上面的窗口由系统挪过来
-    func mergeDesktops() {
-        refreshDeskMap()
-        runDesktopRemoval(deskMap.map { d in d.spaces.filter { !$0.isCurrent && !$0.isFullscreen }.map(\.index) }, label: "桌面")
     }
 
     private func runDesktopRemoval(_ plan: [[Int]], label: String) {
@@ -1759,7 +1615,6 @@ final class AppModel: ObservableObject {
     // MARK: 整理
 
     @Published var tidyItems: [TidyItem] = []
-    @Published var tidyThinking = false
     @Published private(set) var tidyChecking = false
     private var tidyCheck: Task<Void, Never>?
     @Published var tidySummary: String?
@@ -1775,8 +1630,7 @@ final class AppModel: ObservableObject {
 
     func tidy() {
         cancelTidyCheck()
-        cancelTidyAdvice()
-        cancelOrganizer(from: .tidy)
+        tidySummary = nil
         hubOverlay = .tidy
         refreshDeskMap()
         refresh(captureThumbs: false)
@@ -1785,52 +1639,6 @@ final class AppModel: ObservableObject {
             .filter { empty.contains($0.pid) && $0.launchedAt != nil }
         tidyItems = TidyRules.scan(windows: windows, excluding: tidyExcluded, apps: apps, focusedID: currentWindow?.id,
                                    lastFocused: { [habits] in habits.lastFocused($0) })
-    }
-
-    private func cancelTidyAdvice() {
-        tidyRequest.cancel()
-        tidyThinking = false
-        tidySummary = nil
-    }
-
-    /// 仅由「请 AI 补充建议」触发。模型不能覆盖本地建议、用户已改的动作或勾选状态。
-    func tidyWithAI() {
-        guard tidyVisible, !tidyChecking, requireAI() else { return }
-        cancelTidyAdvice()
-        tidyItems.removeAll { $0.kind == .ai }
-        refresh(captureThumbs: false)
-        let excluded = tidyExcluded
-        let wins = windows.filter { !excluded.contains($0.id) && $0.axAvailable }
-        guard !wins.isEmpty else { tidySummary = "没有可补充建议的窗口"; return }
-        let snapshot = AIWindowSnapshot(profile: profile, windows: wins)
-        let stats = usageStats(wins)
-        let advisor = TidyAdvisor(config: aiConfig)
-        let focused = currentWindow?.id, recent = memory.enabled ? habits.mru : []
-        let redact = Set(aiConfig.redactTitlesFor), notes = memory.promptLines
-        tidyThinking = true
-        tidyRequest.run({
-            try await advisor.advise(windows: wins, focused: focused, recent: recent, lastUsedDays: stats.days,
-                                     minutes: stats.minutes, redact: redact, memory: notes)
-        }) { [weak self] result in
-            guard let self, self.tidyVisible else { return }
-            self.tidyThinking = false
-            do {
-                let advice = try result.get()
-                guard self.system.canObserve, self.system.profile() == snapshot.profile else {
-                    self.tidySummary = "屏幕已变化，请重新整理"; return
-                }
-                let live = self.system.windows(refreshing: Set(advice.items.map(\.bundleID)))
-                let protected = self.tidyExcluded.union([self.currentWindow?.id, self.system.focusedWindowID()].compactMap { $0 })
-                let available = Set(live.filter { $0.axAvailable && snapshot.matches($0) }.map(\.id)).subtracting(protected)
-                let have = Set(self.tidyItems.map(\.id))
-                self.tidyItems += advice.items.filter {
-                    $0.action != .quit && !have.contains($0.id) && $0.windowID.map(available.contains) == true
-                }
-                self.tidySummary = advice.summary.isEmpty ? "AI 已检查，建议需要手动勾选" : advice.summary
-            } catch {
-                self.tidySummary = "AI 判断失败 · \(AIError.message(error))（规则建议仍然可用）"
-            }
-        }
     }
 
     private func executeTidy(_ item: TidyItem) -> Bool {
@@ -1865,7 +1673,7 @@ final class AppModel: ObservableObject {
         guard tidyVisible, !tidyChecking else { return }
         let picked = tidyItems.filter(\.checked)
         guard !picked.isEmpty else { return }
-        cancelTidyAdvice()
+        tidySummary = nil
         tidyChecking = true
         let requested = picked.filter(executeTidy)
         stashed = stash.entries

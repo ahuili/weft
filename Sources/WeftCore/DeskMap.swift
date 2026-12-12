@@ -30,7 +30,6 @@ public struct DeskDisplay: Equatable, Identifiable {
     public var uuid: String
     public var name: String
     public var spaces: [DeskSpace]
-    public var emptyCount: Int { spaces.filter(\.isEmpty).count }
 }
 
 public enum DeskMap {

@@ -2,11 +2,7 @@ import AppKit
 import SwiftUI
 import WeftCore
 
-// MARK: - 放进哪一块
-//
-// 你点 Dock / ⌘Tab 切到一个不在任何场景里的窗口：它先单独成一个新场景（马上就能用），
-// 屏幕顶部浮出一张小卡片：刚才那个场景的缩略图，每一块都能点——鼠标停在哪块，屏幕上对应的位置就亮起来，
-// 点下去就回到刚才的场景、这一块换成它；也可以「多加一格」。不理它，8 秒后自己收起，保持单独。
+// 旧放置卡只由 ctl offer / choose 调试。舞台激活窗口时不创建面板或倒计时。
 
 @MainActor
 final class PlacementChooser {
@@ -71,8 +67,6 @@ final class PlacementChooser {
     }
 
     func debugChoose(_ slot: Int?) { choose(slot) }
-
-    func debugStack(_ slot: Int) { choose(slot, stack: true) }
 
     private func choose(_ slot: Int?, stack: Bool = false) {
         guard let o = offer else { return }

@@ -5,35 +5,21 @@ import WeftCore
 /// 数字槽位条：1~9 九个格子，一眼看到每个号码对应谁。点一下跳过去；右键钉住 / 清空。
 struct SlotBar: View {
     @ObservedObject var model: AppModel
-    var compact = false
-    /// 侧栏 / 总控里点了之后要做的事（通常是关面板）
+    /// 侧栏里点了之后要做的事（通常是关面板）
     var after: () -> Void = {}
 
     var body: some View {
         let _ = model.slotRevision
-        let key = model.slotKey
-        HStack(spacing: compact ? 3 : 6) {
-            if !compact {
-                Text("\(key) 数字").font(.system(size: 11, weight: .bold)).foregroundStyle(.secondary)
-                    .help("\(key)1~9 直达钉住的窗口；\(key)⇧数字 把当前窗口钉上去；在已经是它的时候再按一次，跳回刚才那个")
-            }
-            let ghosts = model.slotSuggestions()
-            ForEach(Array(SlotStore.range), id: \.self) { n in cell(n, ghost: ghosts[n]) }
+        HStack(spacing: 3) {
+            ForEach(Array(SlotStore.range), id: \.self) { n in cell(n) }
         }
     }
 
-    @ViewBuilder func cell(_ n: Int, ghost: WindowInfo?) -> some View {
+    @ViewBuilder func cell(_ n: Int) -> some View {
         let target = model.slotTarget(n)
-        let size: CGFloat = compact ? 28 : 34
+        let size: CGFloat = 28
         Button {
-            if case .empty = target {
-                // 空号码上的推荐：点一下就钉上并切过去
-                guard ghost != nil else { return }
-                after()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { model.acceptSlotSuggestion(n) }
-                return
-            }
-            after()
+            if !isEmpty(target) { after() }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { model.jumpSlot(n) }
         } label: {
             ZStack(alignment: .bottomTrailing) {
@@ -43,12 +29,11 @@ struct SlotBar: View {
                     case .app(let bid, _):
                         Image(nsImage: NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid).map { NSWorkspace.shared.icon(forFile: $0.path) } ?? NSImage())
                             .resizable().padding(3).opacity(0.45)
-                    case .empty:
-                        if let g = ghost { Image(nsImage: appIcon(g.pid)).resizable().padding(5).opacity(0.35).saturation(0.2) } else { Color.clear }
+                    case .empty: Color.clear
                     }
                 }
                 .frame(width: size, height: size)
-                Text("\(n)").font(.system(size: compact ? 9 : 10, weight: .heavy, design: .rounded))
+                Text("\(n)").font(.system(size: 9, weight: .heavy, design: .rounded))
                     .foregroundStyle(isEmpty(target) ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.white))
                     .padding(.horizontal, 3)
                     .background(isEmpty(target) ? AnyShapeStyle(Color.clear) : AnyShapeStyle(Color.purple.opacity(0.9)), in: Capsule())
@@ -59,7 +44,7 @@ struct SlotBar: View {
             .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Color.white.opacity(0.10), style: StrokeStyle(lineWidth: 1, dash: isEmpty(target) ? [3, 2] : [])))
         }
         .buttonStyle(.plain)
-        .help(ghost.map { g in "\(model.slotKey)\(n) 还空着 · 推荐「\(DemoMode.windowLabel(g.appName, title: g.title))」（你最常用的之一），点一下钉上" } ?? help(n, target))
+        .help(help(n, target))
         .contextMenu {
             if case .window(let w) = target { Text("\(n) 号：\(w.appName) · \(w.shownTitle)") }
             if let cur = model.currentWindow { Button("把「\(cur.appName)」钉到 \(n) 号") { model.pinSlot(n, window: cur) } }

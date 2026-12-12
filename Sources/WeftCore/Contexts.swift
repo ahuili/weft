@@ -43,7 +43,7 @@ public struct WorkContext: Codable, Identifiable, Equatable {
     public var layouts: [String: [SavedWindow]] = [:]
     /// 场景：每块屏用什么版式、每个格子放谁（AI 整理桌面给出的；有它时「进入」= 按它摆上舞台）
     public var plan: [ScenePlacement]?
-    /// 点 Dock 时自动开的单独场景（你还没动过它）。这种场景太多时，最久没用的会被自动收掉
+    /// 旧版自动临时场景，或用户刚建、尚未放入首窗的空桌面。
     public var autoSolo: Bool?
     /// 这个场景属于哪块屏：laptop / ext1 / ext2…（见 DisplayProfile.role）。nil = 还没归屏（老数据），每块屏都列出来
     public var home: String?
@@ -54,6 +54,37 @@ public struct WorkContext: Codable, Identifiable, Equatable {
 
     public init(id: String = UUID().uuidString, name: String, emoji: String, color: Int, members: [Member]) {
         self.id = id; self.name = name; self.emoji = emoji; self.color = color; self.members = members
+    }
+
+    /// 自动回写必须保留临时缺席的随手成员，包括压在格子下面的窗口。
+    package func includesFloatingApp(_ apps: Set<String>) -> Bool {
+        guard !apps.isEmpty, let pl = plan?.first else { return false }
+        return pl.members.contains { apps.contains($0.bundleID) }
+            || pl.stacks?.contains { pile in pile.contains { apps.contains($0.bundleID) } } == true
+    }
+
+    package enum PlacementChange { case unchanged, updated, promoted }
+
+    /// 自动回写只比较格子、叠放和版式。用户主动开的空桌面在首窗落位时转为正式场景。
+    package mutating func syncPlacement(_ pl: ScenePlacement, firstWindowName: String?, floatingApps: Set<String>) -> PlacementChange {
+        guard !includesFloatingApp(floatingApps) else { return .unchanged }
+        let old = plan?.first
+        guard old?.members.map(\.bundleID) != pl.members.map(\.bundleID) || old?.members.map(\.lastWindowID) != pl.members.map(\.lastWindowID)
+            || old?.layout != pl.layout || abs((old?.ratio ?? 0) - pl.ratio) > 0.005 || old?.mirrored != pl.mirrored
+            || old?.stacks?.map({ $0.map(\.bundleID) }) != pl.stacks?.map({ $0.map(\.bundleID) })
+            || old?.stacks?.map({ $0.map(\.lastWindowID) }) != pl.stacks?.map({ $0.map(\.lastWindowID) }) else { return .unchanged }
+        let wasBlank = members.isEmpty
+        plan = [pl]
+        members = pl.members.filter { !$0.bundleID.isEmpty }
+        guard autoSolo == true, !members.isEmpty else { return .updated }
+        let stacked = pl.stacks?.contains { !$0.isEmpty } == true
+        guard wasBlank || members.count > 1 || stacked else { return .updated }
+        if wasBlank, let firstWindowName {
+            name = firstWindowName
+            emoji = "🪟"
+        }
+        autoSolo = nil
+        return .promoted
     }
 
     public init(from decoder: Decoder) throws {
@@ -168,6 +199,28 @@ package struct SceneHistory {
 
 /// 场景 = 一块屏上的一个版式 + 几个窗口，可以摆到任意一块屏上。
 public enum SceneBook {
+    /// 正在显示、等待落位或被联动和历史组合引用的场景不能被批量回收。
+    package static func protectedScenes(showing: [String: String], waking: [String: String], combos: [SceneCombo]) -> Set<String> {
+        Set(showing.values).union(waking.values).union(combos.flatMap { $0.parts.map(\.sceneID) })
+    }
+
+    package static func autoSoloCleanup(_ scenes: [WorkContext], protecting protected: Set<String>) -> (ids: [String], skipped: Int) {
+        let all = scenes.filter { $0.autoSolo == true }
+        let ids = all.filter { !protected.contains($0.id) }.map(\.id)
+        return (ids, all.count - ids.count)
+    }
+
+    /// 先取得每屏可保存的完整快照。通过检查后才能准备新增场景，避免留下单屏副本。
+    package static func comboPlacements(_ profile: DisplayProfile, current: (String) -> ScenePlacement?) -> [ScenePlacement]? {
+        var seen = Set<String>()
+        let placements = profile.displays.compactMap { d -> ScenePlacement? in
+            guard seen.insert(d.uuid).inserted, let pl = current(d.uuid), pl.displayUUID == d.uuid,
+                  pl.members.contains(where: { !$0.bundleID.isEmpty }) else { return nil }
+            return pl
+        }
+        return placements.count >= 2 ? placements : nil
+    }
+
     /// 只有明确唤醒整张休眠场景才能绕过自动启动开关。多个格子、多个场景共用一份在途请求。
     public static func launchCandidates(_ members: [WorkContext.Member], autoLaunchMissing: Bool, wakeRequested: Bool,
                                         dormant: Bool, inFlight: Set<String>) -> Set<String> {
@@ -523,7 +576,7 @@ public enum ContextResolver {
     }
 }
 
-/// 停靠：把窗口挪到屏幕外（不用最小化，进出都是瞬间完成），缩略图留在侧边栏。
+/// 手动「稍后处理」及历史舞台停靠。保留原始位置供恢复。
 public struct StashEntry: Codable, Equatable {
     public var windowID: UInt32
     public var bundleID: String
