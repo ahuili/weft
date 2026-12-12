@@ -29,14 +29,8 @@ final class AppModel: ObservableObject {
     /// 所有面板直接读同一份有上限的缓存，淘汰后不再由另一份 UI 字典持有图片。
     var thumbs: [UInt32: NSImage] { thumbnails.cache }
     @Published var predictions: [UInt32: Double] = [:]
-    @Published var contexts: [WorkContext] = [] {
-        didSet {
-            sceneAssignCache = nil
-            hasScenes = contexts.contains { $0.plan?.count == 1 }
-        }
-    }
-    /// HID 按键截取只读开关，不在回调里遍历场景。
-    private(set) var hasScenes = false
+    @Published var contexts: [WorkContext] = [] { didSet { sceneAssignCache = nil } }
+    @Published private(set) var sceneOrder: [String] = []
     /// 所有场景一起认出来的窗口（场景 id → 成员摊平后每个对应的窗口 / 是不是认得准）。窗口列表或场景一变就重算
     var sceneAssignCache: [String: (ids: [UInt32?], sure: [Bool])]?
     /// 这次运行里见过的窗口（判断「窗口没了」是你这次关掉的，还是重启后 / App 刚重开、只是还没认出来）
@@ -211,7 +205,7 @@ final class AppModel: ObservableObject {
         // 以前「一个场景跨两块屏」：拆成每块屏一个场景 + 一个组合（场景不绑屏幕，可以自由组合）
         let split = SceneBook.split(db.contexts)
         contexts = split.contexts
-        hasScenes = !scenes.isEmpty
+        sceneOrder = SceneOrder(split.contexts, ids: db.sceneOrder).ids
         combos = (db.combos ?? []) + split.combos
         pinned = db.pinned
         trash = (db.trash ?? []).filter { ($0.removedAt ?? .distantPast) > Date().addingTimeInterval(-7 * 86400) }
@@ -1315,25 +1309,38 @@ final class AppModel: ObservableObject {
         saveContexts()
     }
 
-    func saveContexts() {
-        guard !store.isReadOnly("contexts.json") else { return }
+    /// 展示顺序、组合及往返记录在原子写成功后才发布。读坏的库不参与迁移和写入。
+    @discardableResult
+    func saveContexts(order: [String]? = nil) -> Bool {
+        guard !store.isReadOnly("contexts.json") else {
+            if order != nil { Toast.show("场景库只读，未保存更改") }
+            return false
+        }
         // 组合里引用的场景被删了：那一块去掉，剩不到两块的组合也去掉
         let ids = Set(contexts.map(\.id))
-        sceneHistory.prune(keeping: ids)
-        // 原地编辑把自动场景转成了正式场景，屏上的 ID 没变，仍应从此刻起参与往返。
-        for (u, id) in showingScene { sceneHistory.record(contexts.first { $0.id == id }, on: u) }
-        combos = combos.compactMap { c in
+        var db = contextDB(order: order)
+        db.combos = combos.compactMap { c in
             var c = c
             c.parts.removeAll { !ids.contains($0.sceneID) }
             return c.parts.count >= 2 ? c : nil
         }
-        store.save(contextDB(), "contexts.json")
+        guard store.save(db, "contexts.json") else {
+            Toast.show("场景保存失败，请检查文件权限和可用空间")
+            return false
+        }
+        if let next = db.sceneOrder, sceneOrder != next { sceneOrder = next }
+        if let next = db.combos, combos != next { combos = next }
+        sceneHistory.prune(keeping: ids)
+        // 原地编辑把自动场景转成了正式场景，屏上的 ID 没变，仍应从此刻起参与往返。
+        for (u, id) in showingScene { sceneHistory.record(contexts.first { $0.id == id }, on: u) }
         objectWillChange.send()
+        return true
     }
 
-    private func contextDB() -> ContextDB {
+    private func contextDB(order: [String]? = nil) -> ContextDB {
         var db = ContextDB()
         db.contexts = contexts
+        db.sceneOrder = SceneOrder(contexts, ids: order ?? sceneOrder).ids
         db.pinned = pinned
         db.combos = combos
         db.soloMigrated = true
@@ -1466,9 +1473,11 @@ final class AppModel: ObservableObject {
         }
         var db = contextDB()
         db.contexts += additions.contexts
+        db.sceneOrder = SceneOrder(db.contexts, ids: db.sceneOrder).ids
         db.combos = combos + additions.combos
         guard store.save(db, "contexts.json") else { aiMessage = "场景写入失败，请检查文件权限和可用空间"; return nil }
         contexts = db.contexts
+        sceneOrder = db.sceneOrder ?? []
         combos = db.combos ?? []
         discardProposal()
         let linked = additions.combos.isEmpty ? "" : "，\(additions.combos.count) 组新绑定"
@@ -1673,7 +1682,11 @@ final class AppModel: ObservableObject {
         let split = SceneBook.split([c])
         contexts.append(contentsOf: split.contexts)
         combos.append(contentsOf: split.combos)
-        saveContexts()
+        guard saveContexts(order: sceneOrder) else {
+            contexts.removeLast(split.contexts.count)
+            combos.removeLast(split.combos.count)
+            return
+        }
         sceneBySig[p.signature] = c.id
         memory.dismiss("save:" + p.signature)
         memoryRevision += 1

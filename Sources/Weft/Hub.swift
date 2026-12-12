@@ -20,14 +20,14 @@ struct BarAction: Identifiable {
 enum BarItem: Identifiable {
     case window(WindowInfo)
     case app(AppEntry)
-    case scene(WorkContext, current: Bool)
+    case scene(DisplaySceneEntry, list: DisplaySceneList, direct: Bool)
     case action(BarAction)
 
     var id: String {
         switch self {
         case .window(let w): return "w\(w.id)"
         case .app(let a): return "a\(a.id)"
-        case .scene(let c, _): return "s\(c.id)"
+        case .scene(let entry, _, _): return "s\(entry.id)"
         case .action(let a): return "x\(a.id)"
         }
     }
@@ -37,7 +37,6 @@ struct BarGroup: Identifiable {
     let id: String
     let title: String
     var items: [BarItem]
-    var numbered = false
 }
 
 @MainActor
@@ -46,40 +45,54 @@ final class HubState: ObservableObject {
     @Published var groups: [BarGroup] = []
     @Published var selected: String?
     var flat: [BarItem] = []
-    /// 命令栏开在哪块屏（场景切到这块屏）
-    var display = ""
+    var scenes = DisplaySceneList()
+    var display: String { scenes.display }
+    private(set) var builtQuery = ""
+    var directMode: Bool { query.trimmingCharacters(in: .whitespaces).hasPrefix("#") }
     var close: () -> Void = {}
 
-    func rebuild(_ m: AppModel) {
+    func rebuild(_ m: AppModel, refreshScenes: Bool = false) {
+        if refreshScenes { scenes = scenes.refreshed(from: m.displayScenes(for: display)) }
         let q = query.trimmingCharacters(in: .whitespaces)
-        let acts = actions(m)
-        let scenes = m.switcherScenes(for: display).filter { !m.isBlank($0.id) }
-        let activeScenes = scenes.filter { !m.sceneDormant($0) }
-        let dormantScenes = scenes.filter { m.sceneDormant($0) }
         var out: [BarGroup] = []
-        if q.isEmpty {
-            if !activeScenes.isEmpty {
-                out.append(BarGroup(id: "scenes", title: "当前屏场景（回车直切）", items: activeScenes.map { .scene($0, current: m.showingScene[display] == $0.id) }, numbered: true))
+        if let matches = scenes.directMatches(q) {
+            if !matches.isEmpty {
+                out.append(BarGroup(id: "direct", title: "本屏场景 · 回车仅切本屏", items: matches.map { .scene($0, list: scenes, direct: true) }))
+            }
+        } else if q.isEmpty {
+            let formal = scenes.entries.filter { $0.number != nil }
+            let guests = scenes.entries.filter { $0.number == nil }
+            if !formal.isEmpty {
+                out.append(BarGroup(id: "scenes", title: "本屏场景 · 数字仅切本屏，回车按绑定切换", items: formal.map { .scene($0, list: scenes, direct: false) }))
+            }
+            if !guests.isEmpty {
+                out.append(BarGroup(id: "guests", title: "借住、未归屏和自动场景", items: guests.map { .scene($0, list: scenes, direct: false) }))
             }
             let pred = m.predicted(5)
-            if !pred.isEmpty { out.append(BarGroup(id: "next", title: "最近 / 常用窗口", items: pred.map { .window($0) }, numbered: activeScenes.isEmpty)) }
-            if !dormantScenes.isEmpty {
-                out.append(BarGroup(id: "dormant", title: "固定场景（未开 · 回车自动拉起）", items: dormantScenes.map { .scene($0, current: false) }))
-            }
-            out.append(BarGroup(id: "actions", title: "动作", items: acts.map { .action($0) }))
+            if !pred.isEmpty { out.append(BarGroup(id: "next", title: "最近 / 常用窗口", items: pred.map { .window($0) })) }
+            out.append(BarGroup(id: "actions", title: "动作", items: actions(m).map { .action($0) }))
         } else {
             let ws = Array(FuzzyMatcher.rank(m.windows, query: q).prefix(8))
             if !ws.isEmpty { out.append(BarGroup(id: "windows", title: "窗口", items: ws.map { .window($0) })) }
-            let sc = m.scenes.compactMap { c in FuzzyMatcher.score(query: q, candidates: [c.name]).map { (c, $0) } }.sorted { $0.1 > $1.1 }.prefix(4)
-            if !sc.isEmpty { out.append(BarGroup(id: "scenes", title: "场景", items: sc.map { .scene($0.0, current: m.showingOn($0.0.id) != nil) })) }
+            let sc = m.orderedScenes.scenes.compactMap { c in FuzzyMatcher.score(query: q, candidates: [c.name]).map { (c, $0) } }
+                .sorted { $0.1 > $1.1 }.prefix(4)
+            var lists = [display: scenes]
+            let hits = sc.compactMap { c, _ -> BarItem? in
+                let u = m.homeDisplay(c) ?? display
+                if lists[u] == nil { lists[u] = m.displayScenes(for: u) }
+                guard let list = lists[u], let entry = list.entries.first(where: { $0.id == c.id }) else { return nil }
+                return .scene(entry, list: list, direct: false)
+            }
+            if !hits.isEmpty { out.append(BarGroup(id: "scenes", title: "各屏场景", items: hits)) }
             let apps = AppCatalog.shared.search(q, windows: m.windows, limit: 4)
             if !apps.isEmpty { out.append(BarGroup(id: "apps", title: "App（现在没有窗口）", items: apps.map { .app($0) })) }
-            let ac = acts.compactMap { a in FuzzyMatcher.score(query: q, candidates: [a.title, a.keywords]).map { (a, $0) } }.sorted { $0.1 > $1.1 }.prefix(5)
+            let ac = actions(m).compactMap { a in FuzzyMatcher.score(query: q, candidates: [a.title, a.keywords]).map { (a, $0) } }.sorted { $0.1 > $1.1 }.prefix(5)
             if !ac.isEmpty { out.append(BarGroup(id: "actions", title: "动作", items: ac.map { .action($0.0) })) }
         }
         groups = out
         flat = out.flatMap(\.items)
-        if selected == nil || !flat.contains(where: { $0.id == selected }) { selected = flat.first?.id }
+        if builtQuery != query || selected == nil { selected = flat.first?.id }
+        builtQuery = query
     }
 
     func move(_ d: Int) {
@@ -172,7 +185,10 @@ struct HubView: View {
             withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) { appeared = true }
         }
         .onChange(of: state.query) { _, _ in state.rebuild(model) }
-        .onChange(of: model.contexts) { _, _ in state.rebuild(model) }
+        .onChange(of: model.contexts) { _, _ in state.rebuild(model, refreshScenes: true) }
+        .onChange(of: model.windows) { _, _ in state.rebuild(model, refreshScenes: true) }
+        .onChange(of: model.showingScene) { _, _ in state.rebuild(model, refreshScenes: true) }
+        .onChange(of: model.profile) { _, _ in state.rebuild(model, refreshScenes: true) }
         .onChange(of: model.hubOverlay) { _, overlay in searchFocused = overlay == nil }
     }
 
@@ -180,7 +196,7 @@ struct HubView: View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Image(systemName: "magnifyingglass").font(.system(size: 19, weight: .medium)).foregroundStyle(.secondary)
-                TextField("找窗口、App、场景，或者要做的事（支持拼音：wx、zl）", text: $state.query)
+                TextField("搜窗口、App 或动作 · #12 / #拼音 直达本屏场景", text: $state.query)
                     .textFieldStyle(.plain).font(.system(size: 20)).focused($searchFocused)
                 if model.stageActive {
                     Text("🎭 舞台").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
@@ -204,8 +220,8 @@ struct HubView: View {
                             ForEach(state.groups) { g in
                                 Text(g.title).font(.system(size: 11, weight: .bold)).foregroundStyle(.secondary)
                                     .padding(.horizontal, 10).padding(.top, 8).padding(.bottom, 2)
-                                ForEach(Array(g.items.enumerated()), id: \.element.id) { i, it in
-                                    BarRow(model: model, item: it, selected: state.selected == it.id, number: g.numbered ? i + 1 : nil)
+                                ForEach(g.items) { it in
+                                    BarRow(model: model, item: it, selected: state.selected == it.id)
                                         .id(it.id)
                                         .onHover { if $0 { state.selected = it.id } }
                                         .onTapGesture { run(it) }
@@ -213,7 +229,7 @@ struct HubView: View {
                                 }
                             }
                             if state.flat.isEmpty {
-                                Text(model.windows.isEmpty ? "还没读到窗口：请先在引导页授予辅助功能权限" : "没有匹配的结果")
+                                Text(state.directMode ? "本屏没有匹配的正式场景" : model.windows.isEmpty ? "还没读到窗口：请先在引导页授予辅助功能权限" : "没有匹配的结果")
                                     .font(.system(size: 13)).foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(.vertical, 28)
                             }
                         }
@@ -238,8 +254,10 @@ struct HubView: View {
             .frame(maxHeight: 430)
             Divider().opacity(0.5)
             HStack(spacing: 14) {
-                hint("↩", "去 / 执行"); hint("↑↓", "选"); hint("⌘← ⌘→", "窗口放左 / 右格")
-                if state.query.isEmpty { hint("1-5", "直达") }
+                hint("↩", state.directMode ? "仅切本屏" : "去 / 执行"); hint("↑↓", "选")
+                if state.query.isEmpty {
+                    hint("1–9", "本屏直达"); hint("#12 / #词", "按号或名称"); hint("⌘N", "空桌面")
+                } else if !state.directMode { hint("⌘← ⌘→", "窗口放左 / 右格") }
                 Spacer()
                 hint("?", "快捷键"); hint("esc", "关闭")
             }
@@ -337,7 +355,6 @@ struct BarRow: View {
     @ObservedObject var model: AppModel
     let item: BarItem
     let selected: Bool
-    var number: Int?
 
     var body: some View {
         HStack(spacing: 10) {
@@ -362,7 +379,7 @@ struct BarRow: View {
         switch item {
         case .window(let w): Image(nsImage: appIcon(w.pid)).resizable()
         case .app(let a): Image(nsImage: a.icon).resizable().opacity(a.running ? 1 : 0.7)
-        case .scene(let c, _): Text(c.emoji).font(.system(size: 17))
+        case .scene(let entry, _, _): Text(entry.scene.emoji).font(.system(size: 17))
         case .action(let a): Image(systemName: a.symbol).font(.system(size: 14, weight: .medium)).foregroundStyle(.secondary)
         }
     }
@@ -371,7 +388,7 @@ struct BarRow: View {
         switch item {
         case .window(let w): return model.windowName(w)
         case .app(let a): return a.name
-        case .scene(let c, _): return c.name
+        case .scene(let entry, _, _): return entry.scene.name
         case .action(let a): return a.title
         }
     }
@@ -386,24 +403,31 @@ struct BarRow: View {
             if let s = model.slotLabel(w.id) { p.append(s) }
             return p.joined(separator: " · ")
         case .app(let a): return a.running ? "开着，但没有窗口 · 新开一个" : "没在运行 · 打开"
-        case .scene(let c, let current):
-            if model.sceneDormant(c) {
-                let apps = c.members.filter { !$0.bundleID.isEmpty }.map { model.appName(bundleID: $0.bundleID) }
-                return "未打开（回车自动拉起）· " + apps.prefix(3).joined(separator: " + ")
+        case .scene(let entry, let list, let direct):
+            let c = entry.scene
+            var parts: [String] = []
+            if !direct, let role = list.role { parts.append(DisplayProfile.roleName(role)) }
+            if entry.availability == .ready, model.showingScene[list.display] == c.id, !model.pausedSceneWrites.contains(list.display) {
+                parts.append("正在使用")
+            } else {
+                parts.append(entry.availability.label)
+                if entry.availability.needsLaunch { parts.append("回车唤醒") }
             }
-            let names = model.resolved(c).map(\.appName)
+            if model.linkGroup(of: c.id) != nil {
+                parts.append(direct ? "🔗 仅切本屏" : "🔗 联动")
+            }
             var seen = Set<String>()
-            let apps = names.filter { seen.insert($0).inserted }.prefix(4).joined(separator: " + ")
-            return (current ? "现在摆着 · " : "") + apps
+            let names = model.sceneSlots(c).compactMap { $0.window?.appName }.filter { seen.insert($0).inserted }
+            if !names.isEmpty { parts.append(names.prefix(4).joined(separator: " + ")) }
+            return parts.joined(separator: " · ")
         case .action(let a): return a.detail
         }
     }
 
     var trailing: String? {
-        if let number { return "\(number)" }
         switch item {
         case .action(let a): return a.key
-        case .scene: return "场景"
+        case .scene(let entry, _, _): return entry.number.map { String(format: "%02d", $0) } ?? "场景"
         default: return nil
         }
     }
@@ -428,7 +452,8 @@ final class HubController: NSObject, NSWindowDelegate {
         model.hubOverlay = nil
         model.refresh()
         model.pinStageDisplay(screen)
-        state.display = model.stage.currentDisplay() ?? model.profile.main?.uuid ?? ""
+        guard let target = model.stage.pinnedDisplay else { Toast.show("目标屏幕已断开，请重新打开命令栏"); return }
+        state.scenes = model.displayScenes(for: target)
         state.close = { [weak self] in self?.hide() }
         state.query = ""
         state.selected = nil
@@ -471,11 +496,9 @@ final class HubController: NSObject, NSWindowDelegate {
         switch it {
         case .window(let w): hide(); model.focus(w)
         case .app(let a): hide(); AppCatalog.open(a)
-        case .scene(let c, _):
-            let u = state.display
+        case .scene(let entry, let list, let direct):
             hide()
-            model.switchScene(c, on: model.showingOn(c.id) ?? (model.belongs(c, to: u) ? u : nil),
-                              wakeDormant: model.sceneDormant(c))
+            model.selectScene(entry.id, in: list, direct: direct, confirmed: entry.availability.needsLaunch)
         case .action(let a):
             if a.closes { hide() }
             a.run()
@@ -502,6 +525,7 @@ final class HubController: NSObject, NSWindowDelegate {
         case kVK_Return, kVK_ANSI_KeypadEnter:
             // 整理页回车只允许输入框提交，不触发按钮或底层搜索结果。
             if overlay { return input == nil ? nil : e }
+            if state.builtQuery != state.query { state.rebuild(model) }
             if let it = state.selectedItem { run(it) }
             return nil
         case kVK_LeftArrow, kVK_RightArrow:
@@ -529,10 +553,16 @@ final class HubController: NSObject, NSWindowDelegate {
             default: break
             }
         }
-        // 搜索框为空时，数字键直达「接下来可能要去」
-        if state.query.isEmpty, !cmd, !overlay, let ch = e.characters, let n = Int(ch), n >= 1, n <= 9,
-           let g = state.groups.first(where: { $0.numbered }), n <= g.items.count {
-            run(g.items[n - 1])
+        // 同时检查编辑器和 SwiftUI 绑定，连续输入 #12 时不能抢走第一个数字。
+        if !overlay, (panel.firstResponder as? NSTextView)?.string.isEmpty != false,
+           let n = e.sceneNumber(query: state.query, marked: input?.hasMarkedText() == true) {
+            if let entry = state.scenes.numbered(n), !entry.availability.needsLaunch {
+                run(.scene(entry, list: state.scenes, direct: true))
+            } else {
+                // 无此编号也停在精确查询，随后按回车不会执行原先选中的窗口或动作。
+                state.query = "#\(n)"
+                state.rebuild(model)
+            }
             return nil
         }
         return e

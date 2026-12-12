@@ -13,7 +13,7 @@ import Foundation
 
 /// ⌃← / ⌃→。要抢在系统「切换桌面」快捷键之前拿到按键，只能用事件截取（需要辅助功能权限，Weft 本来就有）
 final class SceneKeys {
-    /// 现在要不要接管（舞台开着、有场景）
+    /// 现在要不要接管（舞台开着且用户启用切换手势）
     var enabled: () -> Bool = { false }
     /// 第一下：只浮出来
     var onOpen: () -> Void = {}

@@ -30,9 +30,12 @@ final class SceneStudio {
 
     func show(select id: String? = nil, new: Bool = false) {
         model.refresh(captureThumbs: false)
-        if new { state.selected = model.createScene() }
+        if new, let created = model.createScene() { state.selected = created }
         else if let id { state.selected = id }
-        if state.selected == nil || !model.scenes.contains(where: { $0.id == state.selected }) { state.selected = model.scenes.first?.id }
+        if state.selected == nil || !model.scenes.contains(where: { $0.id == state.selected }) {
+            let u = model.stage.currentDisplay() ?? model.profile.main?.uuid
+            state.selected = u.flatMap { model.displayScenes(for: $0).entries.first?.id } ?? model.orderedScenes.scenes.first?.id
+        }
         if state.previewDisplay.flatMap({ model.profile.display(uuid: $0) }) == nil {
             state.previewDisplay = model.stage.currentDisplay() ?? model.profile.main?.uuid
         }
@@ -133,6 +136,8 @@ final class FrozenView: NSImageView {
 struct StudioView: View {
     @ObservedObject var model: AppModel
     @ObservedObject var state: StudioState
+    @FocusState private var listFocused: Bool
+    @State private var dropTarget: String?
 
     var body: some View {
         HStack(spacing: 0) {
@@ -185,58 +190,100 @@ struct StudioView: View {
     var current: WorkContext? { model.contexts.first { $0.id == state.selected } }
 
     /// 场景按所属的屏分组：笔记本、扩展屏1…，没归屏的放最后
-    var groups: [(title: String, scenes: [WorkContext])] {
+    var groups: [(title: String, scenes: [DisplaySceneEntry])] {
         let present = Set(model.profile.roleMap.keys)
         let roles = Set(model.scenes.compactMap(\.home)).union(present).sorted { DisplayProfile.roleOrder($0) < DisplayProfile.roleOrder($1) }
-        var out: [(String, [WorkContext])] = roles.compactMap { r in
-            let list = model.scenes.filter { $0.home == r }
+        var out: [(String, [DisplaySceneEntry])] = roles.compactMap { r in
+            let list = model.sceneEntries(inRole: r)
             guard !list.isEmpty || present.contains(r) else { return nil }
             let d = model.profile.display(forRole: r)
             return ("\(DisplayProfile.roleName(r))\(d.map { $0.isBuiltin ? "" : " · \($0.name.prefix(12))" } ?? " · 没接")", list)
         }
-        let loose = model.scenes.filter { $0.home == nil }
+        let loose = model.sceneEntries(inRole: nil)
         if !loose.isEmpty { out.append(("还没归屏", loose)) }
         return out
     }
 
     // MARK: 左：场景列表
 
+    private var sceneRows: some View {
+        let sections = groups
+        return VStack(spacing: 4) {
+            ForEach(sections, id: \.title) { g in
+                Text(g.title).font(.system(size: 11, weight: .bold)).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 6).padding(.horizontal, 4)
+                ForEach(g.scenes) { entry in
+                    if let number = entry.number {
+                        sceneRow(entry)
+                            .contextMenu {
+                                Button("移到本屏首位") { model.pinSceneToTop(entry.id, inRole: entry.scene.home) }
+                                    .disabled(number == 1)
+                            }
+                            .dropDestination(for: String.self) { items, _ in
+                                guard items.count == 1, let payload = items.first, payload.hasPrefix("scene:") else { return false }
+                                let id = String(payload.dropFirst("scene:".count))
+                                return model.moveScene(id, toIndex: number - 1, inRole: entry.scene.home)
+                            } isTargeted: { over in
+                                if over { dropTarget = entry.id }
+                                else if dropTarget == entry.id { dropTarget = nil }
+                            }
+                    } else { sceneRow(entry) }
+                }
+            }
+        }
+        .focusable().focused($listFocused).focusEffectDisabled()
+        .onKeyPress(keys: [.upArrow, .downArrow], phases: [.down, .repeat]) { press in
+            guard press.modifiers.intersection([.option, .control, .command, .shift]) == .option,
+                  state.pickSlot == nil, let c = current, c.home != nil, c.autoSolo != true else { return .ignored }
+            model.moveSceneByOffset(c.id, delta: press.key == .upArrow ? -1 : 1, inRole: c.home)
+            return .handled
+        }
+    }
+
+    private func sceneRow(_ entry: DisplaySceneEntry) -> some View {
+        let c = entry.scene
+        let selected = state.selected == c.id
+        let on = model.showingOn(c.id)
+        return HStack(spacing: 5) {
+            if let n = entry.number {
+                HStack(spacing: 3) {
+                    Image(systemName: "line.3.horizontal").font(.system(size: 10)).foregroundStyle(.secondary)
+                    Text(String(format: "%02d", n)).font(.system(size: 12, weight: .bold, design: .monospaced))
+                }
+                .padding(.vertical, 5).contentShape(Rectangle())
+                .draggable("scene:\(c.id)") { Text("\(n)  \(c.emoji) \(c.name)").padding(6) }
+                .help("拖到同屏的另一行调序，或选中后按 ⌥↑ / ⌥↓")
+            }
+            Text(c.emoji).font(.system(size: 15))
+            VStack(alignment: .leading, spacing: 1) {
+                Text(c.name).font(.system(size: 12, weight: selected ? .bold : .medium)).lineLimit(1)
+                let badge = c.autoSolo == true ? "自动" : c.plan?.first?.layout.title ?? ""
+                Text("\(badge) · \(entry.availability.label)").font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 0)
+            if model.linkGroup(of: c.id) != nil { Text("🔗").font(.system(size: 10)).help("普通切换时带上绑定屏") }
+            if let on {
+                Circle().fill(Color.green).frame(width: 7, height: 7)
+                    .help("正在\(model.profile.display(uuid: on)?.name ?? "屏幕")上显示")
+            }
+        }
+        .padding(.horizontal, 7).padding(.vertical, 6)
+        .background(RoundedRectangle(cornerRadius: 8).fill(selected ? Color.accentColor.opacity(0.25) : Color.clear))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(dropTarget == c.id ? Color.accentColor : .clear))
+        .contentShape(Rectangle())
+        .onTapGesture { state.selected = c.id; listFocused = true }
+        .id(c.id)
+    }
+
     var sidebar: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("场景").font(.system(size: 18, weight: .heavy, design: .rounded)).padding(.horizontal, 14)
-            Text("场景就是你的桌面：每个场景归一块屏，在哪块屏切就只换那块屏的场景（\(model.settings.sceneTrigger.display) / ⌃← →）").font(.system(size: 10)).foregroundStyle(.secondary)
+            Text("拖动编号或按 ⌥↑ / ⌥↓ 调整本屏顺序，右键可移到首位。换屏请用「属于」。").font(.system(size: 10)).foregroundStyle(.secondary)
                 .padding(.horizontal, 14).fixedSize(horizontal: false, vertical: true)
+            ScrollViewReader { proxy in
             ScrollView {
                 VStack(spacing: 4) {
-                    ForEach(groups, id: \.title) { g in
-                    if groups.count > 1 {
-                        Text(g.title).font(.system(size: 11, weight: .bold)).foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 6).padding(.horizontal, 4)
-                    }
-                    ForEach(g.scenes) { c in
-                        let sel = c.id == state.selected
-                        let on = model.sceneShowing(c)
-                        HStack(spacing: 8) {
-                            Text(c.emoji).font(.system(size: 16))
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(c.name).font(.system(size: 12, weight: sel ? .bold : .medium)).lineLimit(1)
-                                let n = c.plan?.first?.members.filter { !$0.bundleID.isEmpty }.count ?? 0
-                                Text("\(c.plan?.first?.layout.title ?? "") · \(n) 个窗口" + (model.sceneDormant(c) ? " · 都没开（切换器里先不列）" : "")).font(.system(size: 10)).foregroundStyle(.secondary)
-                            }
-                            Spacer(minLength: 0)
-                            if model.linkGroup(of: c.id) != nil { Text("🔗").font(.system(size: 10)).help("绑着别的屏：切到它时一起切") }
-                            if let on {
-                                Text(model.profile.display(uuid: on).map { $0.isBuiltin ? "笔记本" : String($0.name.prefix(6)) } ?? "")
-                                    .font(.system(size: 9, weight: .bold)).foregroundStyle(.white)
-                                    .padding(.horizontal, 5).padding(.vertical, 2).background(Capsule().fill(Color.green.opacity(0.8)))
-                            }
-                        }
-                        .padding(.horizontal, 10).padding(.vertical, 7)
-                        .background(RoundedRectangle(cornerRadius: 8).fill(sel ? Color.accentColor.opacity(0.25) : Color.clear))
-                        .contentShape(Rectangle())
-                        .onTapGesture { state.selected = c.id }
-                    }
-                    }
+                    sceneRows
                     if !model.trash.isEmpty {
                         HStack {
                             Text("🗑 最近收掉的（7 天内能找回）").font(.system(size: 11, weight: .bold)).foregroundStyle(.secondary)
@@ -293,8 +340,11 @@ struct StudioView: View {
                 }
                 .padding(.horizontal, 8)
             }
+            .onChange(of: state.selected, initial: true) { _, id in if let id { proxy.scrollTo(id) } }
+            .onChange(of: model.sceneOrder) { _, _ in if let id = state.selected { proxy.scrollTo(id) } }
+            }
             VStack(spacing: 6) {
-                Button { state.selected = model.createScene(on: state.previewDisplay) } label: { Label("新场景", systemImage: "plus").frame(maxWidth: .infinity) }
+                Button { if let id = model.createScene(on: state.previewDisplay) { state.selected = id } } label: { Label("新场景", systemImage: "plus").frame(maxWidth: .infinity) }
                     .controlSize(.large)
                 let autoCount = model.contexts.filter { $0.autoSolo == true }.count
                 if autoCount > 0 {
@@ -367,11 +417,10 @@ struct StudioView: View {
                             Text("\(l.emoji) \(l.title)").tag(l.rawValue)
                         }
                     }.frame(width: 165).controlSize(.small).help("为这个场景指定专属背景氛围（切到它时自动生效）")
-                    if model.profile.displays.count > 1 || c.home.map({ model.profile.display(forRole: $0) == nil }) == true {
+                    if c.home == nil || model.profile.displays.count > 1 || c.home.map({ model.profile.display(forRole: $0) == nil }) == true {
                         let roles = Set(model.profile.roleMap.keys).union([c.home].compactMap { $0 }).sorted { DisplayProfile.roleOrder($0) < DisplayProfile.roleOrder($1) }
                         Picker("属于", selection: Binding(get: { c.home ?? "" }, set: { r in
-                            model.moveScene(c.id, to: r)
-                            if let u = model.profile.display(forRole: r)?.uuid { state.previewDisplay = u }
+                            if model.moveScene(c.id, to: r), let u = model.profile.display(forRole: r)?.uuid { state.previewDisplay = u }
                         })) {
                             if c.home == nil { Text("还没归屏").tag("") }
                             ForEach(roles, id: \.self) { r in

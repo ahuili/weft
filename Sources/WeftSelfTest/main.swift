@@ -894,6 +894,8 @@ do {
           delta?.combos.first?.name != combo.name && delta?.combos.first?.id != combo.id, "跨屏同名提案只生成新的场景及组合")
     var db = ContextDB()
     db.contexts = [old, blank] + (delta?.contexts ?? [])
+    db.sceneOrder = SceneOrder(db.contexts, ids: [blank.id, old.id]).ids
+    check(db.sceneOrder == [blank.id, old.id] + (delta?.contexts.map(\.id) ?? []), "AI 新增场景只在展示序列尾部追加，保留旧模板和叠层的序位")
     db.combos = [combo] + (delta?.combos ?? [])
     let library = Store(dir: tmp.appendingPathComponent("ai-scenes"))
     check(library.save(db, "contexts.json") && library.load(ContextDB.self, "contexts.json")?.contexts.prefix(2) == [old, blank]
@@ -1944,6 +1946,239 @@ do {
         ["Display Identifier": "Main", "Current Space": ["ManagedSpaceID": 9, "type": 4]]
     ], allDisplays: ["upper", "lower"])
     check(shared.fullscreen == ["upper", "lower"] && shared.ids.values.allSatisfy { $0 == 9 }, "P2-7 共用 Space 时全屏状态覆盖所有显示器")
+}
+
+// MARK: - Wave 2：每屏固定编号、工作台调序、精确直达与卡片预取
+
+func numberedScene(_ id: String, role: String? = "ext1", window: WindowInfo? = nil) -> WorkContext {
+    let m = window.map(ContextResolver.member) ?? WorkContext.Member(bundleID: "test.\(id)", title: "")
+    var c = WorkContext(id: id, name: id, emoji: "", color: 0, members: [m])
+    c.home = role
+    c.plan = [ScenePlacement(displayUUID: role.flatMap { both.display(forRole: $0)?.uuid },
+                             displayIndex: role == "ext1" ? 1 : 0, spec: StageSpec(.full), members: [m])]
+    return c
+}
+
+do {
+    let store = Store(dir: tmp.appendingPathComponent("scene-order"))
+    let name = "contexts.json"
+    let a = numberedScene("a", window: ws[0]), b = numberedScene("b", window: ws[1]), c = numberedScene("c")
+    let x = numberedScene("x", role: "laptop"), y = numberedScene("y", role: "laptop")
+    var auto = numberedScene("auto")
+    auto.autoSolo = true
+    let loose = numberedScene("loose", role: nil)
+    var note = numberedScene("note")
+    note.plan = nil
+    let original = [a, x, auto, b, loose, note, y, c]
+    var db = ContextDB()
+    db.contexts = original
+    db.pinned = [a.members[0]]
+    db.lastShowing = ["laptop": x.id]
+    let encoder = JSONEncoder(), decoder = JSONDecoder()
+    let legacy = try encoder.encode(db)
+    let old = try decoder.decode(ContextDB.self, from: legacy)
+    let order = SceneOrder(old.contexts, ids: old.sceneOrder)
+    check(!String(decoding: legacy, as: UTF8.self).contains("sceneOrder") &&
+          order.ids == ["a", "x", "auto", "b", "loose", "y", "c"], "旧库无展示顺序时按原数组列出单屏场景，跳过没有 plan 的事情")
+    db.sceneOrder = ["gone", "b", "b", "note", "a", "a"]
+    let cleaned = try decoder.decode(ContextDB.self, from: encoder.encode(db))
+    check(cleaned.sceneOrder == ["b", "a", "x", "auto", "loose", "y", "c"] && cleaned.contexts == original,
+          "解码去重、去失效 ID、尾补缺项，不调整弱匹配输入")
+    let dragged = order.moving("c", inRole: "ext1", toIndex: { _ in 1 })
+    check(dragged == ["a", "x", "auto", "c", "loose", "y", "b"], "跨过其他角色和自动项拖排，只填回本组原位置")
+    let pinned = SceneOrder(original, ids: dragged).moving("c", inRole: "ext1", toIndex: { _ in 0 })
+    check(pinned == ["c", "x", "auto", "a", "loose", "y", "b"], "右键移首只调整本屏正式场景")
+    let moved = SceneOrder(original, ids: pinned)
+    check(moved.moving("c", inRole: "ext1", toIndex: { $0 + 1 }) == dragged &&
+          moved.moving("c", inRole: "ext1", toIndex: { $0 - 1 }) == nil, "键盘上下移一行，首行上移无操作")
+    check(moved.moving("x", inRole: "ext1", toIndex: { _ in 1 }) == nil &&
+          moved.moving("auto", inRole: "ext1", toIndex: { _ in 1 }) == nil &&
+          moved.moving("loose", inRole: nil, toIndex: { _ in 0 }) == nil, "拒绝跨屏拖入、自动项及未归屏项调序")
+    func group(_ order: SceneOrder, _ role: String) -> [String] {
+        order.entries(inRole: role, availability: { _ in .ready }).filter { $0.number != nil }.map(\.id)
+    }
+    check(group(moved, "laptop") == ["x", "y"] && group(moved, "ext1") == ["c", "a", "b"], "另一屏的 1、2 号完全保留")
+    db.sceneOrder = pinned
+    check(store.save(db, name), "展示顺序随原库一次写入临时目录")
+    let reloaded = store.load(ContextDB.self, name)
+    check(reloaded?.sceneOrder == pinned && reloaded?.contexts == original && reloaded?.pinned == db.pinned &&
+          reloaded?.lastShowing == db.lastShowing, "重读后展示序位稳定，成员、原序、固定记录和上次归屏不变")
+    let chrome = ws.filter { $0.bundleID == ws[0].bundleID }
+    func weakAssignments(_ contexts: [WorkContext]) -> [String: UInt32] {
+        let chromeScenes = contexts.filter { $0.members.first?.bundleID == ws[0].bundleID }
+        let weak = WorkContext.Member(bundleID: ws[0].bundleID, title: "")
+        let result = ContextResolver.resolveAll(chromeScenes.map { _ in [weak] }, in: chrome)
+        return Dictionary(uniqueKeysWithValues: zip(chromeScenes.map(\.id), result.windows.compactMap { $0[0] }))
+    }
+    check(weakAssignments(reloaded?.contexts ?? []) == ["a": 11, "b": 12],
+          "调序并重读后多扇 Chrome 的弱匹配仍由原先的 a、b 依次领取")
+    var changed = original
+    changed[0].home = "laptop"
+    let regrouped = SceneOrder(changed, ids: moved.ids.filter { $0 != "a" })
+    check(group(regrouped, "laptop") == ["x", "y", "a"] && group(regrouped, "ext1") == ["c", "b"], "改归属追加到目标组末尾")
+    let deleted = SceneOrder(original.filter { $0.id != "c" }, ids: moved.ids)
+    check(group(SceneOrder(original, ids: deleted.ids), "ext1") == ["a", "b", "c"], "删除后找回追加到末尾")
+    changed = original
+    changed[0].name = "替换内容"
+    check(SceneOrder(changed + [numberedScene("d")], ids: moved.ids).ids == moved.ids + ["d"], "新建追加、替换保留原 ID 和位置")
+    let file = store.dir.appendingPathComponent(name)
+    let before = try Data(contentsOf: file)
+    db.contexts[0].plan?[0].ratio = .nan
+    db.sceneOrder = dragged
+    check(!store.save(db, name) && (try? Data(contentsOf: file)) == before && store.load(ContextDB.self, name)?.sceneOrder == pinned,
+          "写入失败原件和旧序仍可读取")
+    let bad = Data(#"{"contexts":[],"pinned":[],"sceneOrder":42}"#.utf8)
+    try bad.write(to: file)
+    _ = store.loadResult(ContextDB.self, name, protectOnFailure: true)
+    check(store.isReadOnly(name) && !store.save(cleaned, name) && (try? Data(contentsOf: file)) == bad,
+          "展示字段损坏走坏库保护，调序也不能覆盖原件")
+} catch { check(false, "测试场景顺序时出错 \(error)") }
+
+do {
+    let f = FakeWindows(ws, both)
+    let st = batchStage(f, "numbered-availability")
+    let u = external.uuid, v = laptop.uuid
+    let first = numberedScene("工作", window: ws[0])
+    let asleep = numberedScene("休眠")
+    let third = numberedScene("浏览", window: ws[1])
+    let hidden = numberedScene("隐藏", window: ws[3])
+    let loose = numberedScene("未归屏", role: nil)
+    let visiting = numberedScene("借住", role: "ext2")
+    var automatic = numberedScene("自动")
+    automatic.autoSolo = true
+    var blank = numberedScene("空模板")
+    blank.plan?[0].members = []
+    blank.members = []
+    let lower = numberedScene("下屏", role: "laptop", window: ws[4])
+    let order = SceneOrder([loose, first, automatic, visiting, asleep, third, lower, hidden, blank], ids: nil)
+    _ = f.hideApp(pid: ws[3].pid, bundleID: ws[3].bundleID)
+    f.omitHidden = true
+    func status(_ c: WorkContext) -> DisplaySceneEntry.Availability {
+        let live = f.windows()
+        let ids = ContextResolver.resolveAll([c.members], in: live).windows[0]
+        return st.sceneAvailability(c.plan![0], ids: ids, on: u, live: live, away: false)
+    }
+    let entries = order.entries(inRole: "ext1", guests: { $0.home == nil || $0.home == "ext2" }, availability: status)
+    let list = DisplaySceneList(display: u, role: "ext1", entries: entries)
+    check(list.numbered(2)?.availability == .wakeable(hidden: false) && list.numbered(3)?.id == third.id,
+          "第 2 号没开，第 3 号仍是第 3 号")
+    check(list.numbered(4)?.availability == .wakeable(hidden: true) && list.numbered(5)?.availability == .emptyTemplate,
+          "原生隐藏且 AX 漏报的 App 和空模板都保留编号")
+    check(entries.suffix(3).map(\.id) == [loose.id, visiting.id, automatic.id] && entries.suffix(3).allSatisfy { $0.number == nil }
+          && !entries.contains { $0.id == lower.id }, "未归属、借住和旧自动项在尾部，不挤占正式号，也不列已连接的另一屏")
+    check(list.hudEntries.compactMap(\.number) == [1, 3, 4], "HUD 跳过休眠和空模板，不压缩编号，允许唤回原生隐藏 App")
+    check(list.directMatches("#")?.compactMap(\.number) == [1, 2, 3, 4, 5] && list.directMatches("#借住") == [],
+          "# 模式只列本屏正式项")
+    check(list.selection(id: asleep.id, live: list, current: nil, direct: true, confirmed: false) == .blocked(.wakeable(hidden: false))
+          && list.selection(id: asleep.id, live: list, current: nil, direct: true, confirmed: true) == .single(asleep, wakeDormant: true),
+          "数字命中休眠项先确认，回车只唤醒原 ID")
+    check(list.selection(id: hidden.id, live: list, current: hidden.id, direct: true, confirmed: false) == .single(hidden, wakeDormant: false),
+          "当前绑定的窗口若已隐藏仍应走原生唤回，不按活跃场景忽略或冷启动")
+    check(list.selection(id: blank.id, live: list, current: nil, direct: true, confirmed: true) == .blocked(.emptyTemplate)
+          && list.selection(id: visiting.id, live: list, current: nil, direct: true, confirmed: true) == .blocked(.changed),
+          "空模板与临时借住均不能被数字直接执行")
+    let noReady = DisplaySceneList(display: u, role: "ext1", entries: entries.filter { $0.id == asleep.id || $0.id == blank.id })
+    check(noReady.hudEntries.isEmpty && DisplaySceneList().hudEntries.isEmpty && !st.isActive,
+          "HUD 零候选不追加空桌面、不进入舞台")
+    f.wins[1].axAvailable = false
+    check(status(third) == .otherSpace, "其他 Space 的不可控窗不作休眠启动")
+    f.wins[1].axAvailable = true
+    f.wins[1].fixedSize = true
+    check(status(third) == .unavailable, "不可控窗口不列入可用卡")
+    f.wins[1].isMinimized = true
+    check(status(third) == .unavailable, "最小化不绕过已知固定尺寸限制")
+    f.wins[1].isMinimized = false
+    f.wins[1].fixedSize = false
+    st.applySlots([(v, StageSpec(.full), [31], [31: [12]])], switchingScene: true)
+    check(status(third) == .elsewhere && status(lower) == .elsewhere, "另一屏台上和栈底均不可借用")
+    let blocked = DisplaySceneList(display: u, role: "ext1", entries: order.entries(inRole: "ext1", availability: status))
+    check(list.selection(id: third.id, live: blocked, current: nil, direct: true, confirmed: true) == .blocked(.elsewhere),
+          "提交前按 ID 重新检查占用，不按可用列表下标跳别项")
+    let stack = ScenePlacement(displayUUID: u, displayIndex: 1, spec: StageSpec(.triple),
+                               members: [first.members[0], asleep.members[0], third.members[0]])
+    var plan = stack
+    plan.stacks = [[], [], [ContextResolver.member(ws[5])]]
+    var used = st.occupiedOutside([u])
+    let preview = plan.resolvedSlots([11, nil, 12, 41], used: &used) { _ in true }
+    check(preview.slots == [11, nil, 41] && preview.stacks.isEmpty, "卡片保留中间空格，他屏占用的顶层由栈底补上")
+    used = []
+    let actual = plan.resolvedSlots([11, 31, 12, 41], used: &used) { $0 != 31 }
+    check(actual.slots == [11, nil, 12] && actual.stacks[12] == [41], "预览与落位共用窗口过滤和叠层顺序")
+}
+
+do {
+    let u = external.uuid, v = laptop.uuid
+    let twenty = (1...20).map { n -> WorkContext in
+        var c = numberedScene("s\(n)", window: n == 12 ? ws[1] : ws[0])
+        c.name = n == 12 ? "Chrome 个人" : "调试 \(n)"
+        return c
+    }
+    func list(_ scenes: [WorkContext], order: [String]? = nil, display: String = u) -> DisplaySceneList {
+        let entries = SceneOrder(scenes, ids: order).entries(inRole: "ext1", availability: { _ in .ready })
+        return DisplaySceneList(display: display, role: "ext1", entries: entries)
+    }
+    let frozen = list(twenty)
+    func digit(_ text: String, _ query: String = "", modified: Bool = false, marked: Bool = false) -> Int? {
+        DisplaySceneList.quickNumber(text, query: query, modified: modified, marked: marked)
+    }
+    check((1...9).allSatisfy { digit(String($0)) == $0 } && digit("0") == nil && digit("12") == nil,
+          "空栏单键仅匹配 1–9")
+    check(digit("1", "#") == nil && digit("2", "#1") == nil && digit("1", " ") == nil && digit("1", "字") == nil,
+          "连续输入 #12 不提前提交，非空搜索也不抢数字")
+    check(digit("3", modified: true) == nil && digit("3", marked: true) == nil,
+          "带修饰键和输入法组合态不触发直达")
+    check(frozen.directMatches("12") == nil && frozen.directMatches("#1")?.map(\.id) == ["s1"] &&
+          frozen.directMatches("#12")?.map(\.id) == ["s12"], "#1、#12 精确命中不同 ID，普通输入不进入 # 模式")
+    check(frozen.directMatches("#调试")?.count == 19 && frozen.directMatches("#ts")?.count == 19,
+          "本屏关键词和拼音搜索均超过四项，结果不截断")
+    let ten = list(Array(twenty.prefix(10)))
+    check(ten.directMatches("#12") == [] && ten.directMatches("#0") == [] && ten.directMatches("#99999999999999999999999") == [],
+          "本屏无 12 号、零号、超范围数字都不回落到任意名称或推荐窗口")
+    let split = twenty.enumerated().map { i, scene in
+        var c = scene
+        if i >= 12 { c.home = "laptop" }
+        return c
+    }
+    let laptopList = DisplaySceneList(display: v, role: "laptop",
+                                      entries: SceneOrder(split, ids: nil).entries(inRole: "laptop", availability: { _ in .ready }))
+    check(list(split).numbered(12)?.id == "s12" && laptopList.numbered(1)?.id == "s13" && laptopList.directMatches("#12") == [],
+          "同一库上屏 12 项、下屏 8 项，各自从 1 起算，下屏不借上屏第 12 号")
+    let reversed = list(twenty, order: twenty.reversed().map(\.id))
+    let target = twenty[11]
+    check(frozen.refreshed(from: reversed).numbered(12)?.id == target.id && reversed.numbered(12)?.id != target.id,
+          "面板期间重排不偷换编号映射，下次打开才使用新序")
+    check(frozen.selection(id: target.id, live: reversed, current: nil, direct: true, confirmed: false) == .single(target, wakeDormant: false)
+          && frozen.selection(id: target.id, live: reversed, current: nil, direct: false, confirmed: false) == .browse(target, wakeDormant: false),
+          "精确直达单屏，普通浏览保留联动")
+    check(frozen.selection(id: target.id, live: frozen, current: target.id, direct: true, confirmed: false) == .current,
+          "重选当前工作区不触发往返或联动")
+    var moved = twenty
+    moved[11].home = "laptop"
+    check([list(moved), list(twenty.filter { $0.id != target.id }), list(twenty, display: "changed")].allSatisfy {
+        frozen.selection(id: target.id, live: $0, current: nil, direct: true, confirmed: true) == .blocked(.changed)
+    }, "改归属、删除和换显示器均取消原选择，绝不切到新第 12 项")
+    check(frozen.refreshed(from: list(moved)).selection(id: target.id, live: frozen, current: nil, direct: true, confirmed: true) == .blocked(.changed),
+          "选中项消失后又恢复，已取消的选择不能自行生效")
+    let f = FakeWindows(ws, both)
+    let st = batchStage(f, "numbered-jump")
+    st.applySlots([(v, StageSpec(.full), [21], [21: [31]]), (u, StageSpec(.focus), [11], [:])], switchingScene: true)
+    let lower = st.stages[v], generation = st.layoutGeneration[v]
+    f.log.removeAll()
+    if let id = frozen.directMatches("#12")?.first?.id,
+       case .single(let scene, _) = frozen.selection(id: id, live: reversed, current: "s1", direct: true, confirmed: false) {
+        let applied = st.applySlots([(u, scene.plan![0].spec, scene.members.map(\.lastWindowID), [:])], switchingScene: true, keepOthers: true)
+        check(applied == [u] && st.stages[u]?.windows == [12] && st.stages[v] == lower && st.layoutGeneration[v] == generation &&
+              !f.log.contains { $0.contains(" 21") || $0.contains(" 31") }, "#12 实际落位上屏，另一屏微信和栈底不改框、不切焦、不重排")
+    } else { check(false, "#12 必须选中单屏操作") }
+    f.log.removeAll()
+    check(st.applySlots([(u, StageSpec(.full), [41], [:])], switchingScene: true, keepOthers: true).isEmpty &&
+          st.stages[u]?.windows == [12] && f.log.isEmpty, "落位前最后一次枚举发现窗口在下屏，拒绝借走未接管的窗口")
+    let forward = DisplaySceneList.previewOrder(count: 20, index: 0, direction: 1)
+    let backward = DisplaySceneList.previewOrder(count: 20, index: 0, direction: -1)
+    check(forward.prefix(6) == [0, 1, 19, 2, 18, 3] && backward.prefix(6) == [0, 19, 1, 18, 2, 17],
+          "20 卡首批仅当前及前后两张，下一批优先滑动方向")
+    check(forward.count == 20 && Set(forward) == Set(0..<20) && DisplaySceneList.previewOrder(count: 2, index: 1, direction: -1) == [1, 0]
+          && DisplaySceneList.previewOrder(count: 0, index: 0, direction: 1).isEmpty, "预取环绕去重，小列表无越界")
 }
 
 print("\n离线测试：\(passes) 通过，\(failures) 失败")

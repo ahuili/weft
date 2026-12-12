@@ -2,6 +2,28 @@ import AppKit
 import SwiftUI
 import WeftCore
 
+extension NSEvent {
+    func sceneNumber(query: String, marked: Bool) -> Int? {
+        let modifiers = modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting(.numericPad)
+        return DisplaySceneList.quickNumber(characters, query: query, modified: !modifiers.isEmpty, marked: marked)
+    }
+}
+
+extension DisplaySceneEntry.Availability {
+    var label: String {
+        switch self {
+        case .ready: return "就绪"
+        case .wakeable(true): return "已隐藏 · 可唤醒"
+        case .wakeable(false): return "未开"
+        case .elsewhere: return "已在他屏或窗口被占用"
+        case .otherSpace: return "在其他系统桌面"
+        case .emptyTemplate: return "空模板 · 请先在工作台添加窗口"
+        case .unavailable: return "暂无可控窗口"
+        case .changed: return "场景或屏幕已变化，请重新打开"
+        }
+    }
+}
+
 // MARK: - 场景：Weft 的「桌面」
 //
 // 一个场景 = 一块屏上的一个版式 + 几个窗口。场景不绑屏幕：摆到哪块屏都行，每块屏各自切换，自由组合。
@@ -51,15 +73,6 @@ extension AppModel {
         return Set(a.ids.indices.compactMap { (!sureOnly || a.sure[$0]) ? a.ids[$0] : nil })
     }
 
-    /// 一格 = 一摞：这一格所有成员在 sceneMembers 摊平后的下标，从最底下到最上面
-    func pileIndices(_ pl: ScenePlacement, _ j: Int) -> [Int] {
-        guard pl.members.indices.contains(j) else { return [] }
-        let st = pl.stacks ?? []
-        let off = pl.members.count + st.prefix(j).reduce(0) { $0 + $1.count }
-        let under = j < st.count ? Array(off..<(off + st[j].count)) : []
-        return under + [j]
-    }
-
     /// 场景每个格子现在对应哪个窗口。
     /// 一格叠着几个窗口时，最上面那个没开（它的 App 退了）就由下面还开着的顶上：这一格不能因为退了一个 App 就算没了
     func sceneSlots(_ c: WorkContext) -> [SceneSlot] {
@@ -68,16 +81,21 @@ extension AppModel {
         return pl.members.enumerated().map { j, m in
             // bundleID 为空 = 这一格故意空着
             if m.bundleID.isEmpty { return SceneSlot(member: m, window: nil) }
-            for k in pileIndices(pl, j).reversed() where k < a.ids.count {
+            for k in pl.pileIndices(j).reversed() where k < a.ids.count {
                 if let w = a.ids[k].flatMap({ window($0) }) { return SceneSlot(member: m, window: w, sure: k < a.sure.count ? a.sure[k] : true) }
             }
             return SceneSlot(member: m, window: nil)
         }
     }
 
-    /// 去掉已经关掉的窗口（故意空着的格子留着）：卡片上画的、摆出来的都是这些
-    func liveSlots(_ c: WorkContext) -> [SceneSlot] {
-        sceneSlots(c).filter { $0.window != nil || $0.member.bundleID.isEmpty }
+    /// 缩略图和真实落位走同一份栈、空格与可控性判断。
+    func liveSlots(_ c: WorkContext, on display: String? = nil) -> [SceneSlot] {
+        guard let pl = c.plan?.first else { return [] }
+        var used = display.map { stage.occupiedOutside([$0]) } ?? []
+        guard let p = placement(c, on: display ?? "", used: &used) else { return [] }
+        return p.slots.enumerated().map { j, id in
+            SceneSlot(member: pl.members[j], window: id.flatMap(window))
+        }
     }
 
     // MARK: 场景归屏
@@ -94,10 +112,53 @@ extension AppModel {
     /// 场景所属的屏现在没接（拔掉了）：这时它可以临时摆到别的屏上
     func homeAway(_ c: WorkContext) -> Bool { c.home != nil && homeDisplay(c) == nil }
 
-    /// 某块屏的场景切换器里列哪些：自己的场景，再加上「所属的屏没接」的场景（临时借住）。
+    var orderedScenes: SceneOrder { SceneOrder(contexts, ids: sceneOrder) }
+
+    /// 工作台按角色查看，面板按实际屏幕查看。编号先于任何可用性筛选。
+    func sceneEntries(inRole role: String?, includingGuests: Bool = false) -> [DisplaySceneEntry] {
+        let roles = profile.roleMap
+        let display = role.flatMap { roles[$0] }
+        let away = display.map { stage.awayDisplays().contains($0) } ?? false
+        let waking = wakingScene
+        return orderedScenes.entries(inRole: role, guests: { c in
+            includingGuests && c.home.flatMap { roles[$0] } == nil
+        }) { c in
+            if let u = showingOn(c.id), u != display { return .elsewhere }
+            if waking.contains(where: { $0.key != display && $0.value == c.id }) { return .elsewhere }
+            guard let pl = c.plan?.first else { return .emptyTemplate }
+            return stage.sceneAvailability(pl, ids: sceneAssignment(c).ids, on: display, live: windows, away: away)
+        }
+    }
+
+    func displayScenes(for u: String) -> DisplaySceneList {
+        guard let role = role(of: u) else { return DisplaySceneList(display: u) }
+        let entries = sceneEntries(inRole: role, includingGuests: true).filter { !($0.scene.autoSolo == true && $0.scene.members.isEmpty) }
+        return DisplaySceneList(display: u, role: role, entries: entries)
+    }
+
+    /// 所有面板按打开时的 ID 提交。试摆期间 showingScene 仍指向旧场景，必须真正落位才恢复写回。
+    func selectScene(_ id: String, in list: DisplaySceneList, direct: Bool, confirmed: Bool) {
+        refresh(captureThumbs: false)
+        let u = list.display
+        let current = pausedSceneWrites.contains(u) || wakingScene[u] != nil ? nil : showingScene[u]
+        switch list.selection(id: id, live: displayScenes(for: u), current: current, direct: direct, confirmed: confirmed) {
+        case .current: return
+        case .blocked(let status):
+            Toast.show(status.needsLaunch ? "场景已休眠 · 请在命令栏确认唤醒" : status.label)
+        case .single(let c, let wake):
+            let linked = linkGroup(of: id) != nil
+            if applyScene(c, on: u, keepOthers: true, wakeDormant: wake, refreshed: true), linked {
+                let message = wakingScene[u] == id ? "正在唤醒「\(c.name)」" : "\(c.emoji) \(c.name)"
+                Toast.show(message + " · 仅切本屏", seconds: 1.6)
+            }
+        case .browse(let c, let wake):
+            switchScene(c, on: u, wakeDormant: wake, refreshed: true)
+        }
+    }
+
+    /// 侧栏、最近使用和往返沿用各自的筛选规则。
     func switcherScenes(for u: String) -> [WorkContext] {
-        scenes.filter { belongs($0, to: u) } + scenes.filter { homeAway($0) }
-            .sorted { DisplayProfile.roleOrder($0.home ?? "") < DisplayProfile.roleOrder($1.home ?? "") }
+        displayScenes(for: u).entries.map(\.scene)
     }
 
     /// 场景里是否有处于原生隐藏（⌘H）状态的正在运行 App（如微信 4.x 在隐藏时 AX 会报 0 窗口，但它其实开着！）
@@ -122,22 +183,51 @@ extension AppModel {
 
     /// 老场景还没归屏的：按它上次摆的那块屏归（那块屏现在接着才认得出来）
     func assignHomes() {
-        var changed = false
+        var moved = Set<String>()
         for i in contexts.indices where contexts[i].home == nil && contexts[i].plan?.count == 1 {
             let u = showingOn(contexts[i].id) ?? contexts[i].plan?.first?.displayUUID
-            if let u, let r = profile.role(of: u) { contexts[i].home = r; changed = true }
+            if let u, let r = profile.role(of: u) { contexts[i].home = r; moved.insert(contexts[i].id) }
         }
-        if changed { saveContexts() }
+        if !moved.isEmpty, !saveContexts(order: sceneOrder.filter { !moved.contains($0) }) {
+            for i in contexts.indices where moved.contains(contexts[i].id) { contexts[i].home = nil }
+        }
     }
 
     /// 把场景换到另一块屏（之后它就只出现在那块屏的切换器里）
-    func moveScene(_ id: String, to r: String) {
-        guard let i = contexts.firstIndex(where: { $0.id == id }), contexts[i].home != r else { return }
+    @discardableResult
+    func moveScene(_ id: String, to r: String) -> Bool {
+        guard !r.isEmpty, let i = contexts.firstIndex(where: { $0.id == id }), contexts[i].home != r else { return false }
+        let previous = contexts[i], last = roleShowing
         contexts[i].home = r
         contexts[i].autoSolo = nil
         for (k, v) in roleShowing where v == id && k != r { roleShowing[k] = nil }
-        saveContexts()
+        guard saveContexts(order: sceneOrder.filter { $0 != id }) else {
+            contexts[i] = previous
+            roleShowing = last
+            return false
+        }
+        for (u, pending) in stage.pendingScenes where pending.sceneID == id && role(of: u) != r {
+            stage.cancelSelection(on: u, keepingTemp: true)
+        }
         Toast.show("\(contexts[i].emoji) 「\(contexts[i].name)」以后归\(DisplayProfile.roleName(r))", seconds: 1.6)
+        return true
+    }
+
+    @discardableResult
+    func moveScene(_ id: String, toIndex index: Int, inRole role: String?) -> Bool {
+        guard let order = orderedScenes.moving(id, inRole: role, toIndex: { _ in index }) else { return false }
+        return saveContexts(order: order)
+    }
+
+    @discardableResult
+    func moveSceneByOffset(_ id: String, delta: Int, inRole role: String?) -> Bool {
+        guard let order = orderedScenes.moving(id, inRole: role, toIndex: { $0 + delta }) else { return false }
+        return saveContexts(order: order)
+    }
+
+    @discardableResult
+    func pinSceneToTop(_ id: String, inRole role: String?) -> Bool {
+        moveScene(id, toIndex: 0, inRole: role)
     }
 
     /// 这个场景现在摆在哪块屏上（台上正好是它的窗口）
@@ -156,35 +246,19 @@ extension AppModel {
 
     private func placement(_ c: WorkContext, on u: String, used: inout Set<UInt32>) -> (display: String, spec: StageSpec, slots: [UInt32?], stacks: [UInt32: [UInt32]])? {
         guard let pl = c.plan?.first else { return nil }
-        let a = sceneAssignment(c)
-        // 版式和位置照场景的来：每一格是一摞（从最底下到最上面），摆的是这一摞里现在开着的那几个，最上面那个开着的在顶上。
-        // 一摞全都没开（App 退了）/ 在别的系统桌面上：这一格空着等它回来，别的格子不往前挤（以前会挤，退一下 App 版式就乱了）
-        var slots: [UInt32?] = []
-        var stacks: [UInt32: [UInt32]] = [:]
-        for j in pl.members.indices.prefix(pl.layout.slots) {
-            var live: [UInt32] = []
-            if !pl.members[j].bundleID.isEmpty {
-                for k in pileIndices(pl, j) where k < a.ids.count {
-                    guard let id = a.ids[k], !used.contains(id), !live.contains(id), let w = window(id), w.axAvailable,
-                          !isFloating(w.bundleID), stage.stageable(w, inSavedScene: true) || w.isMinimized else { continue }
-                    live.append(id)
-                }
-            }
-            live.forEach { used.insert($0) }
-            slots.append(live.last)
-            if live.count > 1, let top = live.last { stacks[top] = Array(live.dropLast()) }
+        let resolved = pl.resolvedSlots(sceneAssignment(c).ids, used: &used) { id in
+            window(id).map(stage.usableInScene) == true
         }
-        while slots.last == .some(nil) { slots.removeLast() }
-        guard slots.contains(where: { $0 != nil }) else { return nil }
-        return (u, pl.spec, slots, stacks)
+        guard !resolved.slots.isEmpty else { return nil }
+        return (u, pl.spec, resolved.slots, resolved.stacks)
     }
 
     /// 只有实际写入成功的屏才改变 showingScene。等待窗口的屏保留原场景和原布局。
     @discardableResult
     func applyScene(_ c: WorkContext, on display: String?, quiet: Bool = false, keepOthers: Bool = false,
-                    wakeDormant: Bool = false, restoringTemp: Bool = false) -> Bool {
+                    wakeDormant: Bool = false, restoringTemp: Bool = false, refreshed: Bool = false) -> Bool {
         guard Permissions.accessibility else { Toast.show("需要先授予辅助功能权限"); return false }
-        refresh(captureThumbs: false)
+        if !refreshed { refresh(captureThumbs: false) }
         guard let u = display ?? homeDisplay(c) ?? stage.currentDisplay() ?? profile.main?.uuid else { return false }
         let away = sceneSlots(c).filter(\.elsewhere).count
         let n = applyMany([(c, u)], keepOthers: keepOthers, wakeDormant: wakeDormant, restoringTemp: restoringTemp)
@@ -244,10 +318,11 @@ extension AppModel {
         guard let i = contexts.firstIndex(where: { $0.id == c.id }), let pl = currentPlacement(u, preserving: contexts[i]) else {
             Toast.show("这块屏上还没有摆窗口"); return
         }
+        let old = contexts[i]
         contexts[i].plan = [pl]
         contexts[i].members = pl.members.filter { !$0.bundleID.isEmpty }
         contexts[i].autoSolo = nil
-        saveContexts()
+        guard saveContexts(order: sceneOrder) else { contexts[i] = old; return }
         Toast.show("✏️ 「\(c.name)」已更新为现在的摆法", seconds: 1.4)
     }
 
@@ -262,7 +337,7 @@ extension AppModel {
         c.plan = [pl]
         c.home = role(of: u)
         contexts.append(c)
-        saveContexts()
+        guard saveContexts(order: sceneOrder) else { contexts.removeLast(); return nil }
         Toast.show("🎬 存成场景「\(c.name)」", seconds: 1.4)
         return c
     }
@@ -306,7 +381,7 @@ extension AppModel {
         }
         let live = system.cachedWindows()
         for j in old.members.indices where !old.members[j].bundleID.isEmpty && j < pl.layout.slots {
-            for (p, k) in pileIndices(old, j).enumerated() where k < flat.count && !flat[k].bundleID.isEmpty {
+            for (p, k) in old.pileIndices(j).enumerated() where k < flat.count && !flat[k].bundleID.isEmpty {
                 let m = flat[k]
                 let w = assignment.ids[k].flatMap { window($0) }
                 if let w, here.contains(w.id) { continue }
@@ -327,6 +402,7 @@ extension AppModel {
         let t = name.trimmingCharacters(in: .whitespaces)
         guard !t.isEmpty else { return }
         if let i = contexts.firstIndex(where: { $0.id == id }) {
+            let old = contexts[i]
             // 名字开头是 emoji 的，拆出来当图标
             if let f = t.first, f.unicodeScalars.first?.properties.isEmoji == true, f.unicodeScalars.first!.value > 0x2000 {
                 contexts[i].emoji = String(f)
@@ -334,13 +410,23 @@ extension AppModel {
                 if !rest.isEmpty { contexts[i].name = rest }
             } else { contexts[i].name = t }
             contexts[i].autoSolo = nil
-        } else if let i = combos.firstIndex(where: { $0.id == id }) { combos[i].name = t }
-        saveContexts()
+            if !saveContexts(order: old.autoSolo == true ? sceneOrder.filter { $0 != id } : sceneOrder) { contexts[i] = old }
+        } else if let i = combos.firstIndex(where: { $0.id == id }) {
+            let old = combos[i].name
+            combos[i].name = t
+            if !saveContexts(order: sceneOrder) { combos[i].name = old }
+        }
     }
 
     func deleteSceneOrCombo(_ id: String) {
+        let oldContexts = contexts, oldTrash = trash, oldCombos = combos
         if contexts.contains(where: { $0.id == id }) { trashScenes([id]) } else { combos.removeAll { $0.id == id } }
-        saveContexts()
+        guard saveContexts(order: sceneOrder) else {
+            contexts = oldContexts
+            trash = oldTrash
+            combos = oldCombos
+            return
+        }
     }
 
     /// 所有场景用到的窗口（切换器要截图）
@@ -412,7 +498,7 @@ extension AppModel {
             stage.cancelSelection(on: u, keepingTemp: restoringTemp || keepOthers)
             let members = sceneMembers(c)
             guard let pl = c.plan?.first else { continue }
-            let included = Set(pl.members.indices.prefix(pl.layout.slots).flatMap { pileIndices(pl, $0) })
+            let included = Set(pl.members.indices.prefix(pl.layout.slots).flatMap(pl.pileIndices))
             let waiting = stage.wakeHiddenMembers(c.id, on: u, members: members, ids: sceneAssignment(c).ids,
                                                   live: windows, included: included, restoringTemp: restoringTemp, keepOthers: keepOthers)
             if !waiting && !sceneWindowSet(c).isEmpty { ready.append((c, u)); continue }
@@ -427,13 +513,13 @@ extension AppModel {
                 self.fillPending()
             }
         }
-        let result = placeScenes(ready)
-        for (c, u) in ready where result.contains(u) && settings.autoLaunchMissing { launchMissing(c) }
+        let result = placeScenes(ready, keepOthers: keepOthers)
+        for (c, u) in ready where result.contains(u) && settings.autoLaunchMissing { launchMissing(c, keepOthers: keepOthers) }
         return result.count
     }
 
     /// 这里不发起新唤醒，补位重试也不会延长原超时时间。
-    private func placeScenes(_ pairs: [(WorkContext, String)]) -> Set<String> {
+    private func placeScenes(_ pairs: [(WorkContext, String)], keepOthers: Bool = false) -> Set<String> {
         guard !pairs.isEmpty else { return [] }
         var used = stage.occupiedOutside(Set(pairs.map(\.1)))
         var list: [(display: String, spec: StageSpec, slots: [UInt32?], stacks: [UInt32: [UInt32]])] = []
@@ -449,7 +535,7 @@ extension AppModel {
             list.append(p)
         }
         guard !list.isEmpty else { return [] }
-        let applied = stage.applySlots(list, switchingScene: true)
+        let applied = stage.applySlots(list, switchingScene: true, keepOthers: keepOthers)
         guard !applied.isEmpty else { return [] }
         for (c, u) in pairs where applied.contains(u) { markShowing(c.id, on: u) }
         if !stageActive { beginStage() } else { stageChanged() }
@@ -471,6 +557,7 @@ extension AppModel {
     /// 你在某块屏上调整了窗口（换窗口、换版式、拉比例、拖动换位）：自动存进这块屏正摆着的场景，不用另外「保存」
     func syncScenes() {
         var changed = false
+        var promoted = Set<String>()
         // 拖走的窗口又回到原来那块屏了：不算拖走
         for (id, u) in handMoved where stage.locate(id)?.display == u || stage.stackLocate(id)?.display == u { handMoved[id] = nil }
         let away = stage.awayDisplays()
@@ -487,7 +574,10 @@ extension AppModel {
                 contexts[i].plan = [pl]
                 contexts[i].members = pl.members.filter { !$0.bundleID.isEmpty }
                 // 你往里加了第二个窗口：是你自己搭的场景了，不再跟着 App 退出收掉（只换版式 / 比例不算）
-                if contexts[i].members.count + (pl.stacks ?? []).reduce(0, { $0 + $1.count }) >= 2 { contexts[i].autoSolo = nil }
+                if contexts[i].members.count + (pl.stacks ?? []).reduce(0, { $0 + $1.count }) >= 2 {
+                    if contexts[i].autoSolo == true { promoted.insert(id) }
+                    contexts[i].autoSolo = nil
+                }
                 // 空桌面里放进了第一个窗口：名字跟着它叫
                 else if contexts[i].autoSolo == true, contexts[i].name == Self.blankName, let w = st.windows.first.flatMap({ window($0) }) {
                     contexts[i].name = soloName(w); contexts[i].emoji = "🪟"
@@ -495,7 +585,9 @@ extension AppModel {
                 changed = true
             }
         }
-        if changed { saveContexts() }
+        if changed, !saveContexts(order: sceneOrder.filter { !promoted.contains($0) }) {
+            for i in contexts.indices where promoted.contains(contexts[i].id) { contexts[i].autoSolo = true }
+        }
         settleMovedAway()
     }
 
@@ -823,14 +915,18 @@ extension AppModel {
 
     /// 卡片上点了另一块屏：这块屏摆回刚才的，新窗口的单独场景搬到那块屏
     func moveOffer(_ o: PlacementOffer, to u2: String) {
-        guard u2 != o.display, currentOffer(o), let i = contexts.firstIndex(where: { $0.id == o.soloScene }) else { return }
+        guard u2 != o.display, currentOffer(o), let role = role(of: u2),
+              let i = contexts.firstIndex(where: { $0.id == o.soloScene }) else { return }
+        let old = contexts[i]
+        let idx = profile.displays.firstIndex { $0.uuid == u2 } ?? 0
+        contexts[i].home = role
+        contexts[i].plan = [ScenePlacement(displayUUID: u2, displayIndex: idx, spec: StageSpec(.focus), members: contexts[i].members)]
+        guard saveContexts(order: sceneOrder.filter { $0 != o.soloScene }) else { contexts[i] = old; return }
         showingScene[o.display] = nil
         restoreBeforeOffer(o)
         soloReturn[o.soloScene] = showingScene[u2]
-        let idx = profile.displays.firstIndex { $0.uuid == u2 } ?? 0
-        contexts[i].home = role(of: u2)
-        contexts[i].plan = [ScenePlacement(displayUUID: u2, displayIndex: idx, spec: StageSpec(.focus), members: contexts[i].members)]
-        applyScene(contexts[i], on: u2)
+        guard let moved = contexts.first(where: { $0.id == o.soloScene }) else { return }
+        applyScene(moved, on: u2)
         stageChanged()
         system.focus(o.window.id)
         syncScenes()
@@ -1047,22 +1143,26 @@ extension AppModel {
     /// 改一个场景；它正摆在某块屏上时，屏幕上立刻跟着变（所见即所得）
     func editScene(_ id: String, live: Bool = true, _ f: (inout WorkContext) -> Void) {
         guard let i = contexts.firstIndex(where: { $0.id == id }) else { return }
+        let old = contexts[i]
         f(&contexts[i])
         contexts[i].autoSolo = nil
-        saveContexts()
+        guard saveContexts(order: old.autoSolo == true ? sceneOrder.filter { $0 != id } : sceneOrder) else {
+            contexts[i] = old
+            return
+        }
         if live, stageActive, let u = showingOn(id) {
             applyScene(contexts[i], on: u)
         }
     }
 
     @discardableResult
-    func createScene(on display: String? = nil) -> String {
+    func createScene(on display: String? = nil) -> String? {
         let n = scenes.count + 1
         var c = WorkContext(name: "场景 \(n)", emoji: "🎬", color: contexts.count, members: [])
         c.plan = [ScenePlacement(displayUUID: nil, displayIndex: 0, spec: StageSpec(.split), members: [])]
         c.home = (display ?? stage.currentDisplay() ?? profile.main?.uuid).flatMap { role(of: $0) }
         contexts.append(c)
-        saveContexts()
+        guard saveContexts(order: sceneOrder) else { contexts.removeLast(); return nil }
         return c.id
     }
 
@@ -1087,7 +1187,7 @@ extension AppModel {
                     for j in original.members.indices {
                         if source == j {
                             pl.members[j] = j == slot ? empty : (st[j].popLast() ?? empty)
-                        } else if let k = pileIndices(original, j).dropLast().firstIndex(of: source), st[j].indices.contains(k) {
+                        } else if let k = original.pileIndices(j).dropLast().firstIndex(of: source), st[j].indices.contains(k) {
                             st[j].remove(at: k)
                         }
                     }
@@ -1145,7 +1245,7 @@ extension AppModel {
 
     /// 场景里没开着的 App：打开它们（不抢焦点），窗口出来后补进格子
     @discardableResult
-    private func launchMissing(_ c: WorkContext, wakeRequested: Bool = false, dormant: Bool = false) -> Bool {
+    private func launchMissing(_ c: WorkContext, wakeRequested: Bool = false, dormant: Bool = false, keepOthers: Bool = false) -> Bool {
         let members = sceneMembers(c).filter { !isFloating($0.bundleID) }
         let candidates = SceneBook.launchCandidates(members, autoLaunchMissing: settings.autoLaunchMissing,
                                                     wakeRequested: wakeRequested, dormant: dormant, inFlight: launchingApps)
@@ -1160,7 +1260,7 @@ extension AppModel {
             }
         }
         guard members.contains(where: { launchingApps.contains($0.bundleID) }) else { return false }
-        if let u = showingOn(c.id) { stage.waitForScene(c.id, on: u, members: sceneMembers(c), switching: false) }
+        if let u = showingOn(c.id) { stage.waitForScene(c.id, on: u, members: sceneMembers(c), switching: false, keepOthers: keepOthers) }
         return true
     }
 
@@ -1170,7 +1270,7 @@ extension AppModel {
         guard stageActive else { return }
         for (u, id) in showingScene where profile.display(uuid: u) != nil && !pausedSceneWrites.contains(u) {
             guard let c = contexts.first(where: { $0.id == id }), sceneMembers(c).contains(where: { $0.bundleID == bundleID }) else { continue }
-            stage.waitForScene(id, on: u, members: sceneMembers(c), switching: false)
+            stage.waitForScene(id, on: u, members: sceneMembers(c), switching: false, keepOthers: true)
         }
     }
 
@@ -1204,14 +1304,14 @@ extension AppModel {
                 }
                 continue
             }
-            guard placeScenes([(c, u)]).contains(u) else { continue }
+            guard placeScenes([(c, u)], keepOthers: task.keepOthers).contains(u) else { continue }
             stageLog.append(AppModel.clock.string(from: Date()) + " 「\(c.name)」窗口已到位")
             let placed = Set(stage.stage(for: u)?.allWindows ?? [])
             if task.members.filter({ !$0.bundleID.isEmpty }).count > placed.count {
                 stage.waitForScene(c.id, on: u, members: task.members, switching: false, keepOthers: task.keepOthers,
                                    timeout: task.until.timeIntervalSinceNow)
             }
-            if task.switching && settings.autoLaunchMissing { launchMissing(c) }
+            if task.switching && settings.autoLaunchMissing { launchMissing(c, keepOthers: task.keepOthers) }
         }
     }
 
@@ -1233,12 +1333,17 @@ extension AppModel {
     }
 
     func restoreScene(_ id: String) {
-        guard let i = trash.firstIndex(where: { $0.id == id }) else { return }
-        var c = trash.remove(at: i)
+        guard let i = trash.firstIndex(where: { $0.id == id }), !contexts.contains(where: { $0.id == id }) else { return }
+        let old = trash.remove(at: i)
+        var c = old
         c.removedAt = nil
         c.autoSolo = nil
         contexts.append(c)
-        saveContexts()
+        guard saveContexts(order: sceneOrder.filter { $0 != id }) else {
+            contexts.removeLast()
+            trash.insert(old, at: i)
+            return
+        }
         Toast.show("\(c.emoji) 「\(c.name)」找回来了", seconds: 1.4)
     }
 
@@ -1338,9 +1443,9 @@ extension AppModel {
 
     /// 切场景（会带上绑定的场景）。返回摆出来的块数
     @discardableResult
-    func switchScene(_ c: WorkContext, on display: String?, wakeDormant: Bool = false) -> Bool {
-        guard let g = linkGroup(of: c.id) else { return applyScene(c, on: display, wakeDormant: wakeDormant) }
-        refresh(captureThumbs: false)
+    func switchScene(_ c: WorkContext, on display: String?, wakeDormant: Bool = false, refreshed: Bool = false) -> Bool {
+        guard let g = linkGroup(of: c.id) else { return applyScene(c, on: display, wakeDormant: wakeDormant, refreshed: refreshed) }
+        if !refreshed { refresh(captureThumbs: false) }
         guard let u = display ?? homeDisplay(c) ?? stage.currentDisplay() ?? profile.main?.uuid else { return false }
         var pairs: [(WorkContext, String)] = [(c, u)]
         var taken: Set<String> = [u]

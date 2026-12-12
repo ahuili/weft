@@ -443,6 +443,33 @@ public final class StageManager {
         }
     }
 
+    package func usableInScene(_ w: WindowInfo) -> Bool {
+        // 最小化时尺寸可能失真，但仍要排除已经确认不能调整的窗口。
+        stageable(w, inSavedScene: true) || (w.isMinimized && w.axAvailable && w.fixedSize != true
+            && !fixed.contains(w.id) && !floatingApps.contains(w.bundleID))
+    }
+
+    /// 只检查当前版式能用的成员。整屏已切走、他屏占用（含栈底）、原生隐藏和退出要分别处理。
+    package func sceneAvailability(_ plan: ScenePlacement, ids: [UInt32?], on display: String?,
+                                   live: [WindowInfo], away: Bool) -> DisplaySceneEntry.Availability {
+        let members = plan.members + (plan.stacks ?? []).flatMap { $0 }
+        let indices = plan.members.indices.prefix(plan.layout.slots).filter { !plan.members[$0].bundleID.isEmpty }
+            .flatMap(plan.pileIndices)
+        guard !indices.isEmpty else { return .emptyTemplate }
+        guard !away else { return .otherSpace }
+        let included = indices.filter { !floatingApps.contains(members[$0].bundleID) }
+        guard !included.isEmpty else { return .unavailable }
+        let assigned = Set(included.compactMap { ids.indices.contains($0) ? ids[$0] : nil })
+        if let display, !canPlaceLocally(assigned, on: display, live: live) { return .elsewhere }
+        let windows = live.filter { assigned.contains($0.id) }
+        if windows.contains(where: { usableInScene($0) && !actions.isHidden($0) }) { return .ready }
+        if included.contains(where: { !actions.hiddenInstances(bundleID: members[$0].bundleID).isEmpty }) {
+            return .wakeable(hidden: true)
+        }
+        if windows.contains(where: { !$0.axAvailable }) { return .otherSpace }
+        return windows.isEmpty ? .wakeable(hidden: false) : .unavailable
+    }
+
     // MARK: 临时独享与按屏唤醒
 
     public struct TempSoloSession {
@@ -559,7 +586,7 @@ public final class StageManager {
         func arrived(_ i: Int) -> Bool {
             guard task.members.indices.contains(i), ids.indices.contains(i), let id = ids[i], !others.contains(id),
                   let w = live.first(where: { $0.id == id }), w.axAvailable, !actions.isHidden(w),
-                  task.members[i].bundleID == w.bundleID, stageable(w, inSavedScene: true) || w.isMinimized else { return false }
+                  task.members[i].bundleID == w.bundleID, usableInScene(w) else { return false }
             return task.expected[i]?.contains(where: { $0.pid == w.pid }) ?? true
         }
         return task.expected.isEmpty ? task.members.indices.contains(where: arrived) : task.expected.keys.allSatisfy(arrived)
@@ -1142,7 +1169,8 @@ public final class StageManager {
     /// 同上，带叠放（key = 那一格最上面的窗口，value = 压在下面的，从最底下开始）
     @discardableResult
     public func applySlots(_ scene: [(display: String, spec: StageSpec, slots: [UInt32?], stacks: [UInt32: [UInt32]])],
-                           compact: Bool = false, switchingScene: Bool = false, requireAll: Bool = false) -> Set<String> {
+                           compact: Bool = false, switchingScene: Bool = false, requireAll: Bool = false,
+                           keepOthers: Bool = false) -> Set<String> {
         guard actions.canObserve else { return [] }
         let prof = actions.profile()
         let away = awayDisplays()
@@ -1180,6 +1208,11 @@ public final class StageManager {
         // 只有同一次成功参与组合切换的屏才能互换成员，栈底也受保护。
         let protected = occupiedOutside(changedDisplays)
         guard protected.isDisjoint(with: placed) else { return [] }
+        // AX 枚举可能比选卡那一帧晚，最后一次用写入前的快照核对未接管的他屏窗口。
+        if keepOthers {
+            guard changedDisplays.count == 1, let u = changedDisplays.first,
+                  canPlaceLocally(placed, on: u, live: live) else { return [] }
+        }
 
         // 先确认每一格的 AX 写入，再提交内存状态、释放停靠记录和隐藏旧窗口。
         var prepared: [WindowInfo] = []

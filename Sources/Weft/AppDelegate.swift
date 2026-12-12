@@ -196,7 +196,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func setupSceneGestures() {
         let on: () -> Bool = { [weak self] in
             guard let m = self?.model else { return false }
-            return m.settings.sceneSwipe && m.stageActive && m.hasScenes
+            // 零场景也由主队列的 HUD 给出提示，HID 回调不枚举场景或窗口。
+            return m.settings.sceneSwipe && m.stageActive
         }
         sceneKeys.enabled = on
         sceneKeys.log = { [weak self] m in self?.model.stageLog.append(AppModel.clock.string(from: Date()) + " " + m) }
@@ -547,8 +548,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case "ctrlup":
             let e = CGEvent(keyboardEventSource: CGEventSource(stateID: .hidSystemState), virtualKey: 59, keyDown: false); e?.flags = []; e?.post(tap: .cghidEventTap)
         case "sceneapply":
-            // sceneapply <序号 1..> ：在切换器里选第 n 个并摆出来
-            if a.count > 1, let n = Int(a[1]) { if !scenes.isVisible { scenes.show() }; scenes.apply(n - 1) }
+            // 调试入口也按本屏正式号，不能按组合和添加卡的数组下标。
+            if a.count > 1, let n = Int(a[1]) { if !scenes.isVisible { scenes.show() }; scenes.applyNumber(n) }
         case "sceneshot":
             if a.count > 1 { scenes.show(); DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { self.control("snap \(a[1])") } }
         case "displays-changed": model.refresh(captureThumbs: false); model.stageDisplaysChanged()

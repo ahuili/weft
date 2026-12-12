@@ -12,26 +12,24 @@ import WeftCore
 enum SceneItem: Identifiable, Equatable {
     case scene(WorkContext)
     case combo(SceneCombo)
-    /// 空桌面：这块屏清空，马上挑窗口放进来
-    case blank
     case add
 
     var id: String {
         switch self {
         case .scene(let c): return c.id
         case .combo(let c): return "combo-" + c.id
-        case .blank: return "blank"
         case .add: return "add"
         }
     }
     var objectID: String? {
-        switch self { case .scene(let c): return c.id; case .combo(let c): return c.id; case .blank, .add: return nil }
+        switch self { case .scene(let c): return c.id; case .combo(let c): return c.id; case .add: return nil }
     }
 }
 
 @MainActor
 final class SceneSwitcherState: ObservableObject {
     @Published var items: [SceneItem] = []
+    @Published var scenes = DisplaySceneList()
     @Published var index = 0
     /// 摆到哪块屏
     @Published var display = ""
@@ -43,7 +41,13 @@ final class SceneSwitcherState: ObservableObject {
     /// 非 HUD 切换器里是否顺便展示已休眠（未开窗）的固定场景（默认关，保持清爽）
     @Published var showDormant = false
     @Published var dormantCount = 0
+    @Published var confirmDirectID: String?
     var selected: SceneItem? { items.indices.contains(index) ? items[index] : nil }
+
+    func entry(_ item: SceneItem) -> DisplaySceneEntry? {
+        guard case .scene(let c) = item else { return nil }
+        return scenes.entries.first { $0.id == c.id }
+    }
 }
 
 @MainActor
@@ -59,6 +63,8 @@ final class SceneSwitcher {
     private var scrollMon: Any?
     private var clickMon: Any?
     private var swipe: CGFloat = 0
+    private var thumbnailGeneration = 0
+    private var requested = Set<UInt32>()
 
     init(model: AppModel) { self.model = model }
 
@@ -67,29 +73,35 @@ final class SceneSwitcher {
     /// 快捷键：没开就打开；开着就往后挪一个（连按着选）
     func toggleOrNext() { if isVisible { move(1) } else { show() } }
 
-    func rebuild() {
-        let keep = state.selected?.id
+    /// 初次打开、主动换屏或编辑后建立新编号。后台刷新只更新原 ID 的状态。
+    func rebuild(reset: Bool = false, selecting id: String? = nil, refreshOrder: Bool = true) {
+        let keep = id ?? (reset ? nil : state.selected?.id)
+        let live = model.displayScenes(for: state.display)
+        state.scenes = refreshOrder ? live : state.scenes.refreshed(from: live)
+        state.confirmDirectID = nil
+        state.confirmDelete = false
         var items: [SceneItem] = []
-        // 只列这块屏自己的场景（加上所属的屏没接、临时借住的）：在哪块屏切，就不会切出别的屏的窗口
-        // 已经摆在另一块屏上的不列：点它只会把窗口从那块屏抢过来
-        let mine = model.switcherScenes(for: state.display).filter { !model.isBlank($0.id) && !model.sceneElsewhere($0, from: state.display) }
-        // 只列当前有可用窗口（或 App 正在运行但被原生隐藏，如微信 4.x）的场景；真正退出的休眠场景默认折叠
-        let active = mine.filter(model.sceneReadyForSwitch)
-        let dormant = mine.filter { c in !active.contains { $0.id == c.id } }
-        state.dormantCount = dormant.count
+        state.dormantCount = state.scenes.entries.filter { $0.availability.needsLaunch }.count
         if state.hud {
-            items = active.map { .scene($0) }
-            // 最后一张永远是空桌面：⌃→ 走到头就是开一张新的（和调度中心最右边的 ＋ 一个意思）
-            items.append(.blank)
+            items = state.scenes.hudEntries.map { .scene($0.scene) }
         } else {
             if model.profile.displays.count > 1 { items += model.combos.map { .combo($0) } }
-            items += active.map { .scene($0) }
-            if state.showDormant { items += dormant.map { .scene($0) } }
+            items += state.scenes.entries.filter {
+                $0.availability.canCycle || (state.showDormant && $0.availability.needsLaunch)
+            }.map { .scene($0.scene) }
             items.append(.add)
         }
         state.items = items
-        if let keep, let i = items.firstIndex(where: { $0.id == keep }) { state.index = i }
-        state.index = min(state.index, max(0, items.count - 1))
+        if let keep, let i = items.firstIndex(where: { $0.id == keep }) {
+            state.index = i
+        } else if id != nil || (keep != nil && !refreshOrder) {
+            hide()
+            Toast.show("所选场景已不可用，已取消切换")
+            return
+        } else {
+            state.index = items.firstIndex { if case .scene = $0 { return true }; return false } ?? 0
+        }
+        if isVisible && !reset { requestThumbnails() }
     }
 
     func show(display u: String? = nil) {
@@ -102,12 +114,12 @@ final class SceneSwitcher {
         state.renaming = false
         state.confirmDelete = false
         state.hud = false
-        state.index = 0
-        rebuild()
+        rebuild(reset: true)
         // 默认停在「这块屏现在摆着的场景」的下一个：按一下回车就是换一个
-        if let cur = state.items.firstIndex(where: { if case .scene(let c) = $0 { return model.sceneShowing(c) == target }; return false }) {
-            state.index = min(cur + 1, state.items.count - 1)
-            if case .scene = state.items[state.index] {} else { state.index = cur }
+        if let cur = currentIndex(on: target) {
+            let next = cur + 1
+            if state.items.indices.contains(next), case .scene = state.items[next] { state.index = next }
+            else { state.index = cur }
         }
         present(key: true)
     }
@@ -142,23 +154,26 @@ final class SceneSwitcher {
         state.renaming = false
         state.confirmDelete = false
         state.hud = true
-        rebuild()
+        rebuild(reset: true)
         let n = state.items.count
-        guard n > 0 else {
-            state.hud = false
-            let r = model.role(of: target).map(DisplayProfile.roleName) ?? "这块屏"
-            Toast.show("\(r)还没有场景 · 双击 \(model.settings.sceneTrigger.display) 打开场景切换器新建，或把别的屏的场景换过来（M）", seconds: 2.4)
-            return
-        }
+        guard n > 0 else { noReadyScene(); return }
         state.index = currentIndex(on: target).map { (($0 + step) % n + n) % n } ?? (step >= 0 ? 0 : n - 1)
-        present(key: false)
+        present(key: false, direction: step)
         if !needSync && Date().timeIntervalSince(model.refreshedAt) > 6 {
+            let generation = panelGeneration
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.isVisible else { return }
+                guard let self, self.isVisible, self.panelGeneration == generation, self.state.display == target else { return }
                 self.model.refresh(captureThumbs: false)
-                self.rebuild()
+                self.rebuild(refreshOrder: false)
             }
         }
+    }
+
+    private func noReadyScene() {
+        hide()
+        state.hud = false
+        let name = model.role(of: state.display).map(DisplayProfile.roleName) ?? "本屏"
+        Toast.show("\(name)暂无就绪场景 · 命令栏输入 # 查找或按 ⌘N 新建空桌面")
     }
 
     /// 手指刚搭上触控板 / 刚按下 ⌃：卡片可能马上要浮出来，趁这会儿先把窗口列表刷新好
@@ -169,7 +184,7 @@ final class SceneSwitcher {
 
     /// 这块屏现在摆着的场景在第几张（临时独享其他 App 时，以离开前的场景为起点）
     private func currentIndex(on u: String) -> Int? {
-        if let i = state.items.firstIndex(where: { if case .scene(let c) = $0 { return model.sceneShowing(c) == u }; return false }) { return i }
+        if let id = model.showingScene[u], let i = state.items.firstIndex(where: { $0.id == id }) { return i }
         if let prev = model.stage.tempSoloSessions[u]?.prevSceneID {
             return state.items.firstIndex { if case .scene(let c) = $0 { return c.id == prev }; return false }
         }
@@ -182,13 +197,14 @@ final class SceneSwitcher {
         nextDisplay()
     }
 
-    /// 松开 ⌃ / 抬手：摆出选中的场景，再次选中当前工作区则回到上一个。
+    /// 松开 ⌃ / 抬手：摆出选中的场景，重复选中当前场景不触发往返。
     /// ⌃ 只是按了一下、没挪：卡片留着，变成普通的场景切换器（方向键 / Tab / 回车 / Esc，点别处也会关）
     func commitPeek() {
         guard isVisible, state.hud else { return }
         if !peekMoved {
             state.hud = false
-            rebuild()
+            rebuild(refreshOrder: false)
+            guard isVisible else { return }
             panel?.makeKeyAndOrderFront(nil)
             return
         }
@@ -197,21 +213,24 @@ final class SceneSwitcher {
 
     func cancelPeek() { if isVisible && state.hud { hide() } }
 
-    private func present(key: Bool) {
+    private func present(key: Bool, direction: Int = 1) {
         panelGeneration &+= 1
         presented = true
-        // 手势调出来的：没有的补上，再顺带更新几张最旧的（一次截几十个窗口会让滑动卡一下）。
-        // 平时后台也在轮流更新（AppModel.freshenThumbs），卡片上的截图不会一直停在很久以前
-        let ids = model.sceneWindowIDs
-        let want = state.hud ? Array(Set(ids.filter { model.thumbs[$0] == nil } + model.thumbnails.stalest(ids, olderThan: 60, limit: 6))) : ids
-        model.refreshThumbnails(want, animated: !state.hud)
+        requested.removeAll()
+        requestThumbnails(direction: direction)
         let p = panel ?? KeyPanel.make(level: .popUpMenu)
         // 界面只建一次，之后靠 state 驱动（以前每次浮出都重建整排卡片，要 70~150ms）
         if p.contentView is FirstClickHostingView<SceneSwitcherView> { panel = p; place() } else {
         p.contentView = FirstClickHostingView(rootView: SceneSwitcherView(
             model: model, state: state,
-            apply: { [weak self] i in self?.apply(i) },
-            select: { [weak self] i in self?.state.index = i },
+            apply: { [weak self] id in
+                guard let self, self.state.selected?.id == id else { return }
+                self.apply()
+            },
+            select: { [weak self] id in
+                guard let self, let i = self.state.items.firstIndex(where: { $0.id == id }) else { return }
+                self.move(i - self.state.index)
+            },
             switchDisplay: { [weak self] in self?.nextDisplay() },
             move: { [weak self] in self?.moveSelected() },
             merge: { [weak self] in self?.merge() },
@@ -222,8 +241,10 @@ final class SceneSwitcher {
             },
             toggleDormant: { [weak self] in
                 guard let self else { return }
+                let collapseSelected = self.state.showDormant && self.state.selected.flatMap(self.state.entry)?.availability.needsLaunch == true
                 self.state.showDormant.toggle()
-                self.rebuild()
+                self.rebuild(reset: collapseSelected, refreshOrder: false)
+                if collapseSelected { self.requestThumbnails() }
             }))
         panel = p
         place()
@@ -233,6 +254,45 @@ final class SceneSwitcher {
         if key { p.makeKeyAndOrderFront(nil) } else { p.orderFrontRegardless() }
         NSAnimationContext.runAnimationGroup { $0.duration = key ? 0.18 : 0.12; p.animator().alphaValue = 1 }
         installMonitors()
+    }
+
+    /// 每次移卡都让新方向的相邻卡插到队首。只取本屏实际可见的栈顶，旧面板、旧方向不再追加任务。
+    private func requestThumbnails(direction: Int = 1) {
+        thumbnailGeneration &+= 1
+        guard Permissions.screenCapture else { return }
+        let order = DisplaySceneList.previewOrder(count: state.items.count, index: state.index, direction: direction)
+        fetchPreviews(order[...], limit: 5, generation: thumbnailGeneration)
+    }
+
+    private func fetchPreviews(_ indices: ArraySlice<Int>, limit: Int, generation: Int) {
+        guard presented, generation == thumbnailGeneration, !indices.isEmpty else { return }
+        let u = state.display
+        var ids: [UInt32] = []
+        for i in indices.prefix(limit) {
+            let scene: WorkContext?
+            switch state.items[i] {
+            case .scene(let c): scene = c
+            case .combo(let combo):
+                let id = SceneBook.assign(combo, to: model.profile).first { $0.display == u }?.sceneID
+                scene = state.scenes.entries.first { $0.id == id }?.scene
+            case .add: scene = nil
+            }
+            guard let scene else { continue }
+            for slot in model.liveSlots(scene, on: u) {
+                if let id = slot.window?.id, requested.insert(id).inserted { ids.append(id) }
+            }
+        }
+        let stale = Set(model.thumbnails.stalest(ids, olderThan: 60, limit: ids.count))
+        let want = ids.filter { model.thumbs[$0] == nil || stale.contains($0) }
+        let rest = indices.dropFirst(limit)
+        let next = { [weak self] in
+            guard !rest.isEmpty else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+                self?.fetchPreviews(rest, limit: 2, generation: generation)
+            }
+        }
+        if want.isEmpty { next() }
+        else { model.refreshThumbnails(want, animated: !state.hud, done: next) }
     }
 
     private func place() {
@@ -246,6 +306,7 @@ final class SceneSwitcher {
     func hide() {
         guard presented else { return }
         presented = false
+        thumbnailGeneration &+= 1
         for m in [keyMon, scrollMon, clickMon].compactMap({ $0 }) { NSEvent.removeMonitor(m) }
         keyMon = nil; scrollMon = nil; clickMon = nil
         guard let p = panel, p.isVisible else { return }
@@ -294,9 +355,11 @@ final class SceneSwitcher {
     func move(_ d: Int) {
         guard !state.items.isEmpty, !state.renaming else { return }
         state.confirmDelete = false
+        state.confirmDirectID = nil
         withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
             state.index = (state.index + d + state.items.count) % state.items.count
         }
+        requestThumbnails(direction: d)
     }
 
     /// 换目标屏：卡片换成那块屏自己的场景，选中它现在摆着的那个
@@ -305,9 +368,11 @@ final class SceneSwitcher {
         guard ds.count > 1, let i = ds.firstIndex(where: { $0.uuid == state.display }) else { return }
         state.display = ds[(i + 1) % ds.count].uuid
         state.confirmDelete = false
-        rebuild()
+        rebuild(reset: true)
+        guard !state.hud || !state.items.isEmpty else { noReadyScene(); return }
         state.index = currentIndex(on: state.display) ?? state.items.firstIndex { if case .scene = $0 { return true }; return false } ?? 0
         place()
+        requestThumbnails()
     }
 
     /// 把选中的场景换到下一块屏（M）
@@ -321,25 +386,31 @@ final class SceneSwitcher {
         rebuild()
     }
 
-    func apply(_ i: Int? = nil) {
-        let i = i ?? state.index
-        guard state.items.indices.contains(i) else { return }
-        let u = state.display
-        switch state.items[i] {
-        case .scene(let c):
-            let wake = !state.hud && state.showDormant && model.sceneDormant(c)
+    func applyNumber(_ n: Int) {
+        guard isVisible, !state.hud else { return }
+        guard let entry = state.scenes.numbered(n) else { hide(); Toast.show("本屏没有 \(n) 号场景"); return }
+        if entry.availability.needsLaunch {
+            state.showDormant = true
+            rebuild(selecting: entry.id, refreshOrder: false)
+            if state.selected?.id == entry.id { state.confirmDirectID = entry.id }
+        } else {
             hide()
-            if model.showingScene[u] == c.id, model.wakingScene[u] == nil {
-                model.togglePreviousScene(on: u)
-            } else {
-                model.switchScene(c, on: u, wakeDormant: wake)
-            }
+            model.selectScene(entry.id, in: state.scenes, direct: true, confirmed: false)
+        }
+    }
+
+    func apply() {
+        guard isVisible, let item = state.selected else { return }
+        switch item {
+        case .scene(let c):
+            let direct = state.confirmDirectID == c.id
+            let wake = !state.hud && state.entry(item)?.availability.needsLaunch == true
+            hide()
+            model.selectScene(c.id, in: state.scenes, direct: direct, confirmed: wake)
         case .combo(let c):
             hide()
-            model.applyCombo(c)
-        case .blank:
-            hide()
-            model.newDesk(on: u)
+            guard let live = model.combos.first(where: { $0.id == c.id }) else { Toast.show("组合已变化"); return }
+            model.applyCombo(live)
         case .add:
             hide()
             openStudio(nil, true)
@@ -358,6 +429,9 @@ final class SceneSwitcher {
     }
 
     private func handleKey(_ e: NSEvent) -> NSEvent? {
+        guard !state.hud, e.window == panel else { return e }
+        let marked = (panel?.firstResponder as? NSTextInputClient)?.hasMarkedText() == true
+        if marked { return e }
         let code = Int(e.keyCode)
         if state.renaming {
             switch code {
@@ -375,7 +449,7 @@ final class SceneSwitcher {
         case kVK_LeftArrow, kVK_UpArrow: move(-1); return nil
         case kVK_RightArrow, kVK_DownArrow: move(1); return nil
         case kVK_Tab: nextDisplay(); return nil
-        case kVK_Return, kVK_Space: apply(); return nil
+        case kVK_Return, kVK_ANSI_KeypadEnter, kVK_Space: apply(); return nil
         case kVK_Delete, kVK_ForwardDelete:
             guard let id = state.selected?.objectID else { return nil }
             if state.confirmDelete {
@@ -387,7 +461,11 @@ final class SceneSwitcher {
         default: break
         }
         let ch = e.charactersIgnoringModifiers?.lowercased() ?? ""
-        if let n = Int(ch), n >= 1, n <= min(9, state.items.count) { apply(n - 1); return nil }
+        if let n = e.sceneNumber(query: "", marked: marked) {
+            applyNumber(n)
+            return nil
+        }
+        guard e.modifierFlags.intersection([.command, .option, .control]).isEmpty else { return e }
         switch ch {
         case "e":
             hide()
@@ -395,7 +473,7 @@ final class SceneSwitcher {
         case "u":
             if case .scene(let c) = state.selected { model.updateScene(c, from: state.display); rebuild() }
         case "n":
-            if model.saveScene(from: state.display) != nil { rebuild(); state.index = max(0, state.items.count - 2) }
+            if let saved = model.saveScene(from: state.display) { rebuild(selecting: saved.id) }
         case "d":
             let u = state.display
             hide()
@@ -415,8 +493,8 @@ final class SceneSwitcher {
 struct SceneSwitcherView: View {
     @ObservedObject var model: AppModel
     @ObservedObject var state: SceneSwitcherState
-    var apply: (Int) -> Void
-    var select: (Int) -> Void
+    var apply: (String) -> Void
+    var select: (String) -> Void
     var switchDisplay: () -> Void
     var move: () -> Void
     var merge: () -> Void
@@ -437,11 +515,11 @@ struct SceneSwitcherView: View {
                 HStack(alignment: .center, spacing: Self.spacing) {
                     ForEach(Array(state.items.enumerated()), id: \.element.id) { i, item in
                         let dist = abs(i - state.index)
-                        SceneCardView(model: model, state: state, item: item, number: i + 1, aspect: aspect, selected: i == state.index)
+                        SceneCardView(model: model, state: state, item: item, aspect: aspect, selected: i == state.index)
                             .frame(width: Self.cardW)
                             .scaleEffect(i == state.index ? 1.0 : 0.84)
                             .opacity(dist == 0 ? 1 : dist == 1 ? 0.7 : 0.4)
-                            .onTapGesture { if i == state.index { apply(i) } else { withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) { select(i) } } }
+                            .onTapGesture { if item.id == state.selected?.id { apply(item.id) } else { select(item.id) } }
                     }
                 }
                 .offset(x: offset)
@@ -492,22 +570,25 @@ struct SceneSwitcherView: View {
             if let sel = state.selected {
                 switch sel {
                 case .scene(let c):
-                    let slots = model.sceneSlots(c).filter { !$0.member.bundleID.isEmpty }
-                    let away = slots.filter(\.elsewhere).count
-                    let gone = slots.filter { $0.window == nil }.count
-                    Text("\(c.plan?.first?.layout.title ?? "") · \(slots.count - gone) 个窗口" + (away > 0 ? " · \(away) 个在别的桌面" : "") + (gone > 0 ? " · \(gone) 个没开（不占格子）" : ""))
-                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                    let status = state.entry(sel)?.availability
+                    if status?.needsLaunch == true {
+                        Text(state.confirmDirectID == c.id ? "未开 · 回车唤醒，仅切本屏" : "未开 · 回车唤醒")
+                            .font(.system(size: 11, weight: .semibold)).foregroundStyle(.orange)
+                    } else {
+                        let count = model.liveSlots(c, on: state.display).compactMap(\.window).count
+                        Text("\(c.plan?.first?.layout.title ?? "") · \(count) 个窗口 · \(status?.label ?? "")")
+                            .font(.system(size: 11)).foregroundStyle(.secondary)
+                    }
                 case .combo(let c):
                     Text("组合 · \(c.parts.count) 块屏一起摆，回到各自上次的屏").font(.system(size: 11)).foregroundStyle(.secondary)
-                case .blank:
-                    Text("这块屏清空（现在的场景原样留着），马上挑一个窗口放进来 · 什么都没放就切走，它自己消失").font(.system(size: 11)).foregroundStyle(.secondary)
                 case .add:
                     Text("在场景工作台里拖窗口进格子，建一个新场景").font(.system(size: 11)).foregroundStyle(.secondary)
                 }
             }
             if state.confirmDelete { Text("再按一次 ⌫ 删除").font(.system(size: 11, weight: .bold)).foregroundStyle(.red) }
             Spacer()
-            if state.hud || model.profile.displays.count < 2 { Text(state.hud ? "⌃←→ 选场景 · ⌃Tab 换屏 · 松开 ⌃ 立即切 · Esc 取消" : "← → / 两指滑 选 · ↩ 切换 · 数字直达 · Tab 换屏").font(.system(size: 10)).foregroundStyle(.tertiary).lineLimit(1) }
+            Text(state.hud ? "⌃←→ 选场景 · ⌃Tab 换屏 · 松开 ⌃ 立即切 · Esc 取消" : "↩ 切换 · 1–9 仅切本屏 · D 空桌面")
+                .font(.system(size: 10)).foregroundStyle(.tertiary).lineLimit(1)
             if !state.hud && state.dormantCount > 0 {
                 Button { toggleDormant() } label: {
                     Text(state.showDormant ? "收起未开场景" : "未开场景 (\(state.dormantCount))").font(.system(size: 11, weight: .medium))
@@ -544,7 +625,6 @@ struct SceneCardView: View {
     @ObservedObject var model: AppModel
     @ObservedObject var state: SceneSwitcherState
     let item: SceneItem
-    let number: Int
     let aspect: CGFloat
     let selected: Bool
 
@@ -565,7 +645,7 @@ struct SceneCardView: View {
                         .padding(7)
                         .frame(maxWidth: .infinity, alignment: .topLeading)
                 }
-                if case .scene(let c) = item, let u = model.sceneShowing(c) {
+                if case .scene(let c) = item, let u = model.showingOn(c.id), !model.pausedSceneWrites.contains(u) {
                     let here = u == state.display
                     Text(here ? "正在这块屏" : "在另一块屏")
                         .font(.system(size: 9, weight: .bold)).foregroundStyle(.white)
@@ -575,10 +655,10 @@ struct SceneCardView: View {
                 }
             }
             HStack(spacing: 6) {
-                if number <= 9 {
-                    Text("\(number)").font(.system(size: 10, weight: .heavy, design: .rounded))
-                        .frame(width: 17, height: 17)
-                        .background(Circle().fill(selected ? Color.purple : Color.white.opacity(0.15)))
+                if let number = state.entry(item)?.number {
+                    Text(String(format: "%02d", number)).font(.system(size: 11, weight: .heavy, design: .monospaced))
+                        .padding(.horizontal, 5).frame(height: 18)
+                        .background(Capsule().fill(selected ? Color.purple : Color.white.opacity(0.15)))
                 }
                 if selected && state.renaming {
                     TextField("名字（开头可以放个 emoji）", text: $state.draft)
@@ -593,10 +673,9 @@ struct SceneCardView: View {
     var title: String {
         switch item {
         case .scene(let c):
-            let wake = !state.hud && state.showDormant && model.sceneDormant(c)
+            let wake = state.entry(item)?.availability.needsLaunch == true
             return (wake ? "唤醒 " : "") + "\(c.emoji) \(c.name)" + (model.linkGroup(of: c.id) != nil ? " 🔗" : "")
         case .combo(let c): return "\(c.emoji) \(c.name)"
-        case .blank: return "🫙 空桌面"
         case .add: return "＋ 新场景"
         }
     }
@@ -604,7 +683,7 @@ struct SceneCardView: View {
     @ViewBuilder func preview(_ h: CGFloat) -> some View {
         switch item {
         case .scene(let c):
-            ScenePreview(model: model, scene: c, size: CGSize(width: SceneSwitcherView.cardW, height: h))
+            ScenePreview(model: model, scene: c, size: CGSize(width: SceneSwitcherView.cardW, height: h), display: state.display)
         case .combo(let combo):
             // 每块屏一个小屏幕，并排
             let pairs = SceneBook.assign(combo, to: model.profile)
@@ -626,14 +705,6 @@ struct SceneCardView: View {
             }
             .frame(width: SceneSwitcherView.cardW, height: h)
             .background(Color.black.opacity(0.35))
-        case .blank:
-            ZStack {
-                RoundedRectangle(cornerRadius: 14).fill(LinearGradient(colors: [Color.purple.opacity(0.22), Color.blue.opacity(0.10)], startPoint: .topLeading, endPoint: .bottomTrailing))
-                VStack(spacing: 6) {
-                    Image(systemName: "macwindow.badge.plus").font(.system(size: 26, weight: .light))
-                    Text("空桌面\n清空这块屏，拉一个窗口过来").font(.system(size: 11)).multilineTextAlignment(.center)
-                }.foregroundStyle(.white.opacity(0.85))
-            }
         case .add:
             ZStack {
                 RoundedRectangle(cornerRadius: 14).fill(Color.white.opacity(0.04))
@@ -652,15 +723,13 @@ struct ScenePreview: View {
     @ObservedObject var model: AppModel
     let scene: WorkContext
     let size: CGSize
+    var display: String? = nil
 
     var body: some View {
         let spec = scene.plan?.first?.spec ?? StageSpec(.focus)
-        // 已经关掉的窗口不画（摆出来时也不占格子）
-        let slots = model.liveSlots(scene)
-        let n = max(1, min(slots.count, spec.layout.slots))
-        let eff = StageGeometry.effective(spec, filled: n)
+        let slots = model.liveSlots(scene, on: display)
         let k: CGFloat = 10
-        let frames = StageGeometry.frames(eff, in: CGRect(x: 0, y: 0, width: size.width * k, height: size.height * k), gap: 40)
+        let frames = StageGeometry.frames(spec, in: CGRect(x: 0, y: 0, width: size.width * k, height: size.height * k), gap: 40)
         ZStack(alignment: .topLeading) {
             LinearGradient(colors: [Color(white: 0.12), Color(white: 0.06)], startPoint: .top, endPoint: .bottom)
             ForEach(Array(frames.enumerated()), id: \.offset) { i, f in
@@ -686,7 +755,7 @@ struct ScenePreview: View {
                     .shadow(radius: 3)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: model.thumbs[w.id] == nil ? .center : .bottomLeading)
                     .padding(4)
-            } else if let m = s?.member {
+            } else if let m = s?.member, !m.bundleID.isEmpty {
                 // 窗口关了：灰的 App 图标
                 let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: m.bundleID)
                 Image(nsImage: url.map { NSWorkspace.shared.icon(forFile: $0.path) } ?? NSImage())

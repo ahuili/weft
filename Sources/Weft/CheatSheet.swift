@@ -54,8 +54,10 @@ struct CheatSheetView: View {
     var core: [Row] {
         var r: [Row] = []
         r.append(Row(key: settings.hubTrigger == .off ? settings.stageTrigger.display : settings.hubTrigger.display,
-                     what: "统一命令栏：拼音搜窗口、固定场景（未开也能一键拉起）、归位、整理"))
-        if settings.sceneSwipe { r.append(Row(key: "⌃ ←  /  ⌃ →", what: "立即切到左/右相邻场景（按住 ⌃ 连按连续挑，四指左右滑也行）")) }
+                     what: "打开命令栏，拼音搜窗口、场景和动作"))
+        r.append(Row(key: "1–9  /  #12 ↩", what: "空栏按本屏编号直达，多位数用 #。未开时回车唤醒"))
+        r.append(Row(key: "#调试  /  #ts ↩", what: "命令栏按名称或拼音搜本屏场景，只切这一屏"))
+        if settings.sceneSwipe { r.append(Row(key: "⌃ ←  /  ⌃ →", what: "按住连选可用场景，松开切换，也可四指横滑")) }
         r.append(Row(key: "⌃⌥ ←  /  →  /  ↩", what: "随手分屏：左/右半屏（连按循环 50%→60%→40%→33%→67%）、铺满/专注切换"))
         r.append(Row(key: "⌃⌥ S", what: "把当前窗口直接移到下一块屏幕"))
         r.append(Row(key: "⌃⌥ ↑", what: "一键弹出被工作区挡住的小窗口 / 弹窗"))
@@ -79,9 +81,10 @@ struct CheatSheetView: View {
 
     var extra: [Row] {
         var r: [Row] = []
-        if settings.hubTrigger != .off { r.append(Row(key: settings.hubTrigger.display, what: "总控：搜窗口 / App / 场景 / 动作")) }
+        r.append(Row(key: "⌥ ↑  /  ⌥ ↓", what: "工作台选中场景后调序，也可拖编号或右键移首"))
+        r.append(Row(key: "⌘N  /  D", what: "在命令栏按 ⌘N 或普通切换器按 D 新建空桌面"))
         if settings.shelfTrigger != .off { r.append(Row(key: settings.shelfTrigger.display, what: "用键盘打开侧栏，按数字直达")) }
-        if settings.sceneTrigger != .off { r.append(Row(key: settings.sceneTrigger.display, what: "场景切换器（和 ⌃←/→ 是同一排卡片）")) }
+        if settings.sceneTrigger != .off { r.append(Row(key: settings.sceneTrigger.display, what: "场景切换器，1–9 仅切本屏，回车按绑定切换")) }
         if settings.slotModifier != .off {
             let m = settings.slotModifier.symbol
             r.append(Row(key: "\(m)1~9  /  \(m)⇧1~9", what: "跳到 n 号窗口 / 把当前窗口钉到 n 号"))

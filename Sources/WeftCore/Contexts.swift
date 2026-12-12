@@ -93,6 +93,35 @@ public struct ScenePlacement: Codable, Equatable {
     }
 
     public var spec: StageSpec { StageSpec(layout, ratio: ratio, mirrored: mirrored) }
+
+    /// 分配结果先放各格的顶层，再依次放每格的栈底。这里按从底到顶的顺序还原。
+    package func pileIndices(_ j: Int) -> [Int] {
+        guard members.indices.contains(j) else { return [] }
+        let st = stacks ?? []
+        let off = members.count + st.prefix(j).reduce(0) { $0 + $1.count }
+        return (j < st.count ? Array(off..<(off + st[j].count)) : []) + [j]
+    }
+
+    /// 预览和落位共用。空格不前移，顶层不可控时由栈内最后一个可用窗口补上。
+    package func resolvedSlots(_ ids: [UInt32?], used: inout Set<UInt32>, usable: (UInt32) -> Bool)
+        -> (slots: [UInt32?], stacks: [UInt32: [UInt32]]) {
+        var slots: [UInt32?] = []
+        var piles: [UInt32: [UInt32]] = [:]
+        for j in members.indices.prefix(layout.slots) {
+            var live: [UInt32] = []
+            if !members[j].bundleID.isEmpty {
+                for k in pileIndices(j) where ids.indices.contains(k) {
+                    guard let id = ids[k], !used.contains(id), usable(id) else { continue }
+                    used.insert(id)
+                    live.append(id)
+                }
+            }
+            slots.append(live.last)
+            if live.count > 1, let top = live.last { piles[top] = Array(live.dropLast()) }
+        }
+        while slots.last == .some(nil) { slots.removeLast() }
+        return (slots, piles)
+    }
 }
 
 /// 场景组合：几个场景同时摆在几块屏上（「笔记本放回消息 + 大屏放写代码」）。
@@ -228,6 +257,8 @@ public enum SceneBook {
 
 public struct ContextDB: Codable {
     public var contexts: [WorkContext] = []
+    /// 仅用于展示。窗口弱匹配仍按 contexts 原序分配。
+    public var sceneOrder: [String]?
     public var combos: [SceneCombo]?
     public var pinned: [WorkContext.Member] = []
     /// 老数据里「自动开的单独场景」已经补过标记了
@@ -239,6 +270,155 @@ public struct ContextDB: Codable {
     /// 每块屏（位置：laptop / ext1…）上次摆的场景
     public var lastShowing: [String: String]?
     public init() {}
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        contexts = try c.decode([WorkContext].self, forKey: .contexts)
+        combos = try c.decodeIfPresent([SceneCombo].self, forKey: .combos)
+        pinned = try c.decode([WorkContext.Member].self, forKey: .pinned)
+        soloMigrated = try c.decodeIfPresent(Bool.self, forKey: .soloMigrated)
+        trash = try c.decodeIfPresent([WorkContext].self, forKey: .trash)
+        stageWasOn = try c.decodeIfPresent(Bool.self, forKey: .stageWasOn)
+        lastShowing = try c.decodeIfPresent([String: String].self, forKey: .lastShowing)
+        if let ids = try c.decodeIfPresent([String].self, forKey: .sceneOrder) {
+            sceneOrder = SceneOrder(contexts, ids: ids).ids
+        }
+    }
+}
+
+/// 场景的展示顺序与窗口分配独立。新建、恢复和跨组移动都用「缺项尾补」。
+package struct SceneOrder {
+    package let scenes: [WorkContext]
+    package var ids: [String] { scenes.map(\.id) }
+
+    package init(_ contexts: [WorkContext], ids: [String]?) {
+        let singles = contexts.filter { $0.plan?.count == 1 }
+        var remaining = Dictionary(singles.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        scenes = ((ids ?? []) + singles.map(\.id)).compactMap { remaining.removeValue(forKey: $0) }
+    }
+
+    /// 只填回正式场景原来占据的位置。越界、跨组、拖到原位都不写盘。
+    package func moving(_ id: String, inRole role: String?, toIndex: (Int) -> Int) -> [String]? {
+        guard let role else { return nil }
+        let indices = scenes.indices.filter { scenes[$0].home == role && scenes[$0].autoSolo != true }
+        var group = indices.map { scenes[$0].id }
+        guard let old = group.firstIndex(of: id) else { return nil }
+        let new = toIndex(old)
+        guard new != old, group.indices.contains(new) else { return nil }
+        group.insert(group.remove(at: old), at: new)
+        var result = ids
+        for (index, value) in zip(indices, group) { result[index] = value }
+        return result
+    }
+
+    /// 工作台按归属列组，切换面板还可接纳未归属与断开屏的借住项。
+    package func entries(inRole role: String?, guests: (WorkContext) -> Bool = { _ in false },
+                         availability: (WorkContext) -> DisplaySceneEntry.Availability) -> [DisplaySceneEntry] {
+        var formal: [DisplaySceneEntry] = [], loose: [DisplaySceneEntry] = [], automatic: [DisplaySceneEntry] = []
+        for c in scenes where c.home == role || guests(c) {
+            let numbered = role != nil && c.home == role && c.autoSolo != true
+            let entry = DisplaySceneEntry(scene: c, number: numbered ? formal.count + 1 : nil, availability: availability(c))
+            if numbered { formal.append(entry) }
+            else if c.autoSolo == true { automatic.append(entry) }
+            else { loose.append(entry) }
+        }
+        return formal + loose + automatic
+    }
+}
+
+package struct DisplaySceneEntry: Identifiable, Equatable {
+    package enum Availability: Equatable {
+        case ready, wakeable(hidden: Bool), elsewhere, otherSpace, emptyTemplate, unavailable, changed
+
+        /// 原生隐藏的 App 仍在运行，可沿用舞台的 unhide 路径；退出的 App 要明确确认。
+        package var canCycle: Bool { self == .ready || self == .wakeable(hidden: true) }
+        package var needsLaunch: Bool { self == .wakeable(hidden: false) }
+    }
+
+    package let scene: WorkContext
+    package let number: Int?
+    package let availability: Availability
+    package var id: String { scene.id }
+}
+
+/// 面板打开时固定目标屏和编号。按 ID 刷新内容，消失或改归属的行不让位给邻项。
+package struct DisplaySceneList {
+    package let display: String
+    package let role: String?
+    package let entries: [DisplaySceneEntry]
+
+    package init(display: String = "", role: String? = nil, entries: [DisplaySceneEntry] = []) {
+        self.display = display
+        self.role = role
+        self.entries = entries
+    }
+
+    package var hudEntries: [DisplaySceneEntry] { entries.filter { $0.availability.canCycle } }
+    package func numbered(_ n: Int) -> DisplaySceneEntry? { entries.first { $0.number == n } }
+
+    /// 首批是当前卡和前后各两张，余下按移动方向环绕。小列表去重。
+    package static func previewOrder(count: Int, index: Int, direction: Int) -> [Int] {
+        guard (0..<count).contains(index) else { return [] }
+        let sign = direction < 0 ? -1 : 1
+        var seen = Set<Int>()
+        return ([0, 1, -1, 2, -2] + Array(0..<count)).compactMap { offset in
+            let i = ((index + sign * offset) % count + count) % count
+            return seen.insert(i).inserted ? i : nil
+        }
+    }
+
+    package enum Selection: Equatable {
+        case current
+        case blocked(DisplaySceneEntry.Availability)
+        case single(WorkContext, wakeDormant: Bool)
+        case browse(WorkContext, wakeDormant: Bool)
+    }
+
+    /// 调用者先刷新窗口快照。只有用户看见「未开」并确认后，才能启动已退出的 App。
+    package func selection(id: String, live: DisplaySceneList, current: String?, direct: Bool, confirmed: Bool) -> Selection {
+        guard let entry = refreshed(from: live).entries.first(where: { $0.id == id }),
+              entry.availability != .changed, !direct || entry.number != nil else { return .blocked(.changed) }
+        if id == current && entry.availability == .ready { return .current }
+        let wake = entry.availability.needsLaunch
+        guard entry.availability.canCycle || (wake && confirmed) else { return .blocked(entry.availability) }
+        return direct ? .single(entry.scene, wakeDormant: wake) : .browse(entry.scene, wakeDormant: wake)
+    }
+
+    package func refreshed(from live: DisplaySceneList) -> DisplaySceneList {
+        let byID = Dictionary(uniqueKeysWithValues: live.entries.map { ($0.id, $0) })
+        let updated = entries.map { old -> DisplaySceneEntry in
+            guard old.availability != .changed, display == live.display, role == live.role, let now = byID[old.id],
+                  old.scene.home == now.scene.home, (old.number == nil) == (now.number == nil) else {
+                return DisplaySceneEntry(scene: old.scene, number: old.number, availability: .changed)
+            }
+            return DisplaySceneEntry(scene: now.scene, number: old.number, availability: now.availability)
+        }
+        return DisplaySceneList(display: display, role: role, entries: updated)
+    }
+
+    package static func quickNumber(_ text: String?, query: String, modified: Bool, marked: Bool) -> Int? {
+        guard query.isEmpty, !modified, !marked, let text, text.count == 1,
+              let n = Int(text), (1...9).contains(n) else { return nil }
+        return n
+    }
+
+    /// nil 是普通搜索，空数组是本屏无匹配。纯数字永不降级成名称搜索。
+    package func directMatches(_ query: String) -> [DisplaySceneEntry]? {
+        guard query.hasPrefix("#") else { return nil }
+        let key = query.dropFirst().trimmingCharacters(in: .whitespaces)
+        let local = entries.filter { $0.number != nil }
+        if key.isEmpty { return local }
+        if key.allSatisfy(\.isNumber) {
+            guard let n = Int(key), let hit = numbered(n) else { return [] }
+            return [hit]
+        }
+        return local.compactMap { entry in
+            let name = entry.scene.name
+            let score = FuzzyMatcher.score(query: key, candidates: [name])
+                ?? Pinyin.wordReading(name).flatMap { FuzzyMatcher.score(query: key, candidates: [$0]) }
+            return score.map { (entry, $0) }
+        }.sorted { $0.1 > $1.1 }.map(\.0)
+    }
 }
 
 public enum ContextResolver {

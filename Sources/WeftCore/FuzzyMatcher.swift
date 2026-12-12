@@ -5,6 +5,21 @@ public enum Pinyin {
     private static var cache: [String: (full: String, initials: String)] = [:]
     private static let lock = NSLock()
 
+    /// 单字转写会把「调试」读成 diaoshi。场景名搜索未命中时，再按中文词语取读音。
+    static func wordReading(_ s: String) -> String? {
+        guard s.unicodeScalars.contains(where: { (0x4E00...0x9FFF).contains($0.value) }),
+              let tokenizer = CFStringTokenizerCreate(nil, s as CFString, CFRangeMake(0, s.utf16.count),
+                                                       kCFStringTokenizerUnitWord, Locale(identifier: "zh_CN") as CFLocale)
+        else { return nil }
+        var reading = ""
+        while !CFStringTokenizerAdvanceToNextToken(tokenizer).isEmpty {
+            if let token = CFStringTokenizerCopyCurrentTokenAttribute(tokenizer, kCFStringTokenizerAttributeLatinTranscription) as? String {
+                reading += token
+            }
+        }
+        return reading.folding(options: .diacriticInsensitive, locale: nil)
+    }
+
     public static func convert(_ s: String) -> (full: String, initials: String) {
         lock.lock(); defer { lock.unlock() }
         if let c = cache[s] { return c }
