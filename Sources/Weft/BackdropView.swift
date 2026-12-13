@@ -112,7 +112,7 @@ enum AppColorExtractor {
     }
 }
 
-// MARK: - 预烘焙 GPU 粒子纹理（RGBA8 原始像素合计约 52 KiB，不含行对齐）
+// MARK: - 预烘焙 GPU 粒子纹理（纯小尺寸轻量纹理，由 WindowServer GPU 合成）
 
 @MainActor
 private enum FXSprites {
@@ -141,43 +141,127 @@ private enum FXSprites {
         ctx.strokePath()
     }
 
-    /// 132x96 预旋转斜向流星纹理（左下为极亮彗头，右上为渐隐长尾，严格匹配 emissionLongitude = atan2(-70, -106)）
-    static let meteorAngle: CGFloat = atan2(-70.0, -106.0)
-    static let meteor: CGImage? = makeCGImage(width: 132, height: 96) { ctx, _ in
-        let head = CGPoint(x: 14, y: 14)
-        let tail = CGPoint(x: 120, y: 84)
-        // 外层柔和拖尾光带
+    /// 168x116 预旋转明亮斜向流星纹理（左下为璀璨彗头星芒，右上为长拖尾，严格匹配 emissionLongitude = atan2(-88, -136)）
+    static let meteorAngle: CGFloat = atan2(-88.0, -136.0)
+    static let meteor: CGImage? = makeCGImage(width: 168, height: 116) { ctx, _ in
+        let head = CGPoint(x: 16, y: 16)
+        let tail = CGPoint(x: 152, y: 104)
+        // 外层宽光晕拖尾
         ctx.saveGState()
-        let path = CGMutablePath()
+        let outer = CGMutablePath()
         let dx = tail.x - head.x, dy = tail.y - head.y
         let len = hypot(dx, dy)
         let nx = -dy / len, ny = dx / len
-        path.move(to: CGPoint(x: head.x + nx * 2.6, y: head.y + ny * 2.6))
-        path.addLine(to: tail)
-        path.addLine(to: CGPoint(x: head.x - nx * 2.6, y: head.y - ny * 2.6))
-        path.closeSubpath()
-        ctx.addPath(path)
+        outer.move(to: CGPoint(x: head.x + nx * 4.2, y: head.y + ny * 4.2))
+        outer.addLine(to: tail)
+        outer.addLine(to: CGPoint(x: head.x - nx * 4.2, y: head.y - ny * 4.2))
+        outer.closeSubpath()
+        ctx.addPath(outer)
         ctx.clip()
-        let tailColors = [
-            NSColor.white.withAlphaComponent(0.95).cgColor,
-            NSColor(srgbRed: 0.68, green: 0.90, blue: 1.0, alpha: 0.62).cgColor,
-            NSColor(srgbRed: 0.45, green: 0.68, blue: 1.0, alpha: 0.18).cgColor,
+        let outerColors = [
+            NSColor.white.withAlphaComponent(0.98).cgColor,
+            NSColor(srgbRed: 0.72, green: 0.93, blue: 1.0, alpha: 0.78).cgColor,
+            NSColor(srgbRed: 0.50, green: 0.74, blue: 1.0, alpha: 0.30).cgColor,
             NSColor.clear.cgColor,
         ] as CFArray
-        if let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: tailColors, locations: [0, 0.22, 0.60, 1.0]) {
+        if let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: outerColors, locations: [0, 0.25, 0.65, 1.0]) {
             ctx.drawLinearGradient(grad, start: head, end: tail, options: [])
         }
         ctx.restoreGState()
 
-        // 彗头高光光晕
+        // 锐利高亮内核线
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.92).cgColor)
+        ctx.setLineWidth(1.5)
+        ctx.move(to: head)
+        ctx.addLine(to: CGPoint(x: head.x + dx * 0.45, y: head.y + dy * 0.45))
+        ctx.strokePath()
+
+        // 彗头璀璨星芒 + 光晕
         let headColors = [
             NSColor.white.cgColor,
-            NSColor(srgbRed: 0.78, green: 0.95, blue: 1.0, alpha: 0.75).cgColor,
+            NSColor(srgbRed: 0.80, green: 0.96, blue: 1.0, alpha: 0.88).cgColor,
             NSColor.clear.cgColor,
         ] as CFArray
-        if let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: headColors, locations: [0, 0.4, 1.0]) {
-            ctx.drawRadialGradient(grad, startCenter: head, startRadius: 0, endCenter: head, endRadius: 9.5, options: [])
+        if let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: headColors, locations: [0, 0.42, 1.0]) {
+            ctx.drawRadialGradient(grad, startCenter: head, startRadius: 0, endCenter: head, endRadius: 12.5, options: [])
         }
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.85).cgColor)
+        ctx.setLineWidth(1.1)
+        ctx.move(to: CGPoint(x: head.x - 8, y: head.y)); ctx.addLine(to: CGPoint(x: head.x + 8, y: head.y))
+        ctx.move(to: CGPoint(x: head.x, y: head.y - 8)); ctx.addLine(to: CGPoint(x: head.x, y: head.y + 8))
+        ctx.strokePath()
+    }
+
+    /// 24x24 温暖萤火微光圆点
+    static let firefly: CGImage? = makeCGImage(width: 24, height: 24) { ctx, size in
+        let c = CGPoint(x: size.width / 2, y: size.height / 2)
+        let colors = [
+            NSColor.white.cgColor,
+            NSColor(srgbRed: 1.0, green: 0.92, blue: 0.56, alpha: 0.85).cgColor,
+            NSColor(srgbRed: 0.98, green: 0.80, blue: 0.25, alpha: 0.28).cgColor,
+            NSColor.clear.cgColor,
+        ] as CFArray
+        if let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0, 0.28, 0.62, 1.0]) {
+            ctx.drawRadialGradient(grad, startCenter: c, startRadius: 0, endCenter: c, endRadius: size.width / 2, options: [])
+        }
+    }
+
+    /// 18x18 轻盈虚化雪花
+    static let snow: CGImage? = makeCGImage(width: 18, height: 18) { ctx, size in
+        let c = CGPoint(x: size.width / 2, y: size.height / 2)
+        let colors = [
+            NSColor.white.withAlphaComponent(0.95).cgColor,
+            NSColor(srgbRed: 0.88, green: 0.95, blue: 1.0, alpha: 0.55).cgColor,
+            NSColor.clear.cgColor,
+        ] as CFArray
+        if let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0, 0.45, 1.0]) {
+            ctx.drawRadialGradient(grad, startCenter: c, startRadius: 0, endCenter: c, endRadius: size.width / 2, options: [])
+        }
+    }
+
+    /// 18x72 极细斜落霓虹雨丝（严格匹配 rainAngle = atan2(-62, -12)）
+    static let rainAngle: CGFloat = atan2(-62.0, -12.0)
+    static let rain: CGImage? = makeCGImage(width: 18, height: 72) { ctx, _ in
+        let head = CGPoint(x: 3, y: 4)
+        let tail = CGPoint(x: 15, y: 66)
+        ctx.saveGState()
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: head.x - 0.9, y: head.y))
+        path.addLine(to: CGPoint(x: head.x + 0.9, y: head.y))
+        path.addLine(to: tail)
+        path.closeSubpath()
+        ctx.addPath(path)
+        ctx.clip()
+        let colors = [
+            NSColor(srgbRed: 0.80, green: 0.96, blue: 1.0, alpha: 0.85).cgColor,
+            NSColor(srgbRed: 0.50, green: 0.84, blue: 1.0, alpha: 0.35).cgColor,
+            NSColor.clear.cgColor,
+        ] as CFArray
+        if let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0, 0.45, 1.0]) {
+            ctx.drawLinearGradient(grad, start: head, end: tail, options: [])
+        }
+        ctx.restoreGState()
+    }
+
+    /// 22x16 淡粉轻透樱花微瓣
+    static let petal: CGImage? = makeCGImage(width: 22, height: 16) { ctx, _ in
+        ctx.saveGState()
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: 2, y: 8))
+        path.addCurve(to: CGPoint(x: 20, y: 8), control1: CGPoint(x: 7, y: 15), control2: CGPoint(x: 15, y: 15))
+        path.addCurve(to: CGPoint(x: 2, y: 8), control1: CGPoint(x: 15, y: 1), control2: CGPoint(x: 7, y: 1))
+        path.closeSubpath()
+        ctx.addPath(path)
+        ctx.clip()
+        let colors = [
+            NSColor(srgbRed: 1.0, green: 0.88, blue: 0.93, alpha: 0.92).cgColor,
+            NSColor(srgbRed: 1.0, green: 0.68, blue: 0.80, alpha: 0.72).cgColor,
+            NSColor(srgbRed: 0.98, green: 0.56, blue: 0.72, alpha: 0.40).cgColor,
+        ] as CFArray
+        if let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0, 0.55, 1.0]) {
+            ctx.drawLinearGradient(grad, start: CGPoint(x: 2, y: 14), end: CGPoint(x: 20, y: 2), options: [])
+        }
+        ctx.restoreGState()
     }
 
     private static func makeCGImage(width: Int, height: Int, draw: (CGContext, CGSize) -> Void) -> CGImage? {
@@ -513,8 +597,64 @@ final class BackdropNSView: NSView {
             baseTintLayer.opacity = 1
             dotGridLayer.opacity = 0
             spotlightDimLayer.opacity = 0
-            updateAura(around: winRect, in: b, primary: p, secondary: s, alpha: 0.62, spread: 240)
-            updateRim(around: winRect, color: p, alpha: 0.72, lineWidth: 5.0)
+            updateAura(around: winRect, in: b, primary: p, secondary: s, alpha: 0.58, spread: 240)
+            updateRim(around: winRect, color: p, alpha: 0.60, lineWidth: 4.5)
+            badgeLayer.opacity = state.sceneBadge.isEmpty ? 0 : 0.85
+
+        case .firefly:
+            glassView.isHidden = true
+            baseTintLayer.colors = [
+                NSColor(srgbRed: 0.03, green: 0.07, blue: 0.06, alpha: 0.94).cgColor,
+                NSColor(srgbRed: 0.06, green: 0.10, blue: 0.08, alpha: 0.90).cgColor,
+                NSColor(srgbRed: 0.12, green: 0.11, blue: 0.05, alpha: 0.88).cgColor,
+            ]
+            baseTintLayer.opacity = 1
+            dotGridLayer.opacity = 0
+            spotlightDimLayer.opacity = 0
+            updateAura(around: winRect, in: b, primary: NSColor(srgbRed: 0.96, green: 0.82, blue: 0.34, alpha: 1), secondary: p, alpha: 0.42, spread: 240)
+            updateRim(around: winRect, color: NSColor(srgbRed: 0.95, green: 0.84, blue: 0.42, alpha: 1), alpha: 0.48, lineWidth: 4.0)
+            badgeLayer.opacity = state.sceneBadge.isEmpty ? 0 : 0.85
+
+        case .snow:
+            glassView.isHidden = true
+            baseTintLayer.colors = [
+                NSColor(srgbRed: 0.05, green: 0.08, blue: 0.15, alpha: 0.93).cgColor,
+                NSColor(srgbRed: 0.08, green: 0.12, blue: 0.21, alpha: 0.90).cgColor,
+                p.withAlphaComponent(0.24).cgColor,
+            ]
+            baseTintLayer.opacity = 1
+            dotGridLayer.opacity = 0
+            spotlightDimLayer.opacity = 0
+            updateAura(around: winRect, in: b, primary: NSColor(srgbRed: 0.78, green: 0.90, blue: 1.0, alpha: 1), secondary: p, alpha: 0.42, spread: 230)
+            updateRim(around: winRect, color: NSColor(srgbRed: 0.80, green: 0.92, blue: 1.0, alpha: 1), alpha: 0.48, lineWidth: 4.0)
+            badgeLayer.opacity = state.sceneBadge.isEmpty ? 0 : 0.85
+
+        case .rain:
+            glassView.isHidden = true
+            baseTintLayer.colors = [
+                NSColor(srgbRed: 0.03, green: 0.05, blue: 0.10, alpha: 0.95).cgColor,
+                NSColor(srgbRed: 0.05, green: 0.08, blue: 0.15, alpha: 0.93).cgColor,
+                p.withAlphaComponent(0.26).cgColor,
+            ]
+            baseTintLayer.opacity = 1
+            dotGridLayer.opacity = 0
+            spotlightDimLayer.opacity = 0
+            updateAura(around: winRect, in: b, primary: p, secondary: NSColor(srgbRed: 0.24, green: 0.72, blue: 1.0, alpha: 1), alpha: 0.50, spread: 240)
+            updateRim(around: winRect, color: p, alpha: 0.55, lineWidth: 4.5)
+            badgeLayer.opacity = state.sceneBadge.isEmpty ? 0 : 0.85
+
+        case .petals:
+            glassView.isHidden = true
+            baseTintLayer.colors = [
+                NSColor(srgbRed: 0.11, green: 0.06, blue: 0.10, alpha: 0.92).cgColor,
+                NSColor(srgbRed: 0.15, green: 0.08, blue: 0.14, alpha: 0.88).cgColor,
+                NSColor(srgbRed: 0.26, green: 0.12, blue: 0.20, alpha: 0.84).cgColor,
+            ]
+            baseTintLayer.opacity = 1
+            dotGridLayer.opacity = 0
+            spotlightDimLayer.opacity = 0
+            updateAura(around: winRect, in: b, primary: NSColor(srgbRed: 1.0, green: 0.68, blue: 0.82, alpha: 1), secondary: p, alpha: 0.44, spread: 240)
+            updateRim(around: winRect, color: NSColor(srgbRed: 1.0, green: 0.72, blue: 0.84, alpha: 1), alpha: 0.48, lineWidth: 4.0)
             badgeLayer.opacity = state.sceneBadge.isEmpty ? 0 : 0.85
 
         case .aura, .auto:
@@ -734,8 +874,16 @@ final class AmbientOverlayNSView: NSView {
     private let bracketLayer = CAShapeLayer()
     /// 敲字爆发电火花（赛博模式：沿聚焦窗口底边/侧边升起细碎火花）
     private let sparkEmitter = CAEmitterLayer()
-    /// 轻盈半透明斜掠流星雨（流星雨模式：100% 穿透不挡视线和点击）
+    /// 明亮半透明斜掠流星雨（流星雨模式：100% 穿透不挡视线和点击）
     private let meteorOverlayEmitter = CAEmitterLayer()
+    /// 萤火微尘（温暖漂浮呼吸光点）
+    private let fireflyEmitter = CAEmitterLayer()
+    /// 静谧飘雪（轻盈虚化微雪随微风缓落）
+    private let snowEmitter = CAEmitterLayer()
+    /// 赛博细雨（极细半透明霓虹雨丝斜落）
+    private let rainEmitter = CAEmitterLayer()
+    /// 樱花微瓣（淡粉轻透花瓣旋转缓飘）
+    private let petalEmitter = CAEmitterLayer()
 
     private var currentState: BackdropState?
     private var renderedBounds: CGRect = .null
@@ -804,25 +952,139 @@ final class AmbientOverlayNSView: NSView {
         sparkEmitter.emitterCells = [sparkCell]
         root.addSublayer(sparkEmitter)
 
-        // 轻盈前景流星雨（半透明纤细，既酷炫又不影响看代码/网页）
+        // 明亮前景流星雨（双层流星：银蓝主流星 + 暖金长尾彗星，100% 穿透不挡点击）
         meteorOverlayEmitter.emitterShape = .rectangle
         meteorOverlayEmitter.renderMode = .additive
         meteorOverlayEmitter.birthRate = 0
         let mCell = CAEmitterCell()
         mCell.contents = FXSprites.meteor
-        mCell.birthRate = 0.75
-        mCell.lifetime = 1.45
+        mCell.birthRate = 1.25
+        mCell.lifetime = 1.60
         mCell.lifetimeRange = 0.45
-        mCell.velocity = 760
-        mCell.velocityRange = 280
+        mCell.velocity = 820
+        mCell.velocityRange = 260
         mCell.emissionLongitude = FXSprites.meteorAngle
-        mCell.emissionRange = 0.035
-        mCell.scale = 0.78
-        mCell.scaleRange = 0.32
-        mCell.alphaSpeed = -0.46
-        mCell.color = NSColor(srgbRed: 0.84, green: 0.95, blue: 1.0, alpha: 0.62).cgColor
-        meteorOverlayEmitter.emitterCells = [mCell]
+        mCell.emissionRange = 0.03
+        mCell.scale = 0.96
+        mCell.scaleRange = 0.34
+        mCell.alphaSpeed = -0.38
+        mCell.color = NSColor(srgbRed: 0.88, green: 0.96, blue: 1.0, alpha: 0.88).cgColor
+
+        let mGold = CAEmitterCell()
+        mGold.contents = FXSprites.meteor
+        mGold.birthRate = 0.42
+        mGold.lifetime = 1.85
+        mGold.lifetimeRange = 0.40
+        mGold.velocity = 660
+        mGold.velocityRange = 180
+        mGold.emissionLongitude = FXSprites.meteorAngle
+        mGold.emissionRange = 0.025
+        mGold.scale = 1.12
+        mGold.scaleRange = 0.28
+        mGold.alphaSpeed = -0.34
+        mGold.color = NSColor(srgbRed: 1.0, green: 0.90, blue: 0.72, alpha: 0.82).cgColor
+        meteorOverlayEmitter.emitterCells = [mCell, mGold]
         root.addSublayer(meteorOverlayEmitter)
+
+        // 萤火微尘：温暖金绿微光在屏幕自由漂浮呼吸，治愈完全不挡字
+        fireflyEmitter.emitterShape = .rectangle
+        fireflyEmitter.renderMode = .additive
+        fireflyEmitter.birthRate = 0
+        let ffWarm = CAEmitterCell()
+        ffWarm.contents = FXSprites.firefly
+        ffWarm.birthRate = 2.6
+        ffWarm.lifetime = 6.5
+        ffWarm.lifetimeRange = 2.5
+        ffWarm.velocity = 18
+        ffWarm.velocityRange = 14
+        ffWarm.emissionRange = .pi * 2
+        ffWarm.yAcceleration = 3
+        ffWarm.scale = 0.52
+        ffWarm.scaleRange = 0.30
+        ffWarm.alphaRange = 0.30
+        ffWarm.alphaSpeed = -0.14
+        ffWarm.color = NSColor(srgbRed: 1.0, green: 0.88, blue: 0.45, alpha: 0.68).cgColor
+
+        let ffMint = CAEmitterCell()
+        ffMint.contents = FXSprites.firefly
+        ffMint.birthRate = 1.4
+        ffMint.lifetime = 7.0
+        ffMint.lifetimeRange = 2.5
+        ffMint.velocity = 14
+        ffMint.velocityRange = 10
+        ffMint.emissionRange = .pi * 2
+        ffMint.scale = 0.42
+        ffMint.scaleRange = 0.24
+        ffMint.alphaSpeed = -0.13
+        ffMint.color = NSColor(srgbRed: 0.56, green: 0.98, blue: 0.74, alpha: 0.58).cgColor
+        fireflyEmitter.emitterCells = [ffWarm, ffMint]
+        root.addSublayer(fireflyEmitter)
+
+        // 静谧飘雪：极轻盈虚化雪花随微风缓缓飘落
+        snowEmitter.emitterShape = .line
+        snowEmitter.renderMode = .unordered
+        snowEmitter.birthRate = 0
+        let snowNear = CAEmitterCell()
+        snowNear.contents = FXSprites.snow
+        snowNear.birthRate = 5.5
+        snowNear.lifetime = 16.0
+        snowNear.lifetimeRange = 4.0
+        snowNear.velocity = 44
+        snowNear.velocityRange = 22
+        snowNear.emissionLongitude = -.pi / 2
+        snowNear.emissionRange = 0.28
+        snowNear.xAcceleration = 10
+        snowNear.scale = 0.48
+        snowNear.scaleRange = 0.30
+        snowNear.alphaRange = 0.25
+        snowNear.alphaSpeed = -0.04
+        snowNear.color = NSColor(srgbRed: 0.92, green: 0.96, blue: 1.0, alpha: 0.52).cgColor
+        snowEmitter.emitterCells = [snowNear]
+        root.addSublayer(snowEmitter)
+
+        // 赛博细雨：深夜 Lo-Fi 极细斜雨丝
+        rainEmitter.emitterShape = .line
+        rainEmitter.renderMode = .additive
+        rainEmitter.birthRate = 0
+        let rainCell = CAEmitterCell()
+        rainCell.contents = FXSprites.rain
+        rainCell.birthRate = 18.0
+        rainCell.lifetime = 1.8
+        rainCell.lifetimeRange = 0.5
+        rainCell.velocity = 920
+        rainCell.velocityRange = 240
+        rainCell.emissionLongitude = FXSprites.rainAngle
+        rainCell.emissionRange = 0.02
+        rainCell.scale = 0.85
+        rainCell.scaleRange = 0.35
+        rainCell.alphaSpeed = -0.25
+        rainCell.color = NSColor(srgbRed: 0.68, green: 0.90, blue: 1.0, alpha: 0.36).cgColor
+        rainEmitter.emitterCells = [rainCell]
+        root.addSublayer(rainEmitter)
+
+        // 樱花微瓣：轻透樱瓣旋转斜飘
+        petalEmitter.emitterShape = .line
+        petalEmitter.renderMode = .unordered
+        petalEmitter.birthRate = 0
+        let petalCell = CAEmitterCell()
+        petalCell.contents = FXSprites.petal
+        petalCell.birthRate = 2.6
+        petalCell.lifetime = 14.0
+        petalCell.lifetimeRange = 4.0
+        petalCell.velocity = 62
+        petalCell.velocityRange = 26
+        petalCell.emissionLongitude = -.pi * 0.68
+        petalCell.emissionRange = 0.25
+        petalCell.xAcceleration = -12
+        petalCell.yAcceleration = -6
+        petalCell.spin = 0.9
+        petalCell.spinRange = 1.2
+        petalCell.scale = 0.62
+        petalCell.scaleRange = 0.28
+        petalCell.alphaSpeed = -0.04
+        petalCell.color = NSColor(srgbRed: 1.0, green: 0.86, blue: 0.92, alpha: 0.56).cgColor
+        petalEmitter.emitterCells = [petalCell]
+        root.addSublayer(petalEmitter)
     }
 
     override func layout() {
@@ -834,7 +1096,19 @@ final class AmbientOverlayNSView: NSView {
         sparkEmitter.frame = bounds
         meteorOverlayEmitter.frame = bounds
         meteorOverlayEmitter.emitterPosition = CGPoint(x: bounds.width * 0.68, y: bounds.height * 0.94)
-        meteorOverlayEmitter.emitterSize = CGSize(width: bounds.width * 1.15, height: bounds.height * 0.28)
+        meteorOverlayEmitter.emitterSize = CGSize(width: bounds.width * 1.20, height: bounds.height * 0.34)
+        fireflyEmitter.frame = bounds
+        fireflyEmitter.emitterPosition = CGPoint(x: bounds.midX, y: bounds.midY)
+        fireflyEmitter.emitterSize = bounds.size
+        snowEmitter.frame = bounds
+        snowEmitter.emitterPosition = CGPoint(x: bounds.midX - bounds.width * 0.1, y: bounds.height + 12)
+        snowEmitter.emitterSize = CGSize(width: bounds.width * 1.25, height: 1)
+        rainEmitter.frame = bounds
+        rainEmitter.emitterPosition = CGPoint(x: bounds.midX + bounds.width * 0.12, y: bounds.height + 24)
+        rainEmitter.emitterSize = CGSize(width: bounds.width * 1.30, height: 1)
+        petalEmitter.frame = bounds
+        petalEmitter.emitterPosition = CGPoint(x: bounds.midX + bounds.width * 0.25, y: bounds.height + 16)
+        petalEmitter.emitterSize = CGSize(width: bounds.width * 1.25, height: 1)
         CATransaction.commit()
         if let st = currentState { apply(st, animated: false) }
     }
@@ -866,6 +1140,10 @@ final class AmbientOverlayNSView: NSView {
         typingEnergy = 0
         sparkEmitter.setEmission(0)
         meteorOverlayEmitter.setEmission(0)
+        fireflyEmitter.setEmission(0)
+        snowEmitter.setEmission(0)
+        rainEmitter.setEmission(0)
+        petalEmitter.setEmission(0)
         stopPulseBreath()
     }
 
@@ -883,8 +1161,8 @@ final class AmbientOverlayNSView: NSView {
         if !state.effectsEnabled {
             typingEnergy = 0
             if state.staticAura {
-                layoutEdges(thickness: 12)
-                setEdgeColors(primary: state.primaryColor, secondary: state.secondaryColor, alpha: 0.15)
+                layoutEdges(thickness: 9)
+                setEdgeColors(primary: state.primaryColor, secondary: state.secondaryColor, alpha: 0.10)
             } else {
                 for edge in [topEdge, bottomEdge, leftEdge, rightEdge] { edge.opacity = 0 }
             }
@@ -892,34 +1170,42 @@ final class AmbientOverlayNSView: NSView {
             bracketLayer.opacity = 0
             sparkEmitter.setEmission(0)
             meteorOverlayEmitter.setEmission(0)
+            fireflyEmitter.setEmission(0)
+            snowEmitter.setEmission(0)
+            rainEmitter.setEmission(0)
+            petalEmitter.setEmission(0)
             stopPulseBreath()
             CATransaction.commit()
             return
         }
 
-        // 更新窗口聚焦框几何
+        // 更新主窗口聚焦框几何（小弹窗已在 StageUI 层过滤，这里只给真正的主工作窗画细腻边框）
         if let rect = winRect, !dragging {
             let r = rect.insetBy(dx: -1.5, dy: -1.5)
             focusRimLayer.path = CGPath(roundedRect: r, cornerWidth: 11, cornerHeight: 11, transform: nil)
-            bracketLayer.path = makeCornerBrackets(around: r, arm: 26)
+            bracketLayer.path = makeCornerBrackets(around: r, arm: 24)
             sparkEmitter.emitterPosition = CGPoint(x: r.midX, y: max(6, r.minY + 2))
             sparkEmitter.emitterSize = CGSize(width: max(80, r.width * 0.85), height: 4)
             switch state.look {
             case .cyber:
-                focusRimLayer.opacity = 0.92
-                bracketLayer.opacity = 0.88
-                startPulseBreath(minOpacity: 0.65, maxOpacity: 0.98, duration: 2.2)
+                focusRimLayer.opacity = 0.78
+                bracketLayer.opacity = 0.78
+                startPulseBreath(minOpacity: 0.50, maxOpacity: 0.82, duration: 2.2)
             case .aura, .auto:
-                focusRimLayer.opacity = 0.86
+                focusRimLayer.opacity = 0.70
                 bracketLayer.opacity = 0
-                startPulseBreath(minOpacity: 0.55, maxOpacity: 0.95, duration: 3.0)
+                startPulseBreath(minOpacity: 0.42, maxOpacity: 0.75, duration: 3.0)
             case .stage:
-                focusRimLayer.opacity = 0.72
+                focusRimLayer.opacity = 0.58
                 bracketLayer.opacity = 0
-                startPulseBreath(minOpacity: 0.50, maxOpacity: 0.85, duration: 3.6)
-            case .grid, .meteor, .spotlight:
-                focusRimLayer.opacity = state.look == .grid ? 0.55 : (state.look == .meteor ? 0.68 : 0.90)
-                bracketLayer.opacity = state.look == .grid ? 0.95 : 0
+                startPulseBreath(minOpacity: 0.36, maxOpacity: 0.68, duration: 3.6)
+            case .meteor, .firefly, .snow, .rain, .petals:
+                focusRimLayer.opacity = 0.44
+                bracketLayer.opacity = 0
+                stopPulseBreath()
+            case .grid, .spotlight:
+                focusRimLayer.opacity = state.look == .grid ? 0.48 : 0.76
+                bracketLayer.opacity = state.look == .grid ? 0.82 : 0
                 stopPulseBreath()
             case .wallpaper, .glass: break
             }
@@ -944,43 +1230,50 @@ final class AmbientOverlayNSView: NSView {
         CATransaction.begin()
         CATransaction.setAnimationDuration(0.08)
 
-        // 1. 聚焦窗口霓虹外框：打字越快，边越亮、光晕越厚、色温越燃
+        // 1. 聚焦主窗口细腻外框：打字越快越亮、色温越燃（非主窗已被过滤，绝不留残影线）
         let hasWin = st.activeWindowRect != nil && !dragging
         if hasWin {
-            focusRimLayer.strokeColor = hot.withAlphaComponent(min(1.0, 0.72 + e * 0.28)).cgColor
-            focusRimLayer.lineWidth = (st.look == .cyber ? 2.4 : 2.0) + e * (st.look == .cyber ? 2.6 : 1.6)
+            focusRimLayer.strokeColor = hot.withAlphaComponent(min(0.95, 0.56 + e * 0.35)).cgColor
+            focusRimLayer.lineWidth = (st.look == .cyber ? 1.9 : 1.5) + e * (st.look == .cyber ? 1.8 : 1.1)
             focusRimLayer.shadowColor = hot.cgColor
-            focusRimLayer.shadowRadius = 10 + e * 22
-            focusRimLayer.shadowOpacity = Float(min(1.0, 0.75 + e * 0.25))
+            focusRimLayer.shadowRadius = 7 + e * 14
+            focusRimLayer.shadowOpacity = Float(min(0.90, 0.55 + e * 0.32))
             focusRimLayer.shadowOffset = .zero
 
             if st.look == .cyber || st.look == .grid {
                 let cornerColor = e > 0.55 ? NSColor.white.blended(withFraction: 0.45, of: hot) ?? hot : hot
                 bracketLayer.strokeColor = cornerColor.cgColor
                 bracketLayer.shadowColor = hot.cgColor
-                bracketLayer.shadowRadius = 8 + e * 16
-                bracketLayer.shadowOpacity = 0.95
+                bracketLayer.shadowRadius = 6 + e * 12
+                bracketLayer.shadowOpacity = 0.85
                 bracketLayer.shadowOffset = .zero
             }
         }
 
-        // 2. 屏幕四边流光边带：打字时加厚、提亮
-        let baseThickness: CGFloat = st.look == .aura ? 20 : (st.look == .cyber ? 16 : 14)
-        layoutEdges(thickness: baseThickness + e * 22)
-        let baseEdgeAlpha: CGFloat = st.look == .cyber ? 0.36 : (st.look == .aura ? 0.40 : 0.28)
-        setEdgeColors(primary: hot, secondary: st.secondaryColor, alpha: min(0.88, baseEdgeAlpha + e * 0.48))
+        // 2. 屏幕四边氛围灯（调柔和克制，不抢工作视线，打字时轻柔脉动）
+        let baseThickness: CGFloat = st.look == .aura ? 13 : (st.look == .cyber ? 11 : 9)
+        layoutEdges(thickness: baseThickness + e * 10)
+        let baseEdgeAlpha: CGFloat = switch st.look {
+        case .cyber: 0.19
+        case .aura, .auto: 0.21
+        case .stage: 0.18
+        case .meteor, .firefly, .snow, .rain, .petals: 0.13
+        default: 0.15
+        }
+        setEdgeColors(primary: hot, secondary: st.secondaryColor, alpha: min(0.46, baseEdgeAlpha + e * 0.24))
 
-        // 3. 粒子特效联动：
-        // - 赛博脉冲：打字越快电火花越密集，停手立刻归零
+        // 3. 粒子特效联动（100% GPU，互不冲突，切走立刻停发）
         if st.look == .cyber && hasWin {
-            sparkEmitter.setEmission(e > 0.08 ? Float(e * 1.45) : 0)
+            sparkEmitter.setEmission(e > 0.08 ? Float(e * 1.40) : 0)
             sparkEmitter.setValue(hot.withAlphaComponent(0.95).cgColor, forKeyPath: "emitterCells.spark.color")
         } else {
             sparkEmitter.setEmission(0)
         }
-
-        // - 流星雨：静止时悠闲飘过，打字或切场景时触发流星雨爆发！
-        meteorOverlayEmitter.setEmission(st.look == .meteor ? Float(0.85 + e * 3.8) : 0)
+        meteorOverlayEmitter.setEmission(st.look == .meteor ? Float(1.15 + e * 2.6) : 0)
+        fireflyEmitter.setEmission(st.look == .firefly ? Float(1.0 + e * 1.3) : 0)
+        snowEmitter.setEmission(st.look == .snow ? Float(1.0 + e * 0.5) : 0)
+        rainEmitter.setEmission(st.look == .rain ? Float(1.0 + e * 0.8) : 0)
+        petalEmitter.setEmission(st.look == .petals ? Float(1.0 + e * 0.7) : 0)
 
         CATransaction.commit()
     }

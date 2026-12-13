@@ -32,6 +32,8 @@ final class Curtain {
     private var pausedDisplays = Set<String>()
     private var reduceMotion = false
     private var dragging = false
+    /// 记录每块屏上次画了发光外框的窗口 ID 与矩形：窗口一旦关闭或挪动，心跳立即自愈清除残影线
+    private var lastHighlighted: [String: (id: UInt32, frame: CGRect)] = [:]
 
     var hint = "" { didSet { if hint != oldValue && isShown { refreshReactive(animated: false) } } }
     var look: CurtainLook = .auto
@@ -219,7 +221,19 @@ final class Curtain {
         let missing = pausedDisplays.subtracting(spaces.ids.keys)
         let away = model.stage.awayDisplays(current: spaces.ids).union(spaces.fullscreen).union(missing).intersection(entries.keys)
         let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || ProcessInfo.processInfo.isLowPowerModeEnabled
-        guard !onlyIfChanged || moved || away != pausedDisplays || reduced != reduceMotion else { return false }
+        var highlightDrifted = false
+        if onlyIfChanged && !lastHighlighted.isEmpty {
+            let liveFrames = model.system.frames(of: Array(Set(lastHighlighted.values.map(\.id))))
+            for (u, prev) in lastHighlighted where !away.contains(u) {
+                guard let cur = liveFrames[prev.id] else { highlightDrifted = true; break }
+                if abs(cur.minX - prev.frame.minX) > 4 || abs(cur.minY - prev.frame.minY) > 4
+                    || abs(cur.width - prev.frame.width) > 4 || abs(cur.height - prev.frame.height) > 4 {
+                    highlightDrifted = true
+                    break
+                }
+            }
+        }
+        guard !onlyIfChanged || moved || highlightDrifted || away != pausedDisplays || reduced != reduceMotion else { return false }
         reduceMotion = reduced
         for u in away.subtracting(pausedDisplays) {
             guard let entry = entries[u] else { continue }
@@ -229,6 +243,7 @@ final class Curtain {
             entry.overlayPanel.orderOut(nil)
             energyByDisplay[u] = nil
             lastSceneKey[u] = nil
+            lastHighlighted[u] = nil
         }
         pausedDisplays = away
         defer { stopDecayIfIdle() }
@@ -247,9 +262,14 @@ final class Curtain {
         if let focusedWin { ids.insert(focusedWin.id) }
         let frames = model.system.frames(of: Array(ids))
         if let fw = focusedWin {
-            let u = frames[fw.id].flatMap { model.profile.display(containing: $0.center)?.uuid } ?? fw.displayUUID
+            let fwFrame = frames[fw.id] ?? fw.frame
+            let u = model.profile.display(containing: fwFrame.center)?.uuid ?? fw.displayUUID
             focusedDisplayUUID = u
-            if let u, !away.contains(u) { activeWindows[u] = fw }
+            // 小弹窗、对话框、固定尺寸窗、访达/系统设置等随手浮窗不画霓虹发光边框，避免关闭后屏幕中间残留亮线
+            if let u, !away.contains(u), let entry = entries[u],
+               shouldHighlightWindow(fw, frame: fwFrame, on: entry.screen, model: model) {
+                activeWindows[u] = fw
+            }
         } else {
             focusedDisplayUUID = model.stage.currentDisplay()
         }
@@ -258,17 +278,22 @@ final class Curtain {
             let scene = model.showingScene[u].flatMap { id in model.contexts.first { $0.id == id } }
             let st = model.stage.stage(for: u)
             let activeWin = activeWindows[u]
-            // 读取最新窗口坐标（CG 全局坐标 → 屏幕内左下原点局部坐标）
+            // 读取最新窗口坐标（仅当窗口当前确实在 WindowServer 上可见且属于主工作窗时才画发光外框）
             var localRect: CGRect?
-            if let w = activeWin {
-                let cgFrame = frames[w.id] ?? w.frame
-                if cgFrame.width >= 100 && cgFrame.height >= 80 {
-                    let nsGlobal = CGRect(x: cgFrame.minX, y: primaryH - cgFrame.maxY, width: cgFrame.width, height: cgFrame.height)
-                    let local = CGRect(x: nsGlobal.minX - entry.screen.frame.minX,
-                                       y: nsGlobal.minY - entry.screen.frame.minY,
-                                       width: nsGlobal.width, height: nsGlobal.height)
-                    if local.intersects(entry.view.bounds) { localRect = local }
+            if let w = activeWin, let cgFrame = frames[w.id],
+               shouldHighlightWindow(w, frame: cgFrame, on: entry.screen, model: model) {
+                let nsGlobal = CGRect(x: cgFrame.minX, y: primaryH - cgFrame.maxY, width: cgFrame.width, height: cgFrame.height)
+                let local = CGRect(x: nsGlobal.minX - entry.screen.frame.minX,
+                                   y: nsGlobal.minY - entry.screen.frame.minY,
+                                   width: nsGlobal.width, height: nsGlobal.height)
+                if local.intersects(entry.view.bounds) {
+                    localRect = local
+                    lastHighlighted[u] = (w.id, cgFrame)
+                } else {
+                    lastHighlighted[u] = nil
                 }
+            } else {
+                lastHighlighted[u] = nil
             }
             // 解析实际风格：单场景专属 > 按场景自动适配 > 全局设置
             let chosen = scene?.backdrop ?? look
@@ -316,6 +341,7 @@ final class Curtain {
         pausedDisplays.removeAll()
         lastEffectiveLook.removeAll()
         lastSceneKey.removeAll()
+        lastHighlighted.removeAll()
         for entry in entries.values {
             entry.view.pause()
             entry.overlayView.pause()
@@ -326,6 +352,15 @@ final class Curtain {
         NSAnimationContext.runAnimationGroup({ $0.duration = 0.24; oldPanels.forEach { $0.animator().alphaValue = 0 } }) {
             oldPanels.forEach { $0.orderOut(nil) }
         }
+    }
+
+    private func shouldHighlightWindow(_ w: WindowInfo, frame: CGRect, on screen: NSScreen, model: AppModel) -> Bool {
+        guard model.stage.stageable(w),
+              w.fixedSize != true,
+              !model.stage.companions.contains(w.id) else { return false }
+        let minW = max(560, screen.visibleFrame.width * 0.36)
+        let minH = max(420, screen.visibleFrame.height * 0.40)
+        return frame.width >= minW && frame.height >= minH
     }
 
     private func screenUUID(_ s: NSScreen) -> String? {

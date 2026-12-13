@@ -73,15 +73,19 @@ public enum Trigger: Codable, Equatable {
 
 public enum ShelfEdge: String, Codable, CaseIterable { case left, right, off }
 
-/// 舞台模式的背景幕布风格：支持按场景自动适配、赛博脉冲（敲字发光）、星空流星雨、流光呼吸、聚焦聚光灯、科技点阵、极光剧场、纯净壁纸、毛玻璃。
+/// 舞台模式的背景幕布风格：支持按场景自动适配、赛博脉冲、星空流星雨、萤火微尘、静谧飘雪、赛博细雨、樱花微瓣、流光呼吸、聚焦聚光灯、科技点阵、极光剧场、纯净壁纸、毛玻璃。
 public enum CurtainLook: String, Codable, CaseIterable {
-    case auto       // 🪄 按当前场景自动适配（代码→赛博脉冲、浏览器/文档→星空流星雨、聊天→流光呼吸、其余→极光剧场）
+    case auto       // 🪄 按当前场景自动适配
     case cyber      // ⚡️ 赛博脉冲（敲字越快发光越强、电火花与霓虹扫光）
-    case meteor     // 🌠 星空流星雨（深空星海 + 斜掠流星，打字或切场景触发流星爆发）
+    case meteor     // 🌠 星空流星雨（深空星海 + 明亮斜掠流星，打字或切场景触发流星爆发）
+    case firefly    // ✨ 萤火微尘（温暖微光萤火漂浮呼吸，治愈不挡视线）
+    case snow       // ❄️ 静谧飘雪（轻盈虚化微雪随风缓落，专注不挡文字）
+    case rain       // 🌧 赛博细雨（极细半透明雨丝斜落，深夜 Lo-Fi 编程氛围）
+    case petals     // 🌸 樱花微瓣（轻透樱瓣旋转缓飘，诗意轻松不打扰）
     case aura       // 🌈 流光呼吸（提取当前 App 主题色，动态流动光晕 + 敲字增亮）
-    case spotlight  // 🔦 聚焦聚光灯（周围压暗、当前窗口霓虹高亮锁焦）
+    case spotlight  // 🔦 聚焦聚光灯（周围压暗、当前窗口柔和锁焦）
     case grid       // 🧭 科技点阵（极客蓝图点阵 + 四角发光准星 + 敲字脉冲）
-    case stage      // ✨ 极光剧场（流动北极光色带 + 角落场景名与专注时长水印）
+    case stage      // 🎭 极光剧场（流动北极光色带 + 角落场景名与专注时长水印）
     case wallpaper  // 🖼 纯净壁纸（克制无前景特效）
     case glass      // 🌫 经典毛玻璃（全屏磨砂无前景特效）
 
@@ -90,6 +94,10 @@ public enum CurtainLook: String, Codable, CaseIterable {
         case .auto: return "按场景自动适配"
         case .cyber: return "赛博脉冲 · 敲字发光"
         case .meteor: return "星空流星雨"
+        case .firefly: return "萤火微尘"
+        case .snow: return "静谧飘雪"
+        case .rain: return "赛博细雨"
+        case .petals: return "樱花微瓣"
         case .aura: return "流光呼吸"
         case .spotlight: return "聚焦聚光灯"
         case .grid: return "科技点阵"
@@ -104,10 +112,14 @@ public enum CurtainLook: String, Codable, CaseIterable {
         case .auto: return "🪄"
         case .cyber: return "⚡️"
         case .meteor: return "🌠"
+        case .firefly: return "✨"
+        case .snow: return "❄️"
+        case .rain: return "🌧"
+        case .petals: return "🌸"
         case .aura: return "🌈"
         case .spotlight: return "🔦"
         case .grid: return "🧭"
-        case .stage: return "✨"
+        case .stage: return "🎭"
         case .wallpaper: return "🖼"
         case .glass: return "🌫"
         }
@@ -116,11 +128,15 @@ public enum CurtainLook: String, Codable, CaseIterable {
     public var note: String {
         switch self {
         case .auto: return "代码/终端自动切赛博脉冲（敲字发光）、浏览器/文档切星空流星雨、聊天切流光呼吸、其余切极光剧场；也可在场景工坊为单个场景指定背景"
-        case .cyber: return "专为编程打造：跟随敲字节奏实时增亮窗口霓虹边框与屏幕边缘流光，手速越快越炽热并迸发细碎电火花（绝不记录按键内容）"
-        case .meteor: return "深邃星空 + 轻盈半透明流星斜掠屏幕（100% 穿透不挡点击），切场景或连续打字时触发流星雨爆发"
-        case .aura: return "自动提取当前窗口 App 主题色，流动呼吸光晕 + 屏幕四周流光边带，打字时同步脉动"
-        case .spotlight: return "周围柔和压暗，只把当前聚焦窗口打上高对比霓虹描边与聚光灯，分屏一眼锁焦"
-        case .grid: return "深色极客点阵画布 + 当前窗口四角发光 HUD 准星，打字时微微脉冲"
+        case .cyber: return "专为编程打造：跟随敲字节奏实时增亮主窗口边框与柔和边灯，手速越快越炽热并迸发细碎电火花（绝不记录按键内容）"
+        case .meteor: return "深邃星空 + 明亮半透明流星斜掠屏幕（100% 穿透不挡点击），切场景或连续打字时触发流星雨爆发"
+        case .firefly: return "温暖金绿萤火光点在屏幕上悠闲漂浮呼吸，治愈安静、完全不挡文字与点击"
+        case .snow: return "极轻盈虚化微雪随微风缓缓飘落，冬季深夜专注氛围，100% 鼠标穿透"
+        case .rain: return "极细半透明霓虹雨丝斜落屏幕，Lo-Fi 雨夜写代码氛围，绝不遮挡内容"
+        case .petals: return "轻透淡粉樱花微瓣随微风旋转缓飘，轻松诗意、100% 穿透不打扰工作"
+        case .aura: return "自动提取当前窗口 App 主题色，流动呼吸光晕 + 柔和屏幕边灯，打字时同步脉动"
+        case .spotlight: return "周围柔和压暗，只把当前聚焦主窗口打上细腻描边与聚光灯，分屏一眼锁焦"
+        case .grid: return "深色极客点阵画布 + 当前主窗口四角发光 HUD 准星，打字时微微脉冲"
         case .stage: return "柔和流动北极光背景 + 留白角落场景名与本次专注时长"
         case .wallpaper: return "透出你的原版壁纸，关闭所有前景灯效，最清爽克制"
         case .glass: return "全屏磨砂毛玻璃盖住桌面图标，关闭所有前景灯效，极致安静"
