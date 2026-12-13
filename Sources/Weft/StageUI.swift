@@ -219,7 +219,8 @@ final class Curtain {
         let spaces = model.system.displaySpaceSnapshot()
         // 切换中可能短暂读不到某块屏的 Space。等确认回到舞台再恢复。
         let missing = pausedDisplays.subtracting(spaces.ids.keys)
-        let away = model.stage.awayDisplays(current: spaces.ids).union(spaces.fullscreen).union(missing).intersection(entries.keys)
+        let away = model.stage.awayDisplays(current: spaces.ids, existing: spaces.existing, fullscreen: spaces.fullscreen)
+            .union(spaces.fullscreen).union(missing).intersection(entries.keys)
         let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || ProcessInfo.processInfo.isLowPowerModeEnabled
         var highlightDrifted = false
         if onlyIfChanged && !lastHighlighted.isEmpty {

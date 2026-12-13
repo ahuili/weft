@@ -53,7 +53,11 @@ final class FakeWindows: WindowActions {
     }
     /// 模拟系统桌面：每块屏现在显示的桌面
     var spaces: [String: Int] = [:]
+    var existingSpaces: [String: Set<Int>] = [:]
+    var fullscreenSet: Set<String> = []
     func displaySpaces() -> [String: Int] { spaces }
+    func existingDisplaySpaces() -> [String: Set<Int>] { existingSpaces }
+    func fullscreenDisplays() -> Set<String> { fullscreenSet }
     func setMinimized(_ id: UInt32, _ m: Bool) -> Bool {
         guard let i = wins.firstIndex(where: { $0.id == id }) else { return false }
         if wins[i].isMinimized != m { log.append("min \(id) \(m)") }
@@ -2545,6 +2549,36 @@ do {
           && f.log.last == "focus 55", "新建成功立即切到独立工作区并聚焦，另一屏不动")
     check(WeftSettings().freeFloatUnassigned, "新设置默认让未归类软件浮在固定工作区上")
 } catch { check(false, "固定工作区场景库测试失败：\(error)") }
+
+// MARK: 息屏唤醒/外接屏重连导致 Space ID 变更时的自愈（绝不让外接屏永久卡在 away 导致场景全部消失）
+do {
+    let f = FakeWindows(sampleWindows(both), both)
+    f.spaces = ["LAPTOP": 3, "DELL": 715]
+    f.existingSpaces = ["LAPTOP": [3], "DELL": [715]]
+    let sm = StashManager(actions: f, store: Store(dir: tmp.appendingPathComponent("space-rebind")))
+    let st = StageManager(actions: f, stash: sm)
+    st.hideStrategy = .hybridFocus; st.verifyDelay = 0
+    _ = st.applySlots([
+        (display: "LAPTOP", spec: StageSpec(.focus), slots: [21], stacks: [:]),
+        (display: "DELL", spec: StageSpec(.full), slots: [11], stacks: [:]),
+    ], switchingScene: true)
+    check(st.awayDisplays().isEmpty, "初始双屏均在各自舞台桌面")
+    // 1. 用户真的切去了外接屏的第 2 个系统桌面（旧 715 仍存在）→ 必须识别为 away
+    f.spaces["DELL"] = 716
+    f.existingSpaces["DELL"] = [715, 716]
+    check(st.awayDisplays() == ["DELL"], "旧 Space 仍存在时切到新桌面正确判为 away")
+    // 2. 息屏唤醒后系统销毁旧 715 并重建单桌面 718（715 不复存在）→ 自动重新绑定 718，绝不卡死在 away
+    f.spaces["DELL"] = 718
+    f.existingSpaces["DELL"] = [718]
+    check(st.awayDisplays().isEmpty, "旧 Space 已销毁时自动重绑新桌面，不再误判为 away")
+    let pl = ScenePlacement(displayUUID: "DELL", displayIndex: 1, spec: StageSpec(.full),
+                            members: [ContextResolver.member(f.wins.first { $0.id == 11 }!)])
+    let avail = st.sceneAvailability(pl, ids: [11], on: "DELL", live: f.windows(), away: st.awayDisplays().contains("DELL"))
+    check(avail == .ready, "自动重绑后外接屏场景立刻恢复 .ready（不再全部变成 .otherSpace 消失）")
+    // 3. 原生全屏 App 时即使只有新 Space ID 也正确判为 away
+    f.fullscreenSet = ["DELL"]
+    check(st.awayDisplays() == ["DELL"], "原生全屏 App 时仍正确暂停该屏舞台")
+}
 
 print("\n离线测试：\(passes) 通过，\(failures) 失败")
 

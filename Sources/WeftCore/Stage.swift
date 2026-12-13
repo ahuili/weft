@@ -280,13 +280,29 @@ public final class StageManager {
     }
 
     private var lastAway = Set<String>()
-    /// 现在不在舞台那个桌面上的屏幕
+    /// 现在不在舞台那个桌面上的屏幕。
+    /// 若息屏/唤醒或外接屏重连导致 macOS 销毁了旧 Space 并分配了全新 Space ID（原 ID 已不在现存普通桌面集合中），
+    /// 自动重新绑定到新的普通桌面，避免外接屏永久卡死在「不在舞台桌面」导致场景全部消失。
     public func awayDisplays() -> Set<String> {
-        awayDisplays(current: actions.displaySpaces())
+        awayDisplays(current: actions.displaySpaces(), existing: actions.existingDisplaySpaces(), fullscreen: actions.fullscreenDisplays())
     }
 
-    package func awayDisplays(current cur: [String: Int]) -> Set<String> {
-        return Set(spaceOf.compactMap { u, s in cur[u].map { $0 != s } == true ? u : nil })
+    package func awayDisplays(current cur: [String: Int], existing: [String: Set<Int>] = [:], fullscreen: Set<String> = []) -> Set<String> {
+        var away = Set<String>()
+        for (u, recorded) in Array(spaceOf) {
+            if fullscreen.contains(u) {
+                away.insert(u)
+                continue
+            }
+            guard let now = cur[u], now != recorded else { continue }
+            if let desktops = existing[u], !desktops.isEmpty, !desktops.contains(recorded), desktops.contains(now) {
+                spaceOf[u] = now
+                log("屏幕桌面号因唤醒/重连变更，自动重新绑定：\(recorded) → \(now)")
+                continue
+            }
+            away.insert(u)
+        }
+        return away
     }
     /// 用户动过窗口后，等多久没有新动作才处理（磁吸归位）
     public var settleDelay: TimeInterval = 1.2

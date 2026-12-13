@@ -43,11 +43,16 @@ public protocol WindowActions: AnyObject {
     func frames(of ids: [UInt32]) -> [UInt32: CGRect]
     /// 每块屏现在显示的是第几个系统桌面（Space id）
     func displaySpaces() -> [String: Int]
+    /// 每块屏当前实际存在的普通桌面 Space ID 集合（空字典表示未知/测试桩）
+    func existingDisplaySpaces() -> [String: Set<Int>]
+    func fullscreenDisplays() -> Set<String>
 }
 
 public extension WindowActions {
     func windows(refreshing bundles: Set<String>) -> [WindowInfo] { windows() }
     func displaySpaces() -> [String: Int] { [:] }
+    func existingDisplaySpaces() -> [String: Set<Int>] { [:] }
+    func fullscreenDisplays() -> Set<String> { [] }
     func exists(_ id: UInt32) -> Bool { windows().contains { $0.id == id } }
     var canObserve: Bool { true }
     func isHidden(_ w: WindowInfo) -> Bool {
@@ -511,29 +516,37 @@ public final class SystemWindows: WindowActions {
     }
 
     public func displaySpaces() -> [String: Int] { displaySpaceSnapshot().ids }
+    public func existingDisplaySpaces() -> [String: Set<Int>] { displaySpaceSnapshot().existing }
+    public func fullscreenDisplays() -> Set<String> { displaySpaceSnapshot().fullscreen }
 
-    /// 幕布也覆盖尚未摆场景的屏。一次查询同时识别这些屏上的原生全屏 Space。
-    package func displaySpaceSnapshot() -> (ids: [String: Int], fullscreen: Set<String>) {
+    /// 幕布也覆盖尚未摆场景的屏。一次查询同时识别这些屏上的当前 Space、所有现存普通桌面 Space 与原生全屏 Space。
+    package func displaySpaceSnapshot() -> (ids: [String: Int], existing: [String: Set<Int>], fullscreen: Set<String>) {
         let arr = CGSCopyManagedDisplaySpaces(CGSMainConnectionID())?.takeRetainedValue() as? [[String: Any]] ?? []
         return Self.spaceSnapshot(arr, allDisplays: profile().displays.map(\.uuid))
     }
 
     package static func spaceSnapshot(_ spaces: [[String: Any]], allDisplays: @autoclosure () -> [String])
-        -> (ids: [String: Int], fullscreen: Set<String>) {
+        -> (ids: [String: Int], existing: [String: Set<Int>], fullscreen: Set<String>) {
         var out: [String: Int] = [:]
+        var existing: [String: Set<Int>] = [:]
         var fullscreen: Set<String> = []
         for d in spaces {
             guard let current = d["Current Space"] as? [String: Any], let sid = current["ManagedSpaceID"] as? Int,
                   let id = d["Display Identifier"] as? String else { continue }
-            let type = current["type"] as? Int ?? (d["Spaces"] as? [[String: Any]])?
-                .first(where: { $0["ManagedSpaceID"] as? Int == sid })?["type"] as? Int ?? 0
+            let list = (d["Spaces"] as? [[String: Any]]) ?? []
+            let type = current["type"] as? Int ?? list.first(where: { $0["ManagedSpaceID"] as? Int == sid })?["type"] as? Int ?? 0
+            let desktopIDs = Set(list.compactMap { sp -> Int? in
+                guard (sp["type"] as? Int ?? 0) == 0 else { return nil }
+                return sp["ManagedSpaceID"] as? Int
+            })
             // 「显示器使用独立空间」关掉时只有一个 "Main"：所有屏共用
             for u in id == "Main" ? allDisplays() : [id] {
                 out[u] = sid
+                if !desktopIDs.isEmpty { existing[u] = desktopIDs }
                 if type != 0 { fullscreen.insert(u) }
             }
         }
-        return (out, fullscreen)
+        return (out, existing, fullscreen)
     }
 
     /// 锁屏 / 登录窗口在前面时，AX 拿不到窗口：这时不做任何「窗口没了」的判断
