@@ -252,6 +252,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             toggleTempFloat: { [weak self] in self?.model.toggleTempFloatFocused() },
             snap: { [weak self] dir in self?.snap.snapFocused(dir) },
             throwDisplay: { [weak self] in self?.snap.throwFocusedToNextDisplay() },
+            restoreWorkspace: { [weak self] in self?.restoreWorkspace() },
+            standaloneWorkspace: { [weak self] in self?.standaloneWorkspace() },
             previousScene: { [weak self] in self?.previousScene() })
         if !fails.isEmpty {
             let message = "快捷键注册失败，可能已被占用 · " + fails.joined(separator: "、")
@@ -815,6 +817,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add("命令栏\(commandKey)", #selector(openHub))
         add("场景切换\(sceneKey)…", #selector(openScenes))
         if model.stageActive { add("回到上个工作区（⌃⌥Tab）", #selector(previousScene)) }
+        add("🔄 复原当前工作区 ⌃⌥R", #selector(restoreWorkspace))
+        add("🔄 复原所有屏幕工作区", #selector(restoreAllWorkspaces))
+        if model.stageActive { add("💾 保存当前布局到工作区", #selector(saveWorkspace)) }
+        add("✨ 当前窗口独立为新工作区 ⌃⌥N", #selector(standaloneWorkspace))
         menu.addItem(.separator())
         add(model.stageActive ? "退出舞台模式" : "进入舞台模式", #selector(toggleStage)).state = model.stageActive ? .on : .off
         let bg = NSMenu()
@@ -830,11 +836,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let tools = NSMenu()
         add("窗口工具", nil).submenu = tools
+        add("🎯 让当前窗口临时独享本屏（不新建场景）", #selector(tempSolo), to: tools)
+        tools.addItem(.separator())
         add("左半屏（⌃⌥←）", #selector(snapLeft), to: tools)
         add("右半屏（⌃⌥→）", #selector(snapRight), to: tools)
         add("铺满 / 居中专注（⌃⌥↩）", #selector(snapMax), to: tools)
         add("居中（⌃⌥↓）", #selector(snapCenter), to: tools)
-        add("移到下一块屏（⌃⌥S）", #selector(snapNextDisplay), to: tools)
+        add("临时移到下一块屏（⌃⌥S）", #selector(snapNextDisplay), to: tools)
         if model.stageActive {
             tools.addItem(.separator())
             add("弹出被挡住的小窗口（⌃⌥↑）", #selector(rescuePopups), to: tools)
@@ -878,6 +886,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         scenes.hide()
         model.togglePreviousScene(on: target)
     }
+    @objc func restoreWorkspace() {
+        let target = hub.isVisible ? hub.state.display : nil
+        hub.hide()
+        scenes.hide()
+        model.restoreCurrentWorkspace(on: target)
+    }
+    @objc func restoreAllWorkspaces() {
+        hub.hide()
+        scenes.hide()
+        model.restoreAllWorkspaces()
+    }
+    @objc func saveWorkspace() {
+        model.saveCurrentLayoutToWorkspace(on: hub.isVisible ? hub.state.display : scenes.mouseDisplay())
+    }
+    @objc func standaloneWorkspace() {
+        hub.hide()
+        scenes.hide()
+        model.createStandaloneWorkspaceFromFocused()
+    }
+    @objc func tempSolo() { model.focusFocusedAsTempSolo() }
     @objc func toggleAutoRestore() { model.engine.autoRestore.toggle() }
     @objc func openCheatSheet() { DispatchQueue.main.async { self.hub.hide(); self.cheat.show() } }
     @objc func openSettings() { setup.show(wizard: false) }

@@ -11,6 +11,7 @@ struct BarAction: Identifiable {
     let symbol: String
     var key: String? = nil
     var keywords: String = ""
+    var stripTitle: String? = nil
     /// 做完要不要收起命令栏
     var closes = true
     let run: () -> Void
@@ -128,12 +129,43 @@ final class HubState: ObservableObject {
 
     var selectedItem: BarItem? { flat.first { $0.id == selected } }
 
+    /// 状态条与搜索结果使用同一批动作，收起面板后仍以打开时的控制屏为准。
+    func workspaceActions(_ m: AppModel) -> [BarAction] {
+        let u = display
+        var items = [
+            BarAction(id: "restore-workspace", title: "🔄 复原当前工作区", detail: "按保存的版式召回本屏窗口，撤掉临时分屏和移动",
+                      symbol: "arrow.counterclockwise", key: "⌃⌥R", keywords: "restore reset fuyuan 恢复 还原 召回", stripTitle: "复原本屏") {
+                m.restoreCurrentWorkspace(on: u)
+            },
+            BarAction(id: "restore-all", title: "🔄 复原所有屏幕工作区", detail: "按各屏保存的布局复原并对齐幕布",
+                      symbol: "display.2", keywords: "restore all fuyuan quanbu 恢复 双屏 全部", stripTitle: "复原全部") {
+                m.restoreAllWorkspaces()
+            },
+        ]
+        if m.stageActive {
+            items.append(BarAction(id: "save-workspace", title: "💾 把当前布局更新到工作区", detail: "保存本屏的窗口、位置和尺寸，替换当前工作区原有布局",
+                                   symbol: "square.and.arrow.down", keywords: "save update baocun 保存当前布局到工作区", stripTitle: "保存布局") {
+                m.saveCurrentLayoutToWorkspace(on: u)
+            })
+        }
+        items.append(BarAction(id: "standalone", title: "✨ 将当前窗口独立为新工作区", detail: "在窗口所在屏新建正式工作区，保留原工作区",
+                               symbol: "macwindow.badge.plus", key: "⌃⌥N", keywords: "new standalone duli 独立 新建 单独", stripTitle: "独立新工作区") {
+            m.createStandaloneWorkspaceFromFocused()
+        })
+        items.append(BarAction(id: "temp-solo", title: "🎯 让当前窗口临时独享本屏（不新建场景）", detail: "关闭窗口或按 ⌃⌥R 回到原工作区",
+                               symbol: "scope", keywords: "temp solo linshi duxiang 临时 独占 专注", stripTitle: "临时独享") {
+            m.focusFocusedAsTempSolo()
+        })
+        return items
+    }
+
     func actions(_ m: AppModel) -> [BarAction] {
         let u = display
         let post = { (name: String) in NotificationCenter.default.post(name: .init(name), object: nil) }
         var a: [BarAction] = []
         a.append(BarAction(id: "blank", title: "空桌面", detail: "保留当前场景。放入首个窗口后，空桌面会存为新场景", symbol: "macwindow.badge.plus", key: "⌘N",
                            keywords: "new desk blank empty kong xinjian 新建 新场景 空 桌面") { m.newDesk(on: u.isEmpty ? nil : u) })
+        a += workspaceActions(m)
         if m.stageActive {
             a.append(BarAction(id: "previous", title: "回到上个工作区", detail: "只切换这块屏，再按一次切回来", symbol: "arrow.uturn.backward", key: "⌃⌥Tab",
                                keywords: "back previous workspace shangge 上一个 场景 往返") { m.togglePreviousScene(on: u) })
@@ -150,7 +182,7 @@ final class HubState: ObservableObject {
             })
             a.append(BarAction(id: "add-current", title: "把当前窗口加入工作区", detail: "把眼前这个窗口放进当前屏幕的工作区（空格直接填，满格自动扩一格）", symbol: "plus.rectangle.on.rectangle",
                                keywords: "add join current workspace jiaru 加入 当前 窗口 工作区 场景") { m.addWindowToCurrentWorkspace() })
-            a.append(BarAction(id: "heal", title: "工作区归位", detail: "把当前工作区的窗口摆回各自格子并置顶，收起后台 App", symbol: "arrow.triangle.2.circlepath",
+            a.append(BarAction(id: "heal", title: "对齐实时格子", detail: "保留临时版式，将所有屏幕的窗口重新对齐", symbol: "arrow.triangle.2.circlepath",
                                keywords: "heal reset align guiwei 归位 对齐 重排 复位") { m.healStage() })
             a.append(BarAction(id: "layout", title: "换版式…", detail: "这块屏分成 1~4 格，空格子里直接挑窗口", symbol: "rectangle.split.2x1", keywords: "layout banshi 版式 分屏 格子") { post("WeftOpenLayoutPicker") })
             a.append(BarAction(id: "save", title: "把这块屏存成场景", detail: "现在的窗口和版式记下来，以后一键摆回来", symbol: "square.and.arrow.down", keywords: "save scene baocun 保存 场景") {
@@ -235,12 +267,9 @@ struct HubView: View {
                 }
             }
             .padding(.horizontal, 18).padding(.vertical, 14)
-            if model.stageActive {
-                workspaceStatusStrip
-                Divider().opacity(0.4)
-            } else {
-                Divider().opacity(0.5)
-            }
+            if model.stageActive { workspaceStatusStrip }
+            workspaceButtons
+            Divider().opacity(0.4)
             HStack(alignment: .top, spacing: 0) {
                 ScrollViewReader { proxy in
                     ScrollView(.vertical, showsIndicators: false) {
@@ -297,7 +326,28 @@ struct HubView: View {
         .shadow(color: .black.opacity(0.4), radius: 30, y: 12)
     }
 
-    /// 顶部紧凑状态条：一眼看到每块屏当前工作区 + 临时悬浮列表（一键取消）+ 高频操作按钮
+    var workspaceButtons: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 7) {
+                ForEach(state.workspaceActions(model)) { action in
+                    Button { run(.action(action)) } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: action.symbol)
+                            Text(action.stripTitle ?? action.title)
+                            if let key = action.key { Text(key).foregroundStyle(.secondary) }
+                        }
+                        .font(.system(size: 11, weight: .semibold))
+                        .padding(.horizontal, 8).padding(.vertical, 5)
+                        .background(Capsule().fill(action.id == "restore-workspace" ? Color.accentColor.opacity(0.28) : Color.white.opacity(0.1)))
+                    }
+                    .buttonStyle(.plain).help(action.detail).accessibilityLabel(action.title)
+                }
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.horizontal, 16).padding(.bottom, 9)
+    }
+
     var workspaceStatusStrip: some View {
         HStack(spacing: 8) {
             ForEach(model.profile.displays, id: \.uuid) { d in
@@ -344,10 +394,10 @@ struct HubView: View {
                 close()
                 model.healStage()
             } label: {
-                Label("归位", systemImage: "arrow.triangle.2.circlepath").font(.system(size: 10, weight: .semibold))
+                Label("对齐", systemImage: "arrow.triangle.2.circlepath").font(.system(size: 10, weight: .semibold))
                     .padding(.horizontal, 7).padding(.vertical, 3)
                     .background(Capsule().fill(Color.white.opacity(0.1)))
-            }.buttonStyle(.plain).help("所有工作区窗口重新对齐")
+            }.buttonStyle(.plain).help("按实时版式对齐所有屏幕的窗口")
         }
         .padding(.horizontal, 16).padding(.bottom, 8)
     }

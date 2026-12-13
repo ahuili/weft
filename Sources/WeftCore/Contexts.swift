@@ -65,9 +65,9 @@ public struct WorkContext: Codable, Identifiable, Equatable {
 
     package enum PlacementChange { case unchanged, updated, promoted }
 
-    /// 自动回写只比较格子、叠放和版式。用户主动开的空桌面在首窗落位时转为正式场景。
+    /// 自动回写只服务于空桌面和旧自动场景。正式场景只通过显式更新修改蓝图。
     package mutating func syncPlacement(_ pl: ScenePlacement, firstWindowName: String?, floatingApps: Set<String>) -> PlacementChange {
-        guard !includesFloatingApp(floatingApps) else { return .unchanged }
+        guard autoSolo == true, !includesFloatingApp(floatingApps) else { return .unchanged }
         let old = plan?.first
         guard old?.members.map(\.bundleID) != pl.members.map(\.bundleID) || old?.members.map(\.lastWindowID) != pl.members.map(\.lastWindowID)
             || old?.layout != pl.layout || abs((old?.ratio ?? 0) - pl.ratio) > 0.005 || old?.mirrored != pl.mirrored
@@ -76,7 +76,7 @@ public struct WorkContext: Codable, Identifiable, Equatable {
         let wasBlank = members.isEmpty
         plan = [pl]
         members = pl.members.filter { !$0.bundleID.isEmpty }
-        guard autoSolo == true, !members.isEmpty else { return .updated }
+        guard !members.isEmpty else { return .updated }
         let stacked = pl.stacks?.contains { !$0.isEmpty } == true
         guard wasBlank || members.count > 1 || stacked else { return .updated }
         if wasBlank, let firstWindowName {
@@ -107,9 +107,11 @@ public struct ScenePlacement: Codable, Equatable {
     public var displayUUID: String?
     /// 屏幕不认识时（换了显示器）按序号兜底
     public var displayIndex: Int
-    public var layout: StageLayout
-    public var ratio: Double
-    public var mirrored: Bool
+    public var layout: StageLayout { didSet { relativeFrames = nil } }
+    public var ratio: Double { didSet { relativeFrames = nil } }
+    public var mirrored: Bool { didSet { relativeFrames = nil } }
+    /// 仅显式保存自由几何时出现。旧场景仍按版式和间距计算。
+    package var relativeFrames: [CGRect?]?
     /// 按格子顺序
     public var members: [WorkContext.Member]
     /// AI 给这块屏单独起的名字（拆成独立场景时用）
@@ -120,10 +122,15 @@ public struct ScenePlacement: Codable, Equatable {
     public init(displayUUID: String?, displayIndex: Int, spec: StageSpec, members: [WorkContext.Member], name: String? = nil) {
         self.displayUUID = displayUUID; self.displayIndex = displayIndex
         self.layout = spec.layout; self.ratio = spec.ratio; self.mirrored = spec.mirrored; self.members = members
+        self.relativeFrames = spec.relativeFrames
         self.name = name
     }
 
-    public var spec: StageSpec { StageSpec(layout, ratio: ratio, mirrored: mirrored) }
+    public var spec: StageSpec {
+        var spec = StageSpec(layout, ratio: ratio, mirrored: mirrored)
+        spec.relativeFrames = relativeFrames
+        return spec
+    }
 
     /// 分配结果先放各格的顶层，再依次放每格的栈底。这里按从底到顶的顺序还原。
     package func pileIndices(_ j: Int) -> [Int] {
@@ -191,6 +198,15 @@ package struct SceneHistory {
         lastFormal[display] = scene.id
     }
 
+    /// 临时独享和空桌面不覆盖最近一次实际落位的正式工作区。
+    package func workspace(on display: String, showing: [String: String], previous: String?,
+                           roleScene: String?, contexts: [WorkContext]) -> WorkContext? {
+        for id in [showing[display], previous, lastFormal[display], roleScene].compactMap({ $0 }) {
+            if let c = contexts.first(where: { $0.id == id && $0.plan?.count == 1 && $0.autoSolo != true }) { return c }
+        }
+        return nil
+    }
+
     package mutating func prune(keeping ids: Set<String>) {
         lastFormal = lastFormal.filter { ids.contains($0.value) }
         previousSceneByDisplay = previousSceneByDisplay.filter { ids.contains($0.value) }
@@ -208,6 +224,17 @@ public enum SceneBook {
         let all = scenes.filter { $0.autoSolo == true }
         let ids = all.filter { !protected.contains($0.id) }.map(\.id)
         return (ids, all.count - ids.count)
+    }
+
+    /// nil 表示原屏继续关联正式工作区，不回收、不改成员、不自动切到其他场景。
+    package static func autoSolosAfterMove(_ id: UInt32, from u: String, contexts: [WorkContext],
+                                           showing: [String: String]) -> [String]? {
+        if let sid = showing[u], contexts.contains(where: { $0.id == sid && $0.autoSolo != true }) { return nil }
+        return contexts.compactMap { c in
+            guard c.autoSolo == true, c.members.count == 1, c.members[0].lastWindowID == id,
+                  !showing.contains(where: { $0.key != u && $0.value == c.id }) else { return nil }
+            return c.id
+        }
     }
 
     /// 先取得每屏可保存的完整快照。通过检查后才能准备新增场景，避免留下单屏副本。

@@ -284,7 +284,7 @@ public struct WeftSettings: Codable, Equatable {
     /// 后台窗口隔离策略（v1 默认原生隐藏 + 置顶覆盖）
     public var hideStrategy: HideStrategy = .hybridFocus
     /// 是否让未归类窗口直接叠在当前屏幕上（false = 保持眼前干净，临时独享当前屏但不建垃圾场景；true = 纯自由浮动不隐藏旧窗口）
-    public var freeFloatUnassigned = false
+    public var freeFloatUnassigned = true
     /// 手动挪动窗口后是否强制吸回格子（false = 尊重手拖，按需用「归位」或拖入预览）
     public var autoSnapBack = false
     /// 切到工作区时自动打开尚未运行的成员 App

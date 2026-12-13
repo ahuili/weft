@@ -38,11 +38,13 @@ public enum StageLayout: String, Codable, CaseIterable {
 }
 
 public struct StageSpec: Codable, Equatable {
-    public var layout: StageLayout
+    public var layout: StageLayout { didSet { relativeFrames = nil } }
     /// split / mainStack：主窗口占的宽度比例；triple：中间那栏的宽度比例
-    public var ratio: Double
+    public var ratio: Double { didSet { relativeFrames = nil } }
     /// 主窗口放右边
-    public var mirrored: Bool
+    public var mirrored: Bool { didSet { relativeFrames = nil } }
+    /// 手动保存时偏离标准格子的矩形，相对于显示器的可用区域。改版式时重新按格子排版。
+    package var relativeFrames: [CGRect?]?
 
     public init(_ layout: StageLayout, ratio: Double? = nil, mirrored: Bool = false) {
         self.layout = layout
@@ -99,6 +101,17 @@ public enum StageGeometry {
         let r = rect.insetBy(dx: g, dy: g)
         func round(_ f: CGRect) -> CGRect {
             CGRect(x: f.minX.rounded(), y: f.minY.rounded(), width: f.width.rounded(), height: f.height.rounded())
+        }
+        if let custom = spec.relativeFrames {
+            var standard = spec
+            standard.relativeFrames = nil
+            var result = frames(standard, in: rect, gap: g, minWidths: minWidths)
+            for i in result.indices where custom.indices.contains(i) {
+                guard let f = custom[i], !f.isEmpty, f.width <= 1, f.height <= 1 else { continue }
+                result[i] = round(CGRect(x: rect.minX + f.minX * rect.width, y: rect.minY + f.minY * rect.height,
+                                         width: f.width * rect.width, height: f.height * rect.height)).clamped(to: rect)
+            }
+            return result
         }
         switch spec.layout {
         case .full:
@@ -428,6 +441,39 @@ public final class StageManager {
         Set(stages.filter { !displays.contains($0.key) }.values.flatMap(\.allWindows))
     }
 
+    /// 只记录正式场景落位时的窗口身份。临时几何、拖动换屏和独享都不改变归属。
+    private struct WorkspaceOrigin {
+        let display: String
+        let sceneID: String
+        let pid: Int32
+        let bundleID: String
+
+        func matches(_ w: WindowInfo) -> Bool { w.pid == pid && w.bundleID == bundleID }
+    }
+    private var workspaceOrigins: [UInt32: WorkspaceOrigin] = [:]
+
+    package func rememberWorkspace(_ scene: WorkContext, on u: String, live: [WindowInfo]) {
+        guard scene.autoSolo != true, scene.plan?.count == 1, let st = stages[u] else { return }
+        workspaceOrigins = workspaceOrigins.filter { $0.value.display != u && $0.value.sceneID != scene.id }
+        let members = Set(st.allWindows)
+        for w in live where members.contains(w.id) {
+            workspaceOrigins[w.id] = WorkspaceOrigin(display: u, sceneID: scene.id, pid: w.pid, bundleID: w.bundleID)
+        }
+    }
+
+    package func workspaceOrigin(of w: WindowInfo) -> (display: String, sceneID: String)? {
+        guard let origin = workspaceOrigins[w.id], origin.matches(w) else { return nil }
+        return (origin.display, origin.sceneID)
+    }
+
+    /// 只允许显式复原取回这张蓝图曾经实际摆出的窗口。窗口号复用、换工作区时不跨屏借窗。
+    package func recallable(_ sceneID: String, on u: String, live: [WindowInfo]) -> Set<UInt32> {
+        Set(live.compactMap { w in
+            guard let origin = workspaceOrigin(of: w), origin.display == u, origin.sceneID == sceneID else { return nil }
+            return w.id
+        })
+    }
+
     /// 自动回退不借窗口，也不能拿临时独享窗口本身充当原场景成员。
     public func canRestore(_ ids: Set<UInt32>, on u: String, live: [WindowInfo]) -> Bool {
         guard let session = tempSoloSessions[u], !ids.contains(session.windowID) else { return false }
@@ -435,10 +481,11 @@ public final class StageManager {
     }
 
     /// 单屏往返和自动回退都要保护其他屏的栈底、台上窗口和未接管的可见窗口。
-    package func canPlaceLocally(_ ids: Set<UInt32>, on u: String, live: [WindowInfo]) -> Bool {
-        guard ids.isDisjoint(with: occupiedOutside([u])) else { return false }
+    package func canPlaceLocally(_ ids: Set<UInt32>, on u: String, live: [WindowInfo], recalling: Set<UInt32> = []) -> Bool {
+        let local = ids.subtracting(recalling)
+        guard local.isDisjoint(with: occupiedOutside([u])) else { return false }
         return !live.contains { w in
-            ids.contains(w.id) && w.displayUUID != nil && w.displayUUID != u && !w.isMinimized
+            local.contains(w.id) && w.displayUUID != nil && w.displayUUID != u && !w.isMinimized
                 && !stash.isStashed(w.id) && !actions.isHidden(w)
         }
     }
@@ -482,12 +529,41 @@ public final class StageManager {
     public private(set) var tempSoloSessions: [String: TempSoloSession] = [:]
 
     @discardableResult
-    public func beginTempSolo(_ w: WindowInfo, on u: String, previousSceneID: String?) -> Bool {
+    public func beginTempSolo(_ w: WindowInfo, on u: String, previousSceneID: String?, focused: Bool = false) -> Bool {
         let previous = previousSceneID ?? tempSoloSessions[u]?.prevSceneID
-        guard applySlots([(u, StageSpec(.full), [w.id], [:])], switchingScene: true).contains(u) else { return false }
+        guard applySlots([(u, StageSpec(.full), [w.id], [:])], switchingScene: true,
+                         takingFocus: focused ? w : nil).contains(u) else { return false }
         tempSoloSessions[u] = TempSoloSession(windowID: w.id, pid: w.pid, bundleID: w.bundleID,
                                               prevSceneID: previous, startedAt: Date())
         return true
+    }
+
+    /// 使用窗口服务器的实际中心，避免刚跨屏时沿用 AX 的旧屏幕。临时悬浮不妨碍主动独享。
+    package func workspaceDisplay(for w: WindowInfo) -> String? {
+        guard actions.canObserve, !w.bundleID.isEmpty, !w.isMinimized, stageable(w, inSavedScene: true),
+              !actions.isHidden(w), !stash.isStashed(w.id) else { return nil }
+        let frame = actions.frames(of: [w.id])[w.id] ?? w.frame
+        guard !frame.isEmpty, let d = actions.profile().displays.first(where: { $0.frame.contains(frame.center) }),
+              !awayDisplays().contains(d.uuid) else { return nil }
+        return d.uuid
+    }
+
+    /// AX 写入与保存都成功才提交新舞台。失败时旧工作区和原有临时会话继续有效。
+    package func createStandaloneWorkspace(_ w: WindowInfo, on u: String, contexts: [WorkContext],
+                                           save: (WorkContext) -> Bool) -> WorkContext? {
+        let profile = actions.profile()
+        guard let index = profile.displays.firstIndex(where: { $0.uuid == u }), let role = profile.role(of: u) else { return nil }
+        let base = w.appName.isEmpty ? w.bundleID : w.appName
+        let names = Set(contexts.map(\.name))
+        var name = base, suffix = 2
+        while names.contains(name) { name = "\(base) \(suffix)"; suffix += 1 }
+        let members = [ContextResolver.member(w)]
+        var c = WorkContext(name: name, emoji: "✨", color: contexts.count, members: members)
+        c.home = role
+        c.plan = [ScenePlacement(displayUUID: u, displayIndex: index, spec: StageSpec(.full), members: members)]
+        let applied = applySlots([(u, StageSpec(.full), [w.id], [:])], switchingScene: true,
+                                 takingFocus: w, beforeCommit: { save(c) })
+        return applied.contains(u) ? c : nil
     }
 
     /// 空格本身不是回退信号。AX 漏窗时还要问窗口服务器或核对隐藏的进程。
@@ -513,6 +589,7 @@ public final class StageManager {
         public let switching: Bool
         public let restoringTemp: Bool
         package let keepOthers: Bool
+        package let restoringWorkspace: Bool
         let space: Int?
 
         public var bundles: Set<String> {
@@ -528,17 +605,19 @@ public final class StageManager {
 
     public func waitForScene(_ id: String, on u: String, members: [WorkContext.Member],
                              switching: Bool, restoringTemp: Bool = false, keepOthers: Bool = false, timeout: TimeInterval = 45,
-                             expected: [Int: Set<AppInstance>] = [:]) {
+                             expected: [Int: Set<AppInstance>] = [:], restoringWorkspace: Bool = false) {
         if !switching && pendingScenes[u]?.switching == true { return }
         pendingScenes[u] = PendingScene(sceneID: id, members: members, expected: expected,
                                         until: Date().addingTimeInterval(timeout), switching: switching,
-                                        restoringTemp: restoringTemp, keepOthers: keepOthers, space: actions.displaySpaces()[u])
+                                        restoringTemp: restoringTemp, keepOthers: keepOthers,
+                                        restoringWorkspace: restoringWorkspace, space: actions.displaySpaces()[u])
     }
 
     /// 注册在前、唤醒在后。Qt 的 AX 列表可能为空，也可能还是隐藏前缓存的旧窗口。
     @discardableResult
     public func wakeHiddenMembers(_ id: String, on u: String, members: [WorkContext.Member], ids: [UInt32?],
-                                  live: [WindowInfo], included: Set<Int>? = nil, restoringTemp: Bool = false, keepOthers: Bool = false) -> Bool {
+                                  live: [WindowInfo], included: Set<Int>? = nil, restoringTemp: Bool = false,
+                                  keepOthers: Bool = false, restoringWorkspace: Bool = false) -> Bool {
         guard actions.canObserve, actions.profile().display(uuid: u) != nil, !awayDisplays().contains(u) else { return false }
         var expected: [Int: Set<AppInstance>] = [:]
         for (i, m) in members.enumerated() where !m.bundleID.isEmpty && !floatingApps.contains(m.bundleID) {
@@ -555,7 +634,7 @@ public final class StageManager {
         }
         guard !expected.isEmpty else { return false }
         waitForScene(id, on: u, members: members, switching: true, restoringTemp: restoringTemp,
-                     keepOthers: keepOthers, timeout: 20, expected: expected)
+                     keepOthers: keepOthers, timeout: 20, expected: expected, restoringWorkspace: restoringWorkspace)
         for app in Set(expected.values.joined()) {
             if actions.unhideApp(app) { hiddenInstances.remove(app) }
         }
@@ -575,14 +654,15 @@ public final class StageManager {
         guard pendingScenes[u]?.token == task.token, task.until > Date(), actions.canObserve,
               actions.profile().display(uuid: u) != nil, !awayDisplays().contains(u),
               task.space == nil || actions.displaySpaces()[u] == task.space else { return false }
+        let recalling = task.restoringWorkspace ? recallable(task.sceneID, on: u, live: live) : []
         if task.restoringTemp {
             guard let session = tempSoloSessions[u], stages[u]?.allWindows.isEmpty == true,
                   tempFloatingBundles.contains(session.bundleID) || restorableTemp(on: u, live: live) != nil,
                   canRestore(Set(ids.compactMap { $0 }), on: u, live: live) else { return false }
-        } else if task.keepOthers && !canPlaceLocally(Set(ids.compactMap { $0 }), on: u, live: live) {
+        } else if task.keepOthers && !canPlaceLocally(Set(ids.compactMap { $0 }), on: u, live: live, recalling: recalling) {
             return false
         }
-        let others = occupiedOutside([u])
+        let others = occupiedOutside([u]).subtracting(recalling)
         func arrived(_ i: Int) -> Bool {
             guard task.members.indices.contains(i), ids.indices.contains(i), let id = ids[i], !others.contains(id),
                   let w = live.first(where: { $0.id == id }), w.axAvailable, !actions.isHidden(w),
@@ -635,6 +715,37 @@ public final class StageManager {
     public func baseSlotFrames(_ u: String) -> [CGRect] {
         guard let st = stages[u], let d = actions.profile().display(uuid: u) else { return [] }
         return baseFrames(st, in: d.visible)
+    }
+
+    /// 显式保存才读取真实几何。标准格子继续跟随间距设置，仅记录偏离版式的格子。
+    package func liveSpec(on u: String) -> StageSpec? {
+        guard actions.canObserve, !awayDisplays().contains(u), let d = actions.profile().display(uuid: u),
+              !d.visible.isEmpty, var st = stages[u], !st.windows.isEmpty else { return nil }
+        let actual = actions.frames(of: st.allWindows)
+        guard st.allWindows.allSatisfy({ id in
+            guard let frame = actual[id] else { return false }
+            return !frame.isEmpty && d.frame.contains(frame.center) && !stash.isStashed(id)
+        }) else { return nil }
+        st.spec.relativeFrames = nil
+        let standard = frames(st, in: d.visible)
+        var custom = [CGRect?](repeating: nil, count: st.slots.count)
+        for (i, id) in st.slots.enumerated() {
+            guard let id, let frame = actual[id], !Self.near(frame, standard[i], 2) else { continue }
+            let offset = CGFloat(st.depth(i)) * Self.stackStep
+            let base = CGRect(x: frame.minX - offset, y: frame.minY - offset, width: frame.width + offset, height: frame.height + offset)
+            custom[i] = base.clamped(to: d.visible).relative(to: d.visible)
+        }
+        if custom.contains(where: { $0 != nil }) { st.spec.relativeFrames = custom }
+        return st.spec
+    }
+
+    /// 写盘成功后，普通「对齐」和后续拖动也使用这次保存的几何。
+    package func acceptSavedGeometry(_ spec: StageSpec, on u: String) {
+        guard var st = stages[u], st.spec.layout == spec.layout else { return }
+        st.spec = spec
+        stages[u] = st
+        for id in st.windows { temporarySnaps[id] = nil }
+        cancelPendingVerify(u)
     }
 
     /// 叠放每层错开多少
@@ -707,6 +818,7 @@ public final class StageManager {
         stages.removeAll()
         originals.removeAll()
         home.removeAll()
+        workspaceOrigins.removeAll()
         spaceOf.removeAll()
         parked.removeAll()
         temporarySnaps.removeAll()
@@ -1099,6 +1211,12 @@ public final class StageManager {
         return DisplayStage(spec: spec, slots: slots, active: hint.slot, locked: old.locked, stacks: old.stacks)
     }
 
+    /// 只改变实际位置。正式落位时记录的来源与两屏的格子均保持不变。
+    package func throwTemporarily(_ w: WindowInfo, to target: DisplayInfo) -> Bool {
+        guard actions.profile().display(uuid: target.uuid) == target else { return false }
+        return placeGeometry(w, frame: SnapZones.frame(for: .full, in: target.visible, gap: gap), on: target.uuid)
+    }
+
     /// 四角、三栏和自定义矩形共用临时落点。跨屏拖动时旧校验可能挂在窗口原来的屏上。
     @discardableResult
     public func placeGeometry(_ w: WindowInfo, frame: CGRect, on u: String) -> Bool {
@@ -1120,7 +1238,7 @@ public final class StageManager {
         return true
     }
 
-    /// 返回 true 才需要同步场景。临时几何保持到下次重新排版或用户亲手拖动。
+    /// true 表示实时格子有变化。两种贴合都不更新保存的工作区。
     public func snap(_ w: WindowInfo, to zone: SnapZone, on display: DisplayInfo) -> Bool {
         let u = display.uuid
         guard isActive, actions.canObserve, let current = actions.profile().display(uuid: u),
@@ -1200,7 +1318,8 @@ public final class StageManager {
     @discardableResult
     public func applySlots(_ scene: [(display: String, spec: StageSpec, slots: [UInt32?], stacks: [UInt32: [UInt32]])],
                            compact: Bool = false, switchingScene: Bool = false, requireAll: Bool = false,
-                           keepOthers: Bool = false) -> Set<String> {
+                           keepOthers: Bool = false, restoring: [String: String] = [:],
+                           takingFocus: WindowInfo? = nil, beforeCommit: () -> Bool = { true }) -> Set<String> {
         guard actions.canObserve else { return [] }
         let prof = actions.profile()
         let away = awayDisplays()
@@ -1235,13 +1354,23 @@ public final class StageManager {
         }
         let changedDisplays = Set(plans.keys)
         guard !changedDisplays.isEmpty, !requireAll || changedDisplays.count == scene.count else { return [] }
-        // 只有同一次成功参与组合切换的屏才能互换成员，栈底也受保护。
-        let protected = occupiedOutside(changedDisplays)
-        guard protected.isDisjoint(with: placed) else { return [] }
+        // 只有明确要求独享眼前的窗口或召回原成员时，才允许它离开别屏的实时格子。
+        var recalling = Set<UInt32>()
+        for (u, id) in restoring {
+            guard let st = plans[u] else { continue }
+            recalling.formUnion(recallable(id, on: u, live: live).intersection(st.allWindows))
+        }
+        if let w = takingFocus {
+            guard let current = byID[w.id], current.pid == w.pid, current.bundleID == w.bundleID,
+                  let u = workspaceDisplay(for: current), plans[u]?.allWindows == [w.id], plans.count == 1 else { return [] }
+            recalling.insert(w.id)
+        }
+        let borrowed = occupiedOutside(changedDisplays).intersection(placed)
+        guard borrowed.isSubset(of: recalling) else { return [] }
         // AX 枚举可能比选卡那一帧晚，最后一次用写入前的快照核对未接管的他屏窗口。
         if keepOthers {
             guard changedDisplays.count == 1, let u = changedDisplays.first,
-                  canPlaceLocally(placed, on: u, live: live) else { return [] }
+                  canPlaceLocally(placed, on: u, live: live, recalling: recalling) else { return [] }
         }
 
         // 先确认每一格的 AX 写入，再提交内存状态、释放停靠记录和隐藏旧窗口。
@@ -1262,6 +1391,23 @@ public final class StageManager {
                 prepared.append(w)
             }
             guard writeFrames(st, in: d.visible) else { rollback(); return [] }
+        }
+        guard beforeCommit() else { rollback(); return [] }
+        if !borrowed.isEmpty {
+            for u in Array(stages.keys) where !changedDisplays.contains(u) {
+                guard var st = stages[u], !borrowed.isDisjoint(with: st.allWindows) else { continue }
+                // 整摞被拖走或只取回其中几层时，保留别屏自己的成员及其相对次序。
+                for (i, top) in st.slots.enumerated() {
+                    guard let top else { continue }
+                    var pile = (st.stacks.removeValue(forKey: top) ?? []) + [top]
+                    pile.removeAll(where: borrowed.contains)
+                    st.slots[i] = pile.popLast()
+                    if let next = st.slots[i], !pile.isEmpty { st.stacks[next] = pile }
+                }
+                stages[u] = st
+                shrink(u)
+                layout(u)
+            }
         }
         if !isActive {
             remember(live, prof)
@@ -1315,7 +1461,7 @@ public final class StageManager {
     /// 格子里的窗口没了，要不要让刚才在这格的窗口补回来（界面层：存好的场景里 App 退了 → 位置留着等它）
     public var refillAllowed: (String, Int) -> Bool = { _, _ in true }
 
-    /// 你亲手把窗口从一块屏拖到了另一块屏（窗口, 原来那块屏）：界面层据此把它从原来那块屏的场景里拿掉
+    /// 窗口拖到另一块屏时通知界面层收尾，正式场景保留原成员。
     public var onMovedAway: (UInt32, String) -> Void = { _, _ in }
 
     /// 窗口被拖去别的屏以后，这块屏剩下的窗口收紧：版式缩一格（四宫格→一主两辅→左右→专注），不留一个空格子。
@@ -1796,14 +1942,15 @@ public final class StageManager {
     }
 
     /// 一键归位：每个窗口回到自己的格子、跑出来的后台窗口藏回去、关掉的让出格子
-    public func heal() {
+    public func heal(on displays: Set<String>? = nil) {
         guard isActive, actions.canObserve else { return }
+        let scope = (displays ?? Set(stages.keys)).intersection(stages.keys).subtracting(awayDisplays())
+        guard !scope.isEmpty else { return }
         touch()
-        driftSince.removeAll(); snapTries.removeAll(); zoomed.removeAll()
-        let away = awayDisplays()
         let live = actions.windows()
         let byID = Dictionary(live.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-        for u in Array(stages.keys) where !away.contains(u) {
+        for u in scope {
+            for id in stages[u]!.allWindows { driftSince[id] = nil; snapTries[id] = nil; zoomed.remove(id) }
             for (i, id) in stages[u]!.slots.enumerated() {
                 guard let id else { continue }
                 if let w = byID[id] {
@@ -1813,13 +1960,15 @@ public final class StageManager {
                 else if !actions.exists(id) { stages[u]!.slots[i] = nil }
             }
         }
-        hideBackground(live)
-        if hideStrategy == .offscreenPark { stash.enforce(live: actions.windows(), except: onStage) }
-        layoutAll()
-        for u in stages.keys where !away.contains(u) {
+        hideBackground(live, on: scope)
+        if hideStrategy == .offscreenPark {
+            stash.enforce(live: actions.windows().filter { displays == nil || $0.displayUUID.map(scope.contains) == true }, except: onStage)
+        }
+        for u in scope { layout(u) }
+        for u in scope {
             for id in (stages[u]?.windows ?? []).reversed() { actions.focus(id) }
         }
-        if let u = currentDisplay(), !away.contains(u), let st = stages[u], let id = st.slots[st.active] ?? st.windows.first { actions.focus(id) }
+        if let u = currentDisplay(), scope.contains(u), let st = stages[u], let id = st.slots[st.active] ?? st.windows.first { actions.focus(id) }
         log("一键归位")
     }
 

@@ -58,13 +58,15 @@ struct CheatSheetView: View {
         r.append(Row(key: "#名称  /  #拼音 ↩", what: "只切本屏，未开场景需回车唤醒"))
         if settings.sceneSwipe { r.append(Row(key: "⌃← / ⌃→  ·  ⌃Tab", what: "舞台中连选场景，⌃Tab 换屏，松开切换")) }
         r.append(Row(key: "⌃⌥Tab", what: "回到上个工作区，再按一次切回来，只切当前屏"))
+        r.append(Row(key: "⌃⌥R", what: "按保存的布局复原工作区，召回临时移走的窗口"))
+        r.append(Row(key: "⌃⌥N", what: "把当前窗口存为独立新工作区，排在本屏末尾"))
         if case .combo(let combo) = settings.quickSwitch {
             let reverse = combo.modifiers & KeyCombo.shift == 0
             r.append(Row(key: combo.display, what: reverse ? "快速切换，按住 ⇧ 反向，松开修饰键确认" : "快速切换，松开修饰键确认"))
         }
         r.append(Row(key: "⌃⌥←  /  ⌃⌥→", what: "左半屏 / 右半屏，连按可切换比例"))
         r.append(Row(key: "⌃⌥↩  /  ⌃⌥↓", what: "铺满或专注 / 居中"))
-        r.append(Row(key: "⌃⌥S", what: "把当前窗口移到下一块屏"))
+        r.append(Row(key: "⌃⌥S", what: "临时移到下一块屏，按 ⌃⌥R 复原"))
         r.append(Row(key: "⌃⌥↑  /  ⌃⌥F", what: "弹出被挡住的小窗口 / 切换当前 App 临时悬浮"))
         return r
     }
@@ -83,7 +85,11 @@ struct CheatSheetView: View {
     }
 
     var extra: [Row] {
-        var r: [Row] = []
+        var r = [
+            Row(key: "命令栏 · 复原全部", what: "按保存的布局复原所有屏幕工作区"),
+            Row(key: "命令栏 · 保存布局", what: "分屏和拖窗只临时生效，点此保存当前布局到工作区"),
+            Row(key: "窗口工具 · 临时独享", what: "当前窗口独享本屏，关闭或按 ⌃⌥R 返回，不新建场景"),
+        ]
         if settings.hubTrigger != .off && settings.stageTrigger != .off {
             r.append(Row(key: settings.stageTrigger.display, what: "进入舞台或打开版式盘，在版式盘中再按一次退出"))
         }

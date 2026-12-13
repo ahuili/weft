@@ -2348,6 +2348,204 @@ do {
           "取消永久随手后原场景仍能按计划恢复")
 }
 
+// MARK: - 固定工作区、显式保存和临时独享
+
+do {
+    let u = laptop.uuid, v = external.uuid
+    let chrome = win(168, "Google Chrome", "com.google.Chrome", "工作", external.visible, both)
+    let orca = win(51, "Orca", "com.orca", "Weft", laptop.visible, both)
+    let f = FakeWindows([chrome, orca], both)
+    let st = batchStage(f, "workspace-protection")
+    func window(_ id: UInt32) -> WindowInfo { f.wins.first { $0.id == id }! }
+    func workspace(_ w: WindowInfo, _ display: String) -> WorkContext {
+        var c = WorkContext(id: "scene-\(w.id)", name: w.appName, emoji: "", color: 0, members: [ContextResolver.member(w)])
+        c.home = both.role(of: display)
+        c.plan = [ScenePlacement(displayUUID: display, displayIndex: display == u ? 0 : 1, spec: StageSpec(.focus), members: c.members)]
+        return c
+    }
+    let original = [workspace(orca, u), workspace(chrome, v)]
+    let local = original[0], remote = original[1]
+    let library = Store(dir: tmp.appendingPathComponent("workspace-library"))
+    let file = library.dir.appendingPathComponent("contexts.json")
+    var db = ContextDB()
+    db.contexts = original
+    db.sceneOrder = [remote.id, local.id]
+    db.lastShowing = ["laptop": local.id, "ext1": remote.id]
+    check(library.save(db, "contexts.json"), "双屏固定工作区已写入隔离场景库")
+    let bytes = try Data(contentsOf: file)
+    let showing = [u: local.id, v: remote.id]
+    var history = SceneHistory()
+    st.applySlots([(u, StageSpec(.focus), [51], [:]), (v, StageSpec(.focus), [168], [:])], switchingScene: true)
+    for (d, c) in [(u, local), (v, remote)] {
+        st.rememberWorkspace(c, on: d, live: f.windows())
+        history.record(c, on: d)
+    }
+    let before = st.stages, positions = f.frames(of: [51, 168])
+    f.log.removeAll()
+    check(st.throwTemporarily(chrome, to: laptop) && window(168).frame == SnapZones.frame(for: .full, in: laptop.visible, gap: st.gap)
+          && f.log.last == "focus 168", "⌃⌥S 将 Chrome 168 临时铺满目标屏并聚焦")
+    check(st.stages == before && st.workspaceOrigin(of: window(168))?.sceneID == remote.id
+          && st.workspaceOrigin(of: window(168))?.display == v && window(51).frame == positions[51],
+          "跨屏保留来源工作区、原屏格子和 Orca 专注尺寸")
+    check(!st.snap(window(168), to: .rightHalf, on: laptop) && window(168).frame.width == 741
+          && st.stages == before && !st.settle(released: true), "临时跨屏后继续贴合只改 Chrome 几何，不把 Orca 拆成左右栏")
+    check(st.liveSpec(on: v) == nil, "窗口暂时在他屏时禁止把源屏的残缺布局存回")
+    var empty = remote.plan![0], split = local.plan![0]
+    empty.members = []
+    split.layout = .split
+    split.members += remote.members
+    for (i, pl) in [(1, empty), (0, split)] {
+        let change = db.contexts[i].syncPlacement(pl, firstWindowName: nil, floatingApps: [])
+        if change != .unchanged { library.save(db, "contexts.json") }
+    }
+    check(db.contexts == original && (try? Data(contentsOf: file)) == bytes,
+          "后续同步拒绝源屏空计划和目标屏 split，contexts.json 保持逐字节相同")
+    let recalled = st.recallable(remote.id, on: v, live: f.windows())
+    check(!st.canPlaceLocally([168], on: v, live: f.windows()) && recalled == [168]
+          && st.canPlaceLocally([168], on: v, live: f.windows(), recalling: recalled)
+          && !st.canPlaceLocally([51, 168], on: v, live: f.windows(), recalling: recalled),
+          "只有显式复原能跨屏召回原成员，其他工作区的窗口仍受保护")
+    var reused = window(168)
+    reused.pid += 1
+    check(st.workspaceOrigin(of: reused) == nil && st.recallable(remote.id, on: v, live: [reused]).isEmpty,
+          "窗口号被别的进程复用时不能按旧身份跨屏召回")
+    func restore(_ c: WorkContext, on d: String) -> Bool {
+        let pl = c.plan![0]
+        let ids = ContextResolver.resolveAll([pl.members], in: f.windows()).windows[0]
+        let applied = st.applySlots([(d, pl.spec, ids, [:])], switchingScene: true, keepOthers: true, restoring: [d: c.id])
+        guard applied.contains(d) else { return false }
+        st.rememberWorkspace(c, on: d, live: f.windows())
+        st.heal(on: applied)
+        return true
+    }
+    f.log.removeAll()
+    check(restore(remote, on: v) && st.stages == before && f.frames(of: [51, 168]) == positions && window(168).displayUUID == v,
+          "⌃⌥R 按保存的专注版式把缩小的 Chrome 168 抓回扩展屏并还原精确尺寸")
+    check(!f.log.contains(where: { $0.hasPrefix("frame 51 ") || $0 == "focus 51" }), "单屏复原不对另一屏发出布局和聚焦操作")
+    let other = ws.first { $0.id == 31 }!
+    f.wins.append(other)
+    check(st.snap(other, to: .leftSixty, on: laptop) && st.stages[u]?.spec == StageSpec(.split, ratio: 0.6),
+          "兼容分屏只更新实时格子和比例")
+    let liveSplit = ScenePlacement(displayUUID: u, displayIndex: 0, spec: st.liveSpec(on: u)!,
+                                   members: [ContextResolver.member(other)] + local.members)
+    check(db.contexts[0].syncPlacement(liveSplit, firstWindowName: nil, floatingApps: []) == .unchanged
+          && db.contexts[0] == local && restore(local, on: u) && st.stages[u] == before[u],
+          "分屏后的其他舞台操作不自动写回，复原可撤掉临时格子")
+    let plan = st.planInsert(168, display: u, at: laptop.visible.center)!
+    check(st.insert(window(168), plan: plan) && st.stages[v]?.windows.isEmpty == true, "模拟手拖把源屏最后一窗插入他屏")
+    check(SceneBook.autoSolosAfterMove(168, from: v, contexts: db.contexts, showing: showing) == nil
+          && db.contexts[1].members == remote.members && db.contexts[1].plan == remote.plan,
+          "settleMovedAway 保留正式场景的唯一成员、原计划和屏幕归属")
+    var legacy = remote
+    legacy.autoSolo = true
+    check(SceneBook.autoSolosAfterMove(168, from: v, contexts: [legacy], showing: showing) == [legacy.id],
+          "旧自动场景仍按原策略收尾")
+    let dragged = st.stages
+    f.failFrame.insert(168)
+    check(!restore(remote, on: v) && st.stages == dragged, "跨屏召回写入失败不提前释放另一屏的实时格子")
+    f.failFrame.removeAll()
+    check(restore(remote, on: v) && st.stages[v] == before[v] && st.stages[u]?.windows == [51]
+          && window(168).frame == positions[168] && window(51).frame == positions[51],
+          "手拖后可从另一屏实时格子召回，Orca 不再留半屏或重复成员")
+
+    _ = st.snap(window(51), to: .rightHalf, on: laptop)
+    let savedFrame = window(51).frame
+    let observed = st.liveSpec(on: u)!
+    check(observed.relativeFrames != nil && (try? Data(contentsOf: file)) == bytes, "读取单窗半屏实际几何不会触发保存")
+    db.contexts[0].plan = [ScenePlacement(displayUUID: u, displayIndex: 0, spec: observed, members: local.members)]
+    check(library.save(db, "contexts.json") && library.load(ContextDB.self, "contexts.json")?.contexts[1] == remote,
+          "显式保存仅改变所选屏工作区，另一屏计划原样保留")
+    let saved = library.load(ContextDB.self, "contexts.json")!.contexts[0]
+    st.acceptSavedGeometry(observed, on: u)
+    st.heal(on: [u])
+    check(window(51).frame == savedFrame, "保存后的实时格子对齐也使用新几何")
+    _ = st.snap(window(51), to: .full, on: laptop)
+    check(restore(saved, on: u) && window(51).frame == savedFrame, "显式保存的单窗贴合在重读后按像素复原")
+    var reset = saved.plan![0]
+    reset.layout = .full
+    check(reset.spec.relativeFrames == nil, "显式切换版式后清除旧自由几何")
+    let custom = CGRect(x: 81, y: 120, width: 945, height: 620)
+    _ = f.setFrame(51, custom)
+    check(StageGeometry.frames(st.liveSpec(on: u)!, in: laptop.visible, gap: st.gap).first == custom,
+          "自由拖窗后的显式快照保留实际位置和尺寸")
+    _ = st.throwTemporarily(window(168), to: laptop)
+    let restored = st.applySlots([(u, saved.plan![0].spec, [51], [:]), (v, remote.plan![0].spec, [168], [:])],
+                                 switchingScene: true, restoring: showing)
+    st.heal(on: restored)
+    check(restored == [u, v] && window(51).frame == savedFrame && window(168).frame == positions[168],
+          "全部复原将两屏分别恢复成显式更新后的半屏和原专注版式")
+    _ = st.throwTemporarily(window(168), to: laptop)
+    f.hidden.insert(AppInstance(pid: chrome.pid, bundleID: chrome.bundleID))
+    check(st.wakeHiddenMembers(remote.id, on: v, members: remote.members, ids: [168], live: f.windows(),
+                              keepOthers: true, restoringWorkspace: true)
+          && st.pendingScenes[v].map { st.pendingReady($0, on: v, ids: [168], live: f.windows()) } == true
+          && restore(remote, on: v) && st.pendingScenes[v] == nil && window(168).frame == positions[168],
+          "显式复原跨屏成员在延迟解隐藏之后仍能通过身份核对并归位")
+    check(history.workspace(on: u, showing: showing, previous: remote.id, roleScene: nil, contexts: original) == local
+          && history.workspace(on: u, showing: [:], previous: local.id, roleScene: nil, contexts: original) == local
+          && history.workspace(on: u, showing: [:], previous: nil, roleScene: nil, contexts: original) == local,
+          "复原依次识别当前关联、临时独享前和最近正式工作区")
+    check(SceneHistory().workspace(on: u, showing: [:], previous: nil, roleScene: local.id, contexts: original) == local
+          && SceneHistory().workspace(on: v, showing: showing, previous: nil, roleScene: nil, contexts: [legacy]) == nil,
+          "会话历史为空可按角色找回，旧自动场景不能充当正式工作区")
+
+    let initial = db.contexts
+    let prevBytes = try Data(contentsOf: file)
+    st.tempFloatingBundles.insert(other.bundleID)
+    check(st.workspaceDisplay(for: other) == u && st.beginTempSolo(other, on: u, previousSceneID: local.id, focused: true)
+          && st.tempSoloSessions[u]?.prevSceneID == local.id && st.tempSoloSessions[u]?.windowID == other.id
+          && st.stages[u]?.spec.layout == .full, "临时悬浮窗口可主动独享本屏，记录原正式工作区与临时窗口身份")
+    check(st.tempFloatingBundles.contains(other.bundleID) && st.stages[v] == before[v] && (try? Data(contentsOf: file)) == prevBytes,
+          "临时独享保留浮动偏好、他屏和磁盘蓝图")
+    check(restore(saved, on: u) && st.tempSoloSessions[u] == nil && window(51).frame == savedFrame,
+          "临时独享窗口仍开启时 ⌃⌥R 也能恢复原工作区")
+    st.beginTempSolo(other, on: u, previousSceneID: saved.id, focused: true)
+    st.refillAllowed = { _, _ in false }
+    f.wins.removeAll { $0.id == other.id }
+    st.reconcile()
+    let session = st.restorableTemp(on: u, live: f.windows())
+    check(session?.prevSceneID == saved.id && st.canRestore([51], on: u, live: f.windows())
+          && restore(saved, on: u) && st.tempSoloSessions[u] == nil && window(51).frame == savedFrame
+          && (try? Data(contentsOf: file)) == prevBytes, "确认独享窗口关闭后安全回到原布局，不产生持久化写入")
+
+    let fresh = win(55, "Orca", "com.orca", "新窗口", CGRect(x: 90, y: 105, width: 820, height: 611), both)
+    f.wins.append(fresh)
+    let oldStages = st.stages
+    var writes = 0
+    f.failFrame.insert(fresh.id)
+    check(st.createStandaloneWorkspace(fresh, on: u, contexts: initial) { _ in writes += 1; return true } == nil
+          && writes == 0 && st.stages == oldStages, "⌃⌥N 目标窗口 AX 写入失败不新建空壳场景")
+    f.failFrame.removeAll()
+    check(st.createStandaloneWorkspace(fresh, on: u, contexts: initial) { _ in false } == nil
+          && window(55).frame == fresh.frame && st.stages == oldStages, "独立工作区保存失败回滚原窗口尺寸和舞台")
+    var stale = fresh
+    stale.frame = external.visible
+    stale.displayUUID = v
+    check(st.createStandaloneWorkspace(stale, on: v, contexts: initial) { _ in true } == nil
+          && st.workspaceDisplay(for: stale) == u, "创建时重查窗口实际中心，禁止在非所在屏创建")
+    var recycled = fresh
+    recycled.pid += 1
+    check(st.createStandaloneWorkspace(recycled, on: u, contexts: initial) { _ in true } == nil
+          && !st.beginTempSolo(recycled, on: u, previousSceneID: local.id, focused: true)
+          && st.stages == oldStages, "编号复用时独立、独享都不能接管另一进程的窗口")
+    let created = st.createStandaloneWorkspace(fresh, on: u, contexts: initial) { c in
+        db.contexts.append(c)
+        db.sceneOrder = SceneOrder(db.contexts, ids: db.sceneOrder).ids
+        return library.save(db, "contexts.json")
+    }
+    let reopened = library.load(ContextDB.self, "contexts.json")!
+    check(created?.autoSolo == nil && created?.home == "laptop" && created?.name == "Orca 2"
+          && created?.plan?.count == 1 && created?.plan?.first?.spec == StageSpec(.full)
+          && created?.members == [ContextResolver.member(fresh)], "⌃⌥N 创建去重命名的正式单屏工作区")
+    let entries = SceneOrder(reopened.contexts, ids: reopened.sceneOrder).entries(inRole: "laptop") { _ in .ready }
+    check(reopened.sceneOrder == [remote.id, local.id, created?.id ?? ""] && entries.last?.number == 2
+          && entries.last?.id == created?.id && Array(reopened.contexts.dropLast()) == initial,
+          "新工作区追加到本屏编号末尾，原场景顺序、成员和蓝图完整")
+    check(st.stages[u]?.windows == [55] && st.stages[u]?.spec.layout == .full && st.stages[v] == before[v]
+          && f.log.last == "focus 55", "新建成功立即切到独立工作区并聚焦，另一屏不动")
+    check(WeftSettings().freeFloatUnassigned, "新设置默认让未归类软件浮在固定工作区上")
+} catch { check(false, "固定工作区场景库测试失败：\(error)") }
+
 print("\n离线测试：\(passes) 通过，\(failures) 失败")
 
 // MARK: - 在线测试：真实模型 + 假窗口（weft-selftest --live [model]）

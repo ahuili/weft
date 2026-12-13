@@ -49,7 +49,7 @@ final class AppModel: ObservableObject {
     var launchingApps = Set<String>()
     /// 场景组合（几块屏同时摆）
     @Published var combos: [SceneCombo] = []
-    /// 每块屏现在摆着哪个场景（屏幕 → 场景 id）。这块屏上的调整会自动存进这个场景
+    /// 每块屏关联的场景。临时调整只影响舞台，正式场景由用户显式保存。
     @Published var showingScene: [String: String] = [:] {
         didSet {
             if oldValue != showingScene {
@@ -78,7 +78,7 @@ final class AppModel: ObservableObject {
     var deskQuietUntil = Date.distantPast
     /// 空桌面上被系统塞过来、没收下的那个窗口：之后焦点还停在它身上也不收（点 Dock 才收）
     var deskSkip: UInt32?
-    /// 你亲手拖去另一块屏的窗口 → 它原来那块屏（原来那块屏的场景不再记着它）
+    /// 亲手拖去另一块屏的窗口 → 原来那块屏，用于显式更新和旧自动场景收尾。
     var handMoved: [UInt32: String] = [:]
     /// 刚被拖走、还没收尾的（窗口, 原来那块屏）
     var pendingLeft: [(UInt32, String)] = []
@@ -453,7 +453,7 @@ final class AppModel: ObservableObject {
         if stageActive {
             // 附属窗口（台上 App 弹出来的看图 / 预览）：就是浮着的，点它 = 切过去
             if stage.companions.contains(w.id) { system.focus(w.id); return }
-            if settings.freeFloatUnassigned || isFloating(w.bundleID) {
+            if settings.freeFloatUnassigned || isFloating(w.bundleID) || isTempFloating(w.bundleID) {
                 // 如果它已经在台上（含叠放里），切到它；否则直接浮上来聚焦，不破坏当前工作区
                 if stage.stackLocate(w.id) != nil { stage.raiseInStack(w.id); stageChanged(); return }
                 if stage.isOnStage(w.id) { system.focus(w.id); return }
@@ -1182,7 +1182,7 @@ final class AppModel: ObservableObject {
         guard stageActive else { return }
         let u = display ?? stage.currentDisplay()
         var spec = stage.stage(for: u)?.spec ?? StageSpec(layout)
-        if spec.layout != layout { spec = StageSpec(layout, mirrored: spec.mirrored) }
+        if spec.layout != layout || spec.relativeFrames != nil { spec = StageSpec(layout, mirrored: spec.mirrored) }
         stage.setSpec(spec, display: u)
         stage.defaultSpec = StageSpec(layout)
         stageChanged()
@@ -1478,7 +1478,7 @@ final class AppModel: ObservableObject {
         guard proposal?.contains(p) == true, let snapshot = proposalSnapshot, preview(p.scenes, snapshot: snapshot) else {
             Toast.show("无法完整试摆，请检查屏幕和窗口后重新整理"); return
         }
-        Toast.show("\(p.emoji) 试摆：\(p.name) · 重新切换工作区可恢复自动保存")
+        Toast.show("\(p.emoji) 试摆：\(p.name) · 按 ⌃⌥R 复原工作区")
     }
 
     // MARK: 记忆

@@ -9,7 +9,7 @@ import WeftCore
 //    - ⌃⌥← / ⌃⌥→：左 / 右分屏（连按循环 50% → 60% → 40% → 33% → 67%），若台上已有另一窗口自动配成左右双栏
 //    - ⌃⌥↩：铺满 / 居中专注切换
 //    - ⌃⌥↓：居中专注 / 中三分之一切换
-//    - ⌃⌥S：把当前窗口扔到下一块屏幕
+//    - ⌃⌥S：临时移到下一块屏幕，⌃⌥R 复原
 
 @MainActor
 final class SnapController {
@@ -123,7 +123,7 @@ final class SnapController {
         snap(w, to: zone, on: d.uuid)
     }
 
-    /// 把当前窗口扔到下一块屏幕（⌃⌥S）
+    /// 只移动窗口，保留源屏的工作区归属和两块屏的实时格子。
     func throwFocusedToNextDisplay() {
         guard Permissions.accessibility else { Toast.show("需要先授予辅助功能权限"); return }
         let prof = model.system.profile()
@@ -135,34 +135,17 @@ final class SnapController {
         let curFrame = model.system.frames(of: [w.id])[w.id] ?? w.frame
         let curIdx = prof.displays.firstIndex { $0.uuid == (prof.display(containing: curFrame.center)?.uuid ?? "") } ?? 0
         let target = prof.displays[(curIdx + 1) % prof.displays.count]
-        let gap = CGFloat(model.settings.stageGap)
-
-        if model.stageActive && model.stage.stageable(w) {
-            if let plan = model.stage.planInsert(w.id, display: target.uuid, at: target.visible.center),
-               model.stage.insert(w, plan: plan) {
-                model.stageChanged()
-                model.syncScenes()
-                let name = model.role(of: target.uuid).map(DisplayProfile.roleName) ?? target.name
-                Toast.show("🖥 「\(model.short(w))」移到\(name)", seconds: 1.4)
-                return
-            }
-            if model.stage.present(w, on: target.uuid) {
-                model.stageChanged()
-                model.syncScenes()
-                let name = model.role(of: target.uuid).map(DisplayProfile.roleName) ?? target.name
-                Toast.show("🖥 「\(model.short(w))」移到\(name)", seconds: 1.4)
-                return
-            }
-        }
-        let dest = SnapZones.frame(for: .focus, in: target.visible, gap: gap)
+        let name = prof.role(of: target.uuid).map(DisplayProfile.roleName) ?? target.name
         if model.stageActive {
-            guard model.stage.placeGeometry(w, frame: dest, on: target.uuid) else { return }
+            guard model.stage.throwTemporarily(w, to: target) else { return }
+            model.stageChanged()
+            Toast.show("🖥 「\(model.short(w))」临时移到\(name) · 按 ⌃⌥R 一键复原原工作区", seconds: 2.6)
         } else {
+            let dest = SnapZones.frame(for: .focus, in: target.visible, gap: CGFloat(model.settings.stageGap))
             guard model.system.setFrame(w.id, dest) else { return }
             model.system.focus(w.id)
+            Toast.show("🖥 「\(model.short(w))」移到\(name)", seconds: 1.4)
         }
-        let name = model.role(of: target.uuid).map(DisplayProfile.roleName) ?? target.name
-        Toast.show("🖥 「\(model.short(w))」移到\(name)", seconds: 1.4)
     }
 
     // MARK: 执行贴合（与工作区舞台智能协同）
@@ -171,12 +154,8 @@ final class SnapController {
         let prof = model.system.profile()
         guard let d = prof.display(uuid: displayUUID), !model.stage.awayDisplays().contains(displayUUID) else { return }
         if model.stageActive {
-            if model.stage.snap(w, to: zone, on: d) {
-                model.stageChanged()
-                model.syncScenes()
-            } else if model.stashed != model.stash.entries {
-                model.stashed = model.stash.entries
-            }
+            _ = model.stage.snap(w, to: zone, on: d)
+            model.stageChanged()
         } else {
             model.engine.undo.push(zone.title, windows: model.windows)
             if model.stash.isStashed(w.id) { model.stash.release(w.id); model.stashed = model.stash.entries }

@@ -80,7 +80,8 @@ final class TriggerCenter {
     /// 实用全局快捷动作（统一 ⌃⌥ 家族）：
     /// - ⌃⌥← / ⌃⌥→：左 / 右随手分屏（连按切比例）
     /// - ⌃⌥↩ / ⌃⌥↓：铺满 / 居中专注
-    /// - ⌃⌥S：扔到下一块屏
+    /// - ⌃⌥S / R：临时跨屏 / 复原工作区
+    /// - ⌃⌥N：将当前窗口存为独立工作区
     /// - ⌃⌥↑：一键弹出被挡住的小窗口
     /// - ⌃⌥F：当前 App 临时浮在上面 / 取消
     /// - ⌃⌥Tab：当前屏的两个工作区往返
@@ -89,6 +90,8 @@ final class TriggerCenter {
         toggleTempFloat: @escaping () -> Void,
         snap: @escaping (SnapDirection) -> Void,
         throwDisplay: @escaping () -> Void,
+        restoreWorkspace: @escaping () -> Void,
+        standaloneWorkspace: @escaping () -> Void,
         previousScene: @escaping () -> Void
     ) -> [String] {
         utilities = [
@@ -96,6 +99,7 @@ final class TriggerCenter {
             (kVK_LeftArrow, "←", { snap(.left) }), (kVK_RightArrow, "→", { snap(.right) }),
             (kVK_Return, "↩", { snap(.toggleMaximize) }), (kVK_DownArrow, "↓", { snap(.center) }),
             (kVK_ANSI_S, "S", throwDisplay), (kVK_Tab, "Tab", previousScene),
+            (kVK_ANSI_R, "R", restoreWorkspace), (kVK_ANSI_N, "N", standaloneWorkspace),
         ]
         return registerUtilities()
     }
