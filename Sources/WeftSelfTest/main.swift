@@ -2580,6 +2580,77 @@ do {
     check(st.awayDisplays() == ["DELL"], "原生全屏 App 时仍正确暂停该屏舞台")
 }
 
+// MARK: - 重启后多 Profile 浏览器窗口认领回归测试
+do {
+    let p1 = ContextResolver.parseBrowserTitle("总览 · Harbor NAS - Google Chrome - Arthur")
+    check(p1.isBrowser && p1.body == "总览 · Harbor NAS" && p1.profile == "Arthur", "解析 Chrome 多 Profile 标题 \(p1)")
+    let p2 = ContextResolver.parseBrowserTitle("工作 - Google Chrome")
+    check(p2.isBrowser && p2.body == "工作" && p2.profile == nil && p2.leadingSegment == "工作", "解析单 Profile Chrome 标题 \(p2)")
+    let p3 = ContextResolver.parseBrowserTitle("(3) 工作 - 属于“✅Claude”群组 - Google Chrome - ahui")
+    check(p3.isBrowser && p3.body == "工作 - 属于“✅Claude”群组" && p3.profile == "ahui" && p3.leadingSegment == "工作", "解析带未读数与命名窗口前缀的 Chrome 标题 \(p3)")
+    let p4 = ContextResolver.parseBrowserTitle("api.ipify.org - Brave - 个人")
+    check(p4.isBrowser && p4.body == "api.ipify.org" && p4.profile == "个人", "解析 Brave 多 Profile 标题 \(p4)")
+    let p5 = ContextResolver.parseBrowserTitle("总览 - Google Chrome - Arthur - Work")
+    check(p5.isBrowser && p5.body == "总览" && p5.profile == "Arthur - Work", "支持 Profile 名内含连字符 \(p5)")
+    check(ContextResolver.titleSimilarity("个人 - Google Chrome - ahui", "设置 - Google Chrome - Arthur") == 0,
+          "不同 Profile 相似度必须为 0，不能被 - Google Chrome - 抬高到 >0.6")
+    check(ContextResolver.titleSimilarity("新标签页 - Google Chrome - a", "工作 - Google Chrome") < 0.6,
+          "去掉浏览器后缀后无关标签页相似度低于阈值")
+
+    let chrome = "com.google.Chrome"
+    let M = { (t: String, id: UInt32) in WorkContext.Member(bundleID: chrome, title: t, lastWindowID: id) }
+    // 精确复现电脑重启后的 4 个 Chrome 场景 + 4 个新窗口 ID（Arthur (ipsos.com) 尚未打开）
+    let groups: [[WorkContext.Member]] = [
+        [M("设置 - Google Chrome - Arthur", 30842), M("Antigravity - Google Chrome - a", 30750)], // Chrome · AI相关（含叠放）
+        [M("工作 - Google Chrome", 168)],                                                          // Google Chrome · 工作
+        [M("Google Antigravity Auth Success - Google Chrome - Arthur (ipsos.com)", 25003)],       // Chrome Ipsos（未开）
+        [M("个人 - Google Chrome - ahui", 161)],                                                   // Google Chrome 个人
+    ]
+    let liveAfterReboot = [
+        win(459, "Google Chrome", chrome, "工作 - 属于“✅Claude”群组 - Google Chrome - ahui", CGRect(x: 0, y: 0, width: 1200, height: 900), solo, z: 0),
+        win(443, "Google Chrome", chrome, "新标签页 - Google Chrome - a", CGRect(x: 0, y: 0, width: 1200, height: 900), solo, z: 1),
+        win(472, "Google Chrome", chrome, "总览 · Harbor NAS - Google Chrome - Arthur", CGRect(x: 0, y: 0, width: 1200, height: 900), solo, z: 2),
+        win(456, "Google Chrome", chrome, "个人 - Google Chrome - ahui", CGRect(x: 0, y: 0, width: 1200, height: 900), solo, z: 3),
+    ]
+    let r = ContextResolver.resolveAll(groups, in: liveAfterReboot)
+    check(r.windows[0] == [472, 443] && r.strong[0] == [true, true], "重启换标签页后 AI相关 精准找回 Arthur(472) + a(443) \(r.windows[0])")
+    check(r.windows[1] == [459] && r.strong[1] == [true], "工作场景精准认回带群组后缀的 工作(459)，不再误抢 a/个人 \(r.windows[1])")
+    check(r.windows[2] == [nil] && r.strong[2] == [false], "未打开的 Ipsos Profile 保持休眠，绝不抢走其他账号窗口 \(r.windows[2])")
+    check(r.windows[3] == [456] && r.strong[3] == [true], "个人场景精准认回 个人(456) \(r.windows[3])")
+
+    // 同一 Profile (ahui) 下两扇命名窗口重启后同时换了标签页：仍各自精准归位
+    let sameProfileGroups = [
+        [M("工作 - 旧文档 - Google Chrome - ahui", 101)],
+        [M("个人 - 旧视频 - Google Chrome - ahui", 102)],
+    ]
+    let sameProfileLive = [
+        win(601, "Google Chrome", chrome, "个人 - 哔哩哔哩 - Google Chrome - ahui", CGRect(x: 0, y: 0, width: 1200, height: 900), solo, z: 0),
+        win(602, "Google Chrome", chrome, "工作 - 属于“✅Claude”群组 - Google Chrome - ahui", CGRect(x: 0, y: 0, width: 1200, height: 900), solo, z: 1),
+    ]
+    let rs = ContextResolver.resolveAll(sameProfileGroups, in: sameProfileLive)
+    check(rs.windows == [[602], [601]] && rs.strong == [[true], [true]], "同 Profile 两扇命名窗口换标签后各自归位 \(rs.windows)")
+
+    // 经 HabitTracker.normalize 去掉 - Google Chrome 后的旧记录（仅剩 "工作"），也能认回 live 命名窗口
+    let normWork = ContextResolver.resolveAll([[M("工作", 168)]], in: liveAfterReboot)
+    check(normWork.windows[0] == [459] && normWork.strong[0] == [true], "规范化去掉后缀的命名窗口标题仍能强认回 \(normWork.windows[0])")
+
+    // Ipsos Profile 稍后打开时自动精准认入 Chrome Ipsos，不干扰另外 3 个场景
+    let withIpsos = liveAfterReboot + [
+        win(510, "Google Chrome", chrome, "Outlook 邮箱 - Google Chrome - Arthur (ipsos.com)", CGRect(x: 0, y: 0, width: 1200, height: 900), solo, z: 4)
+    ]
+    let r2 = ContextResolver.resolveAll(groups, in: withIpsos)
+    check(r2.windows == [[472, 443], [459], [510], [456]] && r2.strong == [[true, true], [true], [true], [true]],
+          "Ipsos 打开后 4 个 Chrome 场景 5 扇窗全部精准强匹配 \(r2.windows)")
+
+    // 两个场景共同引用同一个单窗 Profile（Arthur）：第二个场景可弱共享，且绝不跨 Profile 抢走别的窗口
+    let sharedProfile = ContextResolver.resolveAll(
+        [[M("设置 - Google Chrome - Arthur", 1)], [M("文档 - Google Chrome - Arthur", 2)]],
+        in: liveAfterReboot
+    )
+    check(sharedProfile.windows == [[472], [472]] && sharedProfile.strong == [[true], [false]],
+          "同单窗 Profile 被两个场景共用时稳定共享 472，不乱抢其他 Profile \(sharedProfile.windows)")
+}
+
 print("\n离线测试：\(passes) 通过，\(failures) 失败")
 
 // MARK: - 在线测试：真实模型 + 假窗口（weft-selftest --live [model]）

@@ -1094,8 +1094,8 @@ extension AppModel {
                     // 带声明式规则的成员永不因单次关窗被误删
                     if m.hasRule || isFloating(m.bundleID) { return true }
                     guard !m.bundleID.isEmpty, let id = m.lastWindowID, ids.contains(id) else { return true }
-                    // 同一个 App 还有一个标题对得上的窗口（关了又开了一个一样的）：留着
-                    if liveNow.contains(where: { $0.bundleID == m.bundleID && WindowMatcher.similarity($0.title, m.title) > 0.6 }) { return true }
+                    // 同一个 App 还有一个标题对得上的窗口（关了又开了一个一样的）：留着；不同浏览器 Profile 不算同一个
+                    if liveNow.contains(where: { $0.bundleID == m.bundleID && ContextResolver.titleSimilarity($0.title, m.title) > 0.6 }) { return true }
                     hit.append(DemoMode.on || m.title.isEmpty ? m.bundleID : m.title)
                     return false
                 }

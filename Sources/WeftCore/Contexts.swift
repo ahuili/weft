@@ -524,23 +524,104 @@ public enum ContextResolver {
         }
     }
 
+    /// 浏览器窗口标题结构：拆出页面/自定义窗口正文与 Profile 名称（如 `- Google Chrome - Arthur`、`- Brave - 个人`）。
+    public struct BrowserTitle: Equatable {
+        public let body: String
+        public let profile: String?
+        public let isBrowser: Bool
+
+        /// Chrome「为窗口命名」会把自定义名放在最前面（如 `"工作 - 属于…群组"` 或 `"工作"`）。
+        public var leadingSegment: String {
+            (body.components(separatedBy: " - ").first ?? body).trimmingCharacters(in: .whitespaces)
+        }
+    }
+
+    private static let browserMarkers = [
+        " - Google Chrome Canary",
+        " - Google Chrome Beta",
+        " - Google Chrome Dev",
+        " - Google Chrome",
+        " - Chromium",
+        " - Brave",
+        " - Microsoft Edge",
+        " - Vivaldi",
+        " — Mozilla Firefox",
+        " - Mozilla Firefox",
+    ]
+
+    private static let genericBrowserHeads: Set<String> = [
+        "new tab", "新标签页", "untitled", "无标题", "about:blank",
+        "start page", "起始页", "settings", "设置", "downloads", "下载内容",
+        "history", "历史记录", "extensions", "扩展程序", "bookmarks", "书签",
+    ]
+
+    private static func stripUnreadPrefix(_ s: String) -> String {
+        s.replacingOccurrences(of: #"^\(\d+\)\s*"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespaces)
+    }
+
+    public static func parseBrowserTitle(_ title: String) -> BrowserTitle {
+        let trimmed = title.trimmingCharacters(in: .whitespaces)
+        for marker in browserMarkers {
+            let profileSep = marker + " - "
+            if let r = trimmed.range(of: profileSep, options: .backwards) {
+                let body = stripUnreadPrefix(String(trimmed[..<r.lowerBound]))
+                let profile = String(trimmed[r.upperBound...]).trimmingCharacters(in: .whitespaces)
+                return BrowserTitle(body: body, profile: profile.isEmpty ? nil : profile, isBrowser: true)
+            }
+            if trimmed.hasSuffix(marker) {
+                let body = stripUnreadPrefix(String(trimmed.dropLast(marker.count)))
+                return BrowserTitle(body: body, profile: nil, isBrowser: true)
+            }
+        }
+        return BrowserTitle(body: stripUnreadPrefix(trimmed), profile: nil, isBrowser: false)
+    }
+
+    /// 两个窗口明确属于不同浏览器 Profile（如 `Arthur` vs `ahui` vs `Arthur (ipsos.com)`）时，绝不能跨 Profile 抢窗口。
+    public static func profilesConflict(_ a: BrowserTitle, _ b: BrowserTitle) -> Bool {
+        guard let pa = a.profile, let pb = b.profile else { return false }
+        return pa.caseInsensitiveCompare(pb) != .orderedSame
+    }
+
+    /// 两个浏览器标题是否共享非通用的命名窗口前缀（如 `"工作"` ↔ `"工作 - 属于“✅Claude”群组"`）。
+    public static func browserNamedWindowMatches(_ live: BrowserTitle, _ saved: BrowserTitle) -> Bool {
+        guard live.isBrowser || saved.isBrowser, !profilesConflict(live, saved) else { return false }
+        let lh = live.leadingSegment, sh = saved.leadingSegment
+        guard !lh.isEmpty, !sh.isEmpty, lh.caseInsensitiveCompare(sh) == .orderedSame else { return false }
+        return !genericBrowserHeads.contains(lh.lowercased())
+    }
+
+    /// 去掉浏览器后缀与 Profile 后比较正文相似度；不同 Profile 直接返回 0，避免 `" - Google Chrome - "` 把无关窗口抬高到 >0.6。
+    public static func titleSimilarity(_ liveTitle: String, _ savedTitle: String) -> Double {
+        let lp = parseBrowserTitle(liveTitle), sp = parseBrowserTitle(savedTitle)
+        if profilesConflict(lp, sp) { return 0 }
+        return WindowMatcher.similarity(lp.body, sp.body)
+    }
+
     /// 所有场景一起认窗口。groups = 每个场景一组成员（排好优先级：正摆着的、最近用过的在前），返回每组每个成员对应的窗口。
     ///
     /// 只靠「上次的窗口编号 + 标题像不像」认不出两种情况：电脑重启（窗口编号全换了）和标题一直在变的 App
-    /// （Claude、Codex、ChatGPT 的窗口标题就是当前对话名，浏览器是当前标签页）。以前认不出就当成窗口没了，
-    /// 场景里的这一格被删掉、点 Dock 又给它另开一个场景。所以分两轮：
-    /// 1. 认得准的：窗口编号还对得上，或者标题很像（>0.6）。一个窗口可以同时在几个场景里
-    /// 2. 还没认出来的成员，从同一个 App 里「谁都没认走」的窗口里领一个（最近用的场景先领，几个场景尽量分到不同的窗口）；
-    ///    这个 App 只开着一个窗口时，它就是那个窗口，别的场景认走了也一样领（Claude 这类单窗口 App 放在好几个场景里很正常）
-    /// 返回值的 strong[组][成员] = 是不是第 1 轮认出来的
+    /// （Claude、Codex、ChatGPT 的窗口标题就是当前对话名，浏览器是当前标签页）。
+    /// 多 Profile 浏览器还要防止 `" - Google Chrome - "` 后缀拉高编辑距离导致跨账号错配、以及未打开的 Profile 抢走别的账号窗口。
+    /// 因此按强弱顺序分轮跨所有场景全局分配：
+    /// 1. 显式规则（先关键词，再仅 App）
+    /// 2. 窗口编号（lastWindowID）精确命中
+    /// 3a. 去掉浏览器后缀后的正文精确命中 / 高相似度（>0.6），且不跨 Profile
+    /// 3b. 浏览器自定义窗口名前缀命中（如「工作」↔「工作 - 某群组」），且不跨 Profile
+    /// 3c. 浏览器同 Profile 认领（如 `- Arthur`、`- a` 在重启换标签页后仍稳稳认回自己的窗口）
+    /// 4. 弱兜底：仍未认出的成员，从同 App 且不跨 Profile 的未认领窗口里领一个（单窗 App/单窗 Profile 可共用）
+    /// 返回值的 strong[组][成员] = 是不是第 1~3 轮强认出来的
     public static func resolveAll(_ groups: [[WorkContext.Member]], in live: [WindowInfo]) -> (windows: [[UInt32?]], strong: [[Bool]]) {
         var out = groups.map { [UInt32?](repeating: nil, count: $0.count) }
         var strong = groups.map { [Bool](repeating: false, count: $0.count) }
         var claimed = Set<UInt32>()
         var usedIn = groups.map { _ in Set<UInt32>() }
-        for (g, ms) in groups.enumerated() {
-            // 先分配窄规则，再分配仅 App 规则。显式规则不参加后面的编号、相似度和猜测。
-            for keywordPass in [true, false] {
+        let liveEntries = live.map { (window: $0, parsed: parseBrowserTitle($0.title)) }
+        let memberParsed = groups.map { $0.map { parseBrowserTitle($0.title) } }
+
+        // 第 1 轮：显式规则（先关键词，再仅 App），不参加后面的编号、相似度和猜测。
+        for keywordPass in [true, false] {
+            for (g, ms) in groups.enumerated() {
                 for (k, m) in ms.enumerated() where !m.bundleID.isEmpty && m.hasRule && (m.keyword != nil) == keywordPass {
                     let keyword = m.keyword
                     let cands = live.filter { w in
@@ -552,31 +633,96 @@ public enum ContextResolver {
                     }
                 }
             }
-            for (k, m) in ms.enumerated() where !m.bundleID.isEmpty && !m.hasRule {
+        }
+
+        // 第 2 轮：当前仍存活的 lastWindowID 精确命中。
+        for (g, ms) in groups.enumerated() {
+            for (k, m) in ms.enumerated() where !m.bundleID.isEmpty && !m.hasRule && out[g][k] == nil {
                 if let id = m.lastWindowID, live.contains(where: { $0.id == id && $0.bundleID == m.bundleID }), !usedIn[g].contains(id) {
                     out[g][k] = id; strong[g][k] = true; usedIn[g].insert(id); claimed.insert(id)
                 }
             }
-            for (k, m) in ms.enumerated() where !m.bundleID.isEmpty && !m.hasRule && out[g][k] == nil && !m.title.isEmpty {
-                let cands = live.filter { $0.bundleID == m.bundleID && !usedIn[g].contains($0.id) }
-                if let best = cands.max(by: { WindowMatcher.similarity($0.title, m.title) < WindowMatcher.similarity($1.title, m.title) }),
-                   WindowMatcher.similarity(best.title, m.title) > 0.6 {
-                    out[g][k] = best.id; strong[g][k] = true; usedIn[g].insert(best.id); claimed.insert(best.id)
+        }
+
+        // 第 3a 轮：去浏览器后缀后的正文匹配（先精确正文，再 >0.6 相似度），严禁跨 Profile。
+        for exactPass in [true, false] {
+            for (g, ms) in groups.enumerated() {
+                for (k, m) in ms.enumerated() where !m.bundleID.isEmpty && !m.hasRule && out[g][k] == nil && !m.title.isEmpty {
+                    let sp = memberParsed[g][k]
+                    guard !sp.body.isEmpty else { continue }
+                    let scored = liveEntries.compactMap { entry -> (id: UInt32, sim: Double, sameProfile: Bool)? in
+                        guard entry.window.bundleID == m.bundleID,
+                              !usedIn[g].contains(entry.window.id),
+                              !profilesConflict(entry.parsed, sp) else { return nil }
+                        let sim = WindowMatcher.similarity(entry.parsed.body, sp.body)
+                        if exactPass {
+                            guard entry.parsed.body.caseInsensitiveCompare(sp.body) == .orderedSame else { return nil }
+                        } else {
+                            guard sim > 0.6 else { return nil }
+                        }
+                        let sameProfile = sp.profile != nil && entry.parsed.profile?.caseInsensitiveCompare(sp.profile!) == .orderedSame
+                        return (entry.window.id, sim, sameProfile)
+                    }
+                    let pickPool = scored.filter { !claimed.contains($0.id) }
+                    let pool = pickPool.isEmpty ? scored : pickPool
+                    if let best = pool.max(by: { a, b in
+                        if a.sameProfile != b.sameProfile { return !a.sameProfile && b.sameProfile }
+                        return a.sim < b.sim
+                    }) {
+                        out[g][k] = best.id; strong[g][k] = true; usedIn[g].insert(best.id); claimed.insert(best.id)
+                    }
                 }
             }
         }
+
+        // 第 3b 轮：浏览器命名窗口前缀命中（如「工作」↔「工作 - 属于…群组」），严禁跨 Profile。
+        for (g, ms) in groups.enumerated() {
+            for (k, m) in ms.enumerated() where !m.bundleID.isEmpty && !m.hasRule && out[g][k] == nil && !m.title.isEmpty {
+                let sp = memberParsed[g][k]
+                let cands = liveEntries.filter { entry in
+                    entry.window.bundleID == m.bundleID
+                        && !usedIn[g].contains(entry.window.id)
+                        && browserNamedWindowMatches(entry.parsed, sp)
+                }
+                let unclaimed = cands.filter { !claimed.contains($0.window.id) }
+                let pool = unclaimed.isEmpty ? cands : unclaimed
+                if let best = pool.max(by: { WindowMatcher.similarity($0.parsed.body, sp.body) < WindowMatcher.similarity($1.parsed.body, sp.body) }) {
+                    out[g][k] = best.window.id; strong[g][k] = true; usedIn[g].insert(best.window.id); claimed.insert(best.window.id)
+                }
+            }
+        }
+
+        // 第 3c 轮：浏览器同 Profile 认领（重启后标签页全变了，仍按 Profile 找回自己那扇未被认领的窗口）。
+        for (g, ms) in groups.enumerated() {
+            for (k, m) in ms.enumerated() where !m.bundleID.isEmpty && !m.hasRule && out[g][k] == nil {
+                let sp = memberParsed[g][k]
+                guard let spProfile = sp.profile else { continue }
+                let unclaimedSameProfile = liveEntries.filter { entry in
+                    entry.window.bundleID == m.bundleID
+                        && !usedIn[g].contains(entry.window.id)
+                        && !claimed.contains(entry.window.id)
+                        && entry.parsed.profile?.caseInsensitiveCompare(spProfile) == .orderedSame
+                }
+                if let best = unclaimedSameProfile.max(by: { WindowMatcher.similarity($0.parsed.body, sp.body) < WindowMatcher.similarity($1.parsed.body, sp.body) }) {
+                    out[g][k] = best.window.id; strong[g][k] = true; usedIn[g].insert(best.window.id); claimed.insert(best.window.id)
+                }
+            }
+        }
+
+        // 第 4 轮：弱兜底（单窗 App/Profile 可共用；多窗 App 只从未认领池分配；始终严禁跨 Profile）。
         var handed: [UInt32: Int] = [:]
         for (g, ms) in groups.enumerated() {
             for (k, m) in ms.enumerated() where !m.bundleID.isEmpty && !m.hasRule && out[g][k] == nil {
-                let mine = live.filter { $0.bundleID == m.bundleID && !usedIn[g].contains($0.id) }
-                let all = live.filter { $0.bundleID == m.bundleID }
-                let pool = all.count == 1 ? mine : mine.filter { !claimed.contains($0.id) }
-                guard let w = pool.min(by: { a, b in
-                    let ha = handed[a.id, default: 0], hb = handed[b.id, default: 0]
+                let sp = memberParsed[g][k]
+                let mine = liveEntries.filter { $0.window.bundleID == m.bundleID && !usedIn[g].contains($0.window.id) && !profilesConflict($0.parsed, sp) }
+                let all = liveEntries.filter { $0.window.bundleID == m.bundleID && !profilesConflict($0.parsed, sp) }
+                let pool = all.count == 1 ? mine : mine.filter { !claimed.contains($0.window.id) }
+                guard let hit = pool.min(by: { a, b in
+                    let ha = handed[a.window.id, default: 0], hb = handed[b.window.id, default: 0]
                     if ha != hb { return ha < hb }
-                    return WindowMatcher.similarity(a.title, m.title) > WindowMatcher.similarity(b.title, m.title)
+                    return WindowMatcher.similarity(a.parsed.body, sp.body) > WindowMatcher.similarity(b.parsed.body, sp.body)
                 }) else { continue }
-                out[g][k] = w.id; usedIn[g].insert(w.id); handed[w.id, default: 0] += 1
+                out[g][k] = hit.window.id; usedIn[g].insert(hit.window.id); handed[hit.window.id, default: 0] += 1
             }
         }
         return (out, strong)
