@@ -19,10 +19,10 @@ enum DemoMode {
 
     private static let blurContext = CIContext()
 
-    /// 缩略图打模糊（演示模式下才动）
+    /// 缩略图打模糊（演示模式下才动：保留界面轮廓和配色以便认出是什么软件，同时让文字不可读）
     static func blur(_ img: CGImage, radius: Double? = nil) -> CGImage? {
         let ci = CIImage(cgImage: img).clampedToExtent()
-        let r = radius ?? max(8, Double(img.width) / 28)
+        let r = radius ?? max(3.5, Double(img.width) / 72)
         guard let out = CIFilter(name: "CIGaussianBlur", parameters: [kCIInputImageKey: ci, kCIInputRadiusKey: r])?.outputImage?
             .cropped(to: CGRect(x: 0, y: 0, width: img.width, height: img.height)),
               let cg = blurContext.createCGImage(out, from: out.extent) else { return nil }
@@ -35,14 +35,20 @@ extension WindowInfo {
     @MainActor var shownTitle: String { DemoMode.on || title.isEmpty ? appName : title }
 }
 
-/// 演示模式的遮罩：每个窗口上盖一张「它自己缩到 1/8 再模糊」的截图。颜色、明暗、大致布局都在，字一个也认不出来
-/// （14 号字缩下来不到 2 像素，再一模糊就没了）。截图还没到的那一下先用深色毛玻璃顶着。
+/// 禁用 AppKit 自动屏幕裁切，避免上下拼接多屏时遮罩面板被系统推回主屏
+private final class FreeDemoPanel: NSPanel {
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
+}
+
+/// 演示模式的遮罩：每个窗口上盖一张「它自己缩到 1/4 再轻柔模糊」的截图。
+/// 能一眼认出是浏览器、终端、聊天软件还是编辑器（保留配色、图标与工具栏轮廓），同时 14 号正文缩到约 3px 再高斯模糊后完全不可读，不泄露具体内容。
+/// 截图还没到的那一下先用浅色毛玻璃顶着。
 /// 遮罩永远不接鼠标；只动它自己的面板和 Weft 带标题栏的窗口（场景工作台、设置），舞台的幕布、占位这些一概不碰。
 /// 忘了关的话 10 分钟后自己关
 @MainActor
 final class DemoVeil {
     var onChange: () -> Void = {}
-    private struct Cover { let panel: NSPanel; let image: NSImageView }
+    private struct Cover { let panel: NSPanel; let image: NSImageView; let fallbackTint: NSView }
     private var covers: [UInt32: Cover] = [:]
     private var timer: Timer?
     private var shotTimer: Timer?
@@ -53,7 +59,7 @@ final class DemoVeil {
     private var pinned: [UInt32: Date] = [:]
     /// 提到遮罩上面的 Weft 窗口，原来的层级（关掉时还原）
     private var raised: [ObjectIdentifier: (window: NSWindow, level: NSWindow.Level)] = [:]
-    static let shrink: CGFloat = 8
+    static let shrink: CGFloat = 4
     static let coverLevel = NSWindow.Level(rawValue: NSWindow.Level.normal.rawValue + 1)
 
     func set(_ on: Bool) {
@@ -74,7 +80,11 @@ final class DemoVeil {
                 MainActor.assumeIsolated { self?.set(false) }
             }
         } else {
-            for c in covers.values { c.panel.orderOut(nil) }
+            for c in covers.values {
+                c.panel.orderOut(nil)
+                c.panel.close()
+                c.panel.contentView = nil
+            }
             covers.removeAll()
             pinned.removeAll()
             for r in raised.values where r.window.level == Self.raisedLevel { r.window.level = r.level }
@@ -111,7 +121,10 @@ final class DemoVeil {
             if c.panel.frame != ns { c.panel.setFrame(ns, display: true) }
             c.panel.orderFrontRegardless()
         }
-        for (id, c) in covers where !seen.contains(id) { c.panel.orderOut(nil); covers[id] = nil; pinned[id] = nil }
+        for (id, c) in covers where !seen.contains(id) {
+            c.panel.orderOut(nil); c.panel.close(); c.panel.contentView = nil
+            covers[id] = nil; pinned[id] = nil
+        }
         if fresh { shoot() }
         // Weft 自己带标题栏的窗口（场景工作台、设置）要在遮罩上面。只动这种：
         // 舞台的幕布是整块屏那么大的面板，以前它也被提了上来，盖住了所有窗口、鼠标全被它接走
@@ -155,15 +168,18 @@ final class DemoVeil {
                 cfg.width = max(8, Int(w.frame.width / Self.shrink)); cfg.height = max(8, Int(w.frame.height / Self.shrink))
                 cfg.showsCursor = false
                 guard let img = try? await SCScreenshotManager.captureImage(contentFilter: f, configuration: cfg),
-                      generation == DemoMode.generation, let blurred = DemoMode.blur(img, radius: 3) else { continue }
-                self.covers[w.windowID]?.image.image = NSImage(cgImage: blurred, size: NSSize(width: blurred.width, height: blurred.height))
+                      generation == DemoMode.generation, let blurred = DemoMode.blur(img, radius: 1.5) else { continue }
+                if let cover = self.covers[w.windowID] {
+                    cover.image.image = NSImage(cgImage: blurred, size: NSSize(width: blurred.width, height: blurred.height))
+                    cover.fallbackTint.isHidden = true
+                }
             }
         }
     }
 
     private func make() -> Cover {
-        let p = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        // 比普通窗口高一层，比 Weft 自己的界面低：Weft 的界面在遮罩上面，照常清楚
+        let p = FreeDemoPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        // 比普通窗口高一层，比 Weft 自己的界面和前景穿透灯效低：Weft 界面和流光特效在遮罩上面照常清楚
         p.level = Self.coverLevel
         p.isOpaque = false
         p.backgroundColor = .clear
@@ -172,9 +188,9 @@ final class DemoVeil {
         p.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
         p.isReleasedWhenClosed = false
 
-        // 截图还没到时的底：深色毛玻璃（只闪一下）
+        // 截图还没到时的底：轻度毛玻璃（只闪一下，截图到位后隐藏 tint，保留软件原本配色和轮廓）
         let fx = NSVisualEffectView()
-        fx.material = .hudWindow
+        fx.material = .underWindowBackground
         fx.blendingMode = .behindWindow
         fx.state = .active
         fx.wantsLayer = true
@@ -182,7 +198,7 @@ final class DemoVeil {
         fx.layer?.masksToBounds = true
         let tint = NSView()
         tint.wantsLayer = true
-        tint.layer?.backgroundColor = NSColor(calibratedWhite: 0.12, alpha: 0.6).cgColor
+        tint.layer?.backgroundColor = NSColor(calibratedWhite: 0.14, alpha: 0.30).cgColor
         tint.autoresizingMask = [.width, .height]
         fx.addSubview(tint)
 
@@ -191,6 +207,6 @@ final class DemoVeil {
         shot.autoresizingMask = [.width, .height]
         fx.addSubview(shot)
         p.contentView = fx
-        return Cover(panel: p, image: shot)
+        return Cover(panel: p, image: shot, fallbackTint: tint)
     }
 }

@@ -14,7 +14,8 @@
 </p>
 
 <p align="center">
-  <img src="assets/demo.gif" width="860" alt="Weft demo">
+  <img src="assets/demo.gif" width="860" alt="Weft v1.0 demo">
+  <br><sub>🎬 Full 1080p narrated walkthrough video: <a href="https://github.com/ahuili/weft/releases/latest">Releases</a></sub>
 </p>
 
 ---
@@ -25,14 +26,14 @@
 
 ## Features
 
-- 🎭 **Stage mode**: each display gets a layout and a few slots; every other window steps backstage (moved off-screen, not minimized, so switching is instant). Double-tap right ⌘ to pick a layout, fill empty slots from thumbnails, drag a window to another slot to swap, drag the divider to resize.
-- 🎬 **Scenes**: a set of windows you look at together on one display. Switch with ⌃← / ⌃→ or a four-finger swipe, like macOS Spaces but faster, and windows never get lost on another Space.
-- 🔗 **Cross-display binding**: bind "Messages" on the laptop to "Coding" on the external display; switching to either switches both.
-- 🪶 **Floating apps**: Finder, Preview, System Settings and the like stay out of scenes and float on top.
-- ✨ **AI organize** (optional): describe how you work ("Claude sometimes alone, sometimes with WeChat; split my browser windows") and the AI proposes scenes that fit window sizes and your screens. Works with DeepSeek, Qwen, Kimi, GLM, Doubao, OpenAI, OpenRouter, Ollama, or any OpenAI-compatible endpoint.
-- 🔎 **Window search** with pinyin and fuzzy matching, by window rather than by app.
-- 🔢 **Number slots**: ⌥⇧3 pins the current window to 3; ⌥3 jumps there, press again to jump back.
-- 🖥️ **Display-aware**: external displays are recognized by position, so scenes follow you between office and home monitors and restore when you plug back in.
+- 🎭 **Stage mode & native hide engine**: each display gets a layout and slots; inactive apps hide cleanly via macOS native app hiding (no off-screen corner shadows). Double-tap right `⌘` for layouts (`split` / `main-stack` / `triple` / `quad`), stack multiple windows per slot (`⌥` + scroll to fan through), or drag windows with live snap previews.
+- 🎬 **Per-display scenes & instant switching**: switch scenes per monitor with `⌃← / ⌃→` or four-finger swipe, toggle back-and-forth with `⌃⌥Tab`, jump to scenes `1–9` or search windows by pinyin in the unified Command Hub (double-tap left `⌃`), and drag-reorder scenes per display in Scene Studio.
+- 🛡 **Blueprint protection**: saved workspaces stay protected during ad-hoc splits or cross-display snaps; press `⌃⌥R` to restore a workspace blueprint in one keystroke, or `⌃⌥N` to spin off a focused window into its own workspace.
+- ✨ **Native GPU ambient curtain & micro-effects**: pure CoreAnimation GPU layers (~0% idle CPU) with 13 themes including typing-reactive Cyber Pulse, Meteor Shower, Fireflies, Snow, Rain, Petals, Aura, and Aurora Stage—auto-adapted per scene or customized per workspace.
+- 🪶 **Dynamic floating & popup surfacing**: keep Finder/Preview/Settings floating, press `⌃⌥F` to toggle dynamic temporary floating for any app, and press `⌃⌥↑` to surface small popups hidden behind main windows.
+- 🌐 **Multi-profile browsers & resilient multi-display**: recognizes browser profiles (Chrome / Brave / Edge / Firefox / Vivaldi) and named window prefixes across reboots without cross-profile stealing; automatically rebinds displays after sleep/wake or monitor reconnect.
+- 🔗 **Cross-display binding**: bind "Messages" on the laptop to "Coding" on the external display; switching either switches both.
+- 🧠 **AI organize (optional)**: describe how you work and let an OpenAI-compatible or local Ollama model propose incremental scenes—all data stays on your Mac.
 
 ## Install
 

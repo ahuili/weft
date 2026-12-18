@@ -323,6 +323,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // 演示模式（录视频用）：demo on|off
         case "demo":
             demo.set(a.count < 2 || a[1] != "off")
+        case "look":
+            if a.count > 1, let l = CurtainLook(rawValue: a[1]) {
+                model.settings.curtainLook = l
+                curtain.restyle(l)
+            }
+        case "pulse":
+            curtain.pulseTyping()
+        case "restore-workspace":
+            restoreWorkspace()
         // 场景切换器：scenes <屏幕序号> 打开；scenes-move <步数>；scenes-apply；scenes-hide
         case "scenes": if a.count > 1, let n = Int(a[1]), ds.indices.contains(n) { scenes.show(display: ds[n].uuid) } else { scenes.show() }
         case "scenes-move": if a.count > 1, let n = Int(a[1]) { scenes.move(n) }
