@@ -1391,24 +1391,28 @@ public final class StageManager {
 
         // 先确认每一格的 AX 写入，再提交内存状态、释放停靠记录和隐藏旧窗口。
         var prepared: [WindowInfo] = []
-        func rollback() {
+        func rollback(_ reason: String) {
             for w in prepared.reversed() {
                 actions.setFrame(w.id, w.frame)
                 if w.isMinimized { actions.setMinimized(w.id, true) }
             }
-            log("场景写入失败，保留原舞台")
+            log("场景写入失败（\(reason)），保留原舞台")
         }
         for (u, st) in plans {
-            guard let d = prof.display(uuid: u) else { rollback(); return [] }
+            guard let d = prof.display(uuid: u) else { rollback("显示器不可用 \(u)"); return [] }
             for id in st.allWindows {
-                guard let w = byID[id], unhideWindow(w), !w.isMinimized || actions.setMinimized(id, false) else {
-                    rollback(); return []
-                }
+                guard let w = byID[id] else { rollback("窗口缺失 #\(id)"); return [] }
+                guard unhideWindow(w) else { rollback("恢复隐藏失败 #\(id) \(w.bundleID)"); return [] }
+                guard !w.isMinimized || actions.setMinimized(id, false) else { rollback("取消最小化失败 #\(id) \(w.bundleID)"); return [] }
                 prepared.append(w)
             }
-            guard writeFrames(st, in: d.visible) else { rollback(); return [] }
+            if let failedID = writeFramesFailedID(st, in: d.visible) {
+                let app = byID[failedID]?.bundleID ?? ""
+                rollback("设置窗口位置尺寸失败 #\(failedID) \(app)")
+                return []
+            }
         }
-        guard beforeCommit() else { rollback(); return [] }
+        guard beforeCommit() else { rollback("提交前校验未通过"); return [] }
         if !borrowed.isEmpty {
             for u in Array(stages.keys) where !changedDisplays.contains(u) {
                 guard var st = stages[u], !borrowed.isDisjoint(with: st.allWindows) else { continue }
@@ -2023,7 +2027,10 @@ public final class StageManager {
             didUnhide(pid: w.pid)
             return true
         }
-        guard actions.unhideApp(app) else { return false }
+        if !actions.unhideApp(app) {
+            // 若在并发瞬间已被用户或系统解隐藏，不再误判失败导致整屏回滚
+            guard !actions.hiddenInstances(bundleID: w.bundleID).contains(app) else { return false }
+        }
         hiddenInstances.remove(app)
         return true
     }
@@ -2186,15 +2193,19 @@ public final class StageManager {
     }
 
     private func writeFrames(_ st: DisplayStage, in rect: CGRect) -> Bool {
-        var ok = true
+        writeFramesFailedID(st, in: rect) == nil
+    }
+
+    private func writeFramesFailedID(_ st: DisplayStage, in rect: CGRect) -> UInt32? {
+        var failed: UInt32?
         for (id, f) in stackTargets(st, in: rect) {
-            if !actions.setFrame(id, f) { ok = false }
+            if !actions.setFrame(id, f), failed == nil { failed = id }
         }
         let fr = frames(st, in: rect)
         for (i, id) in st.slots.enumerated() where i < fr.count {
-            if let id, !actions.setFrame(id, fr[i]) { ok = false }
+            if let id, !actions.setFrame(id, fr[i]), failed == nil { failed = id }
         }
-        return ok
+        return failed
     }
 
     private func didLayout(_ u: String) {

@@ -667,30 +667,47 @@ public final class SystemWindows: WindowActions {
 
     @discardableResult
     public func setFrame(_ id: UInt32, _ frame: CGRect) -> Bool {
+        let hadCached: Bool = lock.withLock { axCache[id] != nil }
         guard let e = element(id) else { return false }
         willSetFrame?(id, frame)
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(e, &pid) == .success, pid > 0 else {
+            lock.withLock { axCache[id] = nil }
+            return false
+        }
+        if applyFrame(e, pid: pid, frame: frame) { return true }
+        // 缓存里的 AX 句柄在解隐藏 / 重建窗口后可能失效：仅重读该进程一次并重试，避免误触发整屏回滚
+        lock.withLock { axCache[id] = nil }
+        markDirty(pid)
+        guard hadCached else { return false }
+        _ = windows()
+        guard let fresh = lock.withLock({ axCache[id] }), fresh.pid > 0 else { return false }
+        if applyFrame(fresh.element, pid: fresh.pid, frame: frame) { return true }
+        markDirty(fresh.pid)
+        return false
+    }
+
+    private func applyFrame(_ e: AXUIElement, pid: pid_t, frame: CGRect) -> Bool {
         // Chrome / Electron 在 AXEnhancedUserInterface 打开时会拒绝变大、还带动画（Rectangle、yabai 也是这么处理的）：
         // 改之前先关掉，改完恢复
-        var pid: pid_t = 0
-        guard AXUIElementGetPid(e, &pid) == .success, pid > 0 else { return false }
         let app = AXUIElementCreateApplication(pid)
         let key = "AXEnhancedUserInterface" as CFString
         var cur: CFTypeRef?
         let enhanced = AXUIElementCopyAttributeValue(app, key, &cur) == .success && (cur as? Bool) == true
         if enhanced { AXUIElementSetAttributeValue(app, key, kCFBooleanFalse) }
         defer { if enhanced { AXUIElementSetAttributeValue(app, key, kCFBooleanTrue) } }
+        let resizable = e.isSizeSettable
         // 尺寸 → 位置 → 尺寸：跨屏时避免被旧屏幕尺寸限制，变大时避免被屏幕边缘挡住
-        let initialSize = e.setSize(frame.size)
+        let initialSize = resizable ? e.setSize(frame.size) : true
         var positioned = e.setPosition(frame.origin)
-        let sized = e.setSize(frame.size) || initialSize
+        let sized = resizable ? (e.setSize(frame.size) || initialSize) : true
         if let f = e.frame {
             if abs(f.minX - frame.minX) > 2 || abs(f.minY - frame.minY) > 2 {
                 positioned = e.setPosition(frame.origin)
             } else { positioned = true }
-            // 固定尺寸的窗口仍可原尺寸移动；异步布局由舞台稍后读回校验。
-            if positioned && abs(f.width - frame.width) <= 2 && abs(f.height - frame.height) <= 2 { return true }
+            // 固定尺寸的窗口只需移动位置成功；可调尺寸窗口若已到位也直接判成功，异步布局由舞台稍后读回校验。
+            if positioned && (!resizable || (abs(f.width - frame.width) <= 2 && abs(f.height - frame.height) <= 2)) { return true }
         }
-        if !positioned || !sized { markDirty(pid) }
         return positioned && sized
     }
 
@@ -756,6 +773,12 @@ extension AXUIElement {
         var p = p
         guard let v = AXValueCreate(.cgPoint, &p) else { return false }
         return AXUIElementSetAttributeValue(self, kAXPositionAttribute as CFString, v) == .success
+    }
+
+    var isSizeSettable: Bool {
+        var settable = DarwinBoolean(true)
+        guard AXUIElementIsAttributeSettable(self, kAXSizeAttribute as CFString, &settable) == .success else { return true }
+        return settable.boolValue
     }
 
     func setSize(_ s: CGSize) -> Bool {

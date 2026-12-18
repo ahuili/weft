@@ -6,8 +6,8 @@ import WeftCore
 @MainActor
 final class ThumbnailService {
     private static let concurrency = 4
-    private static let maxImages = 48
-    private static let maxBytes = 96 * 1024 * 1024
+    private static let maxImages = 32
+    private static let maxBytes = 48 * 1024 * 1024
     private static let maxTimestamps = 256
 
     private(set) var cache: [UInt32: NSImage] = [:]

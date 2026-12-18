@@ -2651,6 +2651,41 @@ do {
           "同单窗 Profile 被两个场景共用时稳定共享 472，不乱抢其他 Profile \(sharedProfile.windows)")
 }
 
+// MARK: - 场景写入回滚日志精确诊断回归测试
+do {
+    let f = FakeWindows(sampleWindows(both), both)
+    let sm = StashManager(actions: f, store: Store(dir: tmp.appendingPathComponent("rollback-diag")))
+    let st = StageManager(actions: f, stash: sm)
+    st.verifyDelay = 0
+    var logs: [String] = []
+    st.log = { logs.append($0) }
+    _ = st.applySlots([(display: "LAPTOP", spec: StageSpec(.focus), slots: [31], stacks: [:])], switchingScene: true)
+    // 1. setFrame 失败时日志必须带出具体窗口号和 bundleID
+    f.failFrame = [21]
+    logs.removeAll()
+    let applied1 = st.applySlots([(display: "LAPTOP", spec: StageSpec(.focus), slots: [21], stacks: [:])], switchingScene: true)
+    check(applied1.isEmpty && logs.contains { $0.contains("场景写入失败") && $0.contains("#21") && $0.contains("com.tencent.xinWeChat") },
+          "setFrame 失败回滚日志包含窗口 ID 与 bundleID：\(logs)")
+    // 2. unhideApp 失败且进程依然隐藏时日志明确报恢复隐藏失败并回滚
+    f.failFrame = []
+    let wx = f.wins.first { $0.id == 21 }!
+    let wxApp = AppInstance(pid: wx.pid, bundleID: wx.bundleID)
+    f.hidden.insert(wxApp)
+    f.failUnhide = [wx.pid]
+    logs.removeAll()
+    let applied2 = st.applySlots([(display: "LAPTOP", spec: StageSpec(.focus), slots: [21], stacks: [:])], switchingScene: true)
+    check(applied2.isEmpty && logs.contains { $0.contains("恢复隐藏失败") && $0.contains("#21") },
+          "恢复隐藏失败回滚日志明确记录原因：\(logs)")
+    // 3. beforeCommit 拒绝时日志明确报提交前校验未通过
+    f.failUnhide = []
+    f.hidden.removeAll()
+    logs.removeAll()
+    let applied3 = st.applySlots([(display: "LAPTOP", spec: StageSpec(.focus), slots: [21], stacks: [:])],
+                                 switchingScene: true, beforeCommit: { false })
+    check(applied3.isEmpty && logs.contains { $0.contains("提交前校验未通过") },
+          "beforeCommit 拒绝时明确记录回滚原因：\(logs)")
+}
+
 print("\n离线测试：\(passes) 通过，\(failures) 失败")
 
 // MARK: - 在线测试：真实模型 + 假窗口（weft-selftest --live [model]）

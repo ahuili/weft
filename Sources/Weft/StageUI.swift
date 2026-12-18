@@ -349,9 +349,16 @@ final class Curtain {
         }
         let oldPanels = entries.values.flatMap { [$0.panel, $0.overlayPanel] }
         entries.removeAll()
-        guard animated && !reduceMotion else { oldPanels.forEach { $0.orderOut(nil) }; return }
+        let releasePanels: ([NSPanel]) -> Void = { panels in
+            for p in panels {
+                p.orderOut(nil)
+                p.close()
+                p.contentView = nil
+            }
+        }
+        guard animated && !reduceMotion else { releasePanels(oldPanels); return }
         NSAnimationContext.runAnimationGroup({ $0.duration = 0.24; oldPanels.forEach { $0.animator().alphaValue = 0 } }) {
-            oldPanels.forEach { $0.orderOut(nil) }
+            MainActor.assumeIsolated { releasePanels(oldPanels) }
         }
     }
 
